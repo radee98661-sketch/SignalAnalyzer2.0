@@ -1200,14 +1200,26 @@ class VerificationService(
                 if (extra !in this) add(extra)
             }
         }
+        val teaserRefEntries = if (refStartIso != null) {
+            buildList {
+                record.referenceEntryPrice?.let { add(it) }
+                record.referenceRawNotificationId?.let { refRawId ->
+                    val refSig = core.getSignalsByRawId(refRawId).firstOrNull()
+                    if (refSig != null) {
+                        refSig.entryPrice?.let { ep -> if (none { abs(it - ep) < 1e-8 }) add(ep) }
+                        for (extra in JsonUtils.jsonToDoubleList(refSig.additionalEntries)) {
+                            if (none { abs(it - extra) < 1e-8 }) add(extra)
+                        }
+                    }
+                }
+            }
+        } else emptyList()
         val entryStartTimesIso = if (allEntriesOrdered.isEmpty() && entryMode == "market_now") {
             listOf(fullStartIso)
         } else {
-            allEntriesOrdered.mapIndexed { idx, ep ->
-                val isRefLeg = idx == 0 &&
-                    refStartIso != null &&
-                    record.referenceEntryPrice != null &&
-                    kotlin.math.abs(ep - record.referenceEntryPrice) < 1e-8
+            allEntriesOrdered.map { ep ->
+                val isRefLeg = refStartIso != null &&
+                    teaserRefEntries.any { abs(ep - it) < 1e-8 }
                 if (isRefLeg) refStartIso else fullStartIso
             }
         }

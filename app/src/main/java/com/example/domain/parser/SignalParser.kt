@@ -277,7 +277,7 @@ object SignalParser {
         // Covers price-less ("Short Evaa", "Long eul now 20X"), priced ("Short fight 0.0146", "Fight long 0.01495 20x"),
         // and quick no-entry/no-SL single-TP teasers ("Long #FIGHT 🤑\nTp 0.0137💎")
         val isTeaserEligible = stopLoss == null &&
-            additionalEntries.isEmpty() &&
+            additionalEntries.size <= 1 &&
             !hasExplicitEntryNow &&
             (targets.isEmpty() || (entryPrice == null && targets.size == 1))
         val teaserCandidate = if (isTeaserEligible) tryParseCryptoTeaser(cleaned) else null
@@ -383,29 +383,33 @@ object SignalParser {
 
     private fun tryParseCryptoTeaser(cleaned: String): ParsedSignal? {
         val (compact, quickTp) = extractTeaserParts(cleaned) ?: return null
+        val priceRangeGrp = "(?:\\s*(?:@|at|:|-)?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?)(?:\\s*(?:/|-|to|or)\\s*\\$?([0-9,]+(?:\\.[0-9]+)?))?)?"
         val dirFirstRe = Regex(
-            "^(BUY|SELL|LONG|SHORT)\\s+(?:(?:now|cmp|market)\\s+)?#?\\$?([A-Za-z0-9]{2,15}(?:[/_\\-](?:USDT|USDC|BUSD|USD))?)(?:\\s+(?:now|cmp|market))?(?:\\s*(?:@|at|:|-)?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?))?$",
+            "^(BUY|SELL|LONG|SHORT)\\s+(?:(?:now|cmp|market)\\s+)?#?\\$?([A-Za-z0-9]{2,15}(?:[/_\\-](?:USDT|USDC|BUSD|USD))?)(?:\\s+(?:now|cmp|market))?$priceRangeGrp$",
             RegexOption.IGNORE_CASE
         )
         val symFirstRe = Regex(
-            "^#?\\$?([A-Za-z0-9]{2,15}(?:[/_\\-](?:USDT|USDC|BUSD|USD))?)\\s+(BUY|SELL|LONG|SHORT)(?:\\s+(?:now|cmp|market))?(?:\\s*(?:@|at|:|-)?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?))?$",
+            "^#?\\$?([A-Za-z0-9]{2,15}(?:[/_\\-](?:USDT|USDC|BUSD|USD))?)\\s+(BUY|SELL|LONG|SHORT)(?:\\s+(?:now|cmp|market))?$priceRangeGrp$",
             RegexOption.IGNORE_CASE
         )
 
         var rawDir: String? = null
         var rawToken: String? = null
         var rawPrice: String? = null
+        var rawPrice2: String? = null
 
         val m1 = dirFirstRe.matchEntire(compact)
         if (m1 != null) {
             rawDir = m1.groupValues[1]
             rawToken = m1.groupValues[2]
             rawPrice = m1.groupValues[3].takeIf { it.isNotBlank() }
+            rawPrice2 = m1.groupValues[4].takeIf { it.isNotBlank() }
         } else {
             val m2 = symFirstRe.matchEntire(compact) ?: return null
             rawToken = m2.groupValues[1]
             rawDir = m2.groupValues[2]
             rawPrice = m2.groupValues[3].takeIf { it.isNotBlank() }
+            rawPrice2 = m2.groupValues[4].takeIf { it.isNotBlank() }
         }
 
         // If both explicit entry price AND a TP are present, that's a regular parsed setup, not a teaser
@@ -439,16 +443,26 @@ object SignalParser {
 
         val price = rawPrice?.let { HybridOptionsParser.parseNumber(it) }?.takeIf { it > 0.0 }
         if (rawPrice != null && price == null) return null
+        val price2 = rawPrice2?.let { HybridOptionsParser.parseNumber(it) }?.takeIf { it > 0.0 }
+        if (rawPrice2 != null && price2 == null) return null
+        val extraEntries = if (price != null && price2 != null && abs(price2 - price) >= 1e-9) {
+            listOf(price2)
+        } else {
+            emptyList()
+        }
 
         val direction = normalizeTeaserDirection(rawDir)
-        val priceNote = price?.let { " @ ${DefaultRulesEngine.formatG(it)}" } ?: ""
+        val allEntryList = listOfNotNull(price) + extraEntries
+        val priceNote = if (allEntryList.isNotEmpty()) {
+            " @ ${allEntryList.joinToString("/") { DefaultRulesEngine.formatG(it) }}"
+        } else ""
         val tpNote = quickTp?.let { " (quick TP ${DefaultRulesEngine.formatG(it)})" } ?: ""
         return ParsedSignal(
             category = "CRYPTO",
             symbol = normalizedSymbol,
             direction = direction,
             entryPrice = price,
-            additionalEntries = emptyList(),
+            additionalEntries = extraEntries,
             stopLoss = null,
             targets = quickTp?.let { listOf(it) } ?: emptyList(),
             entryMode = "teaser_waiting",
@@ -466,29 +480,33 @@ object SignalParser {
             .joinToString("|") { Regex.escape(it) }
         val symGroup = "(?:$fxTokens|[A-Za-z]{3}/[A-Za-z]{3})"
 
+        val priceRangeGrp = "(?:\\s*(?:@|at|:|-)?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?)(?:\\s*(?:/|-|to|or)\\s*\\$?([0-9,]+(?:\\.[0-9]+)?))?)?"
         val dirFirstRe = Regex(
-            "^(BUY|SELL|LONG|SHORT)\\s+(?:(?:now|cmp|market)\\s+)?#?($symGroup)(?:\\s+(?:now|cmp|market))?(?:\\s*(?:@|at|:|-)?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?))?$",
+            "^(BUY|SELL|LONG|SHORT)\\s+(?:(?:now|cmp|market)\\s+)?#?($symGroup)(?:\\s+(?:now|cmp|market))?$priceRangeGrp$",
             RegexOption.IGNORE_CASE
         )
         val symFirstRe = Regex(
-            "^#?($symGroup)\\s+(BUY|SELL|LONG|SHORT)(?:\\s+(?:now|cmp|market))?(?:\\s*(?:@|at|:|-)?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?))?$",
+            "^#?($symGroup)\\s+(BUY|SELL|LONG|SHORT)(?:\\s+(?:now|cmp|market))?$priceRangeGrp$",
             RegexOption.IGNORE_CASE
         )
 
         var rawDir: String? = null
         var rawToken: String? = null
         var rawPrice: String? = null
+        var rawPrice2: String? = null
 
         val m1 = dirFirstRe.matchEntire(compact)
         if (m1 != null) {
             rawDir = m1.groupValues[1]
             rawToken = m1.groupValues[2]
             rawPrice = m1.groupValues[3].takeIf { it.isNotBlank() }
+            rawPrice2 = m1.groupValues[4].takeIf { it.isNotBlank() }
         } else {
             val m2 = symFirstRe.matchEntire(compact) ?: return null
             rawToken = m2.groupValues[1]
             rawDir = m2.groupValues[2]
             rawPrice = m2.groupValues[3].takeIf { it.isNotBlank() }
+            rawPrice2 = m2.groupValues[4].takeIf { it.isNotBlank() }
         }
 
         if (quickTp != null && rawPrice != null) return null
@@ -497,18 +515,26 @@ object SignalParser {
         val normalizedSymbol = ParserConstants.FOREX_SYMBOL_ALIASES[cleanSym]
             ?: if (cleanSym in ParserConstants.FOREX_PAIRS && !ParserConstants.FALSE_FOREX_WORDS.matches(cleanSym)) cleanSym else return null
 
-        val price = rawPrice?.let { HybridOptionsParser.parseNumber(it) }?.takeIf { it > 0.0 }
-        if (rawPrice != null && price == null) return null
+        val expandedEntries = when {
+            rawPrice != null && rawPrice2 != null -> forexExpandEntrySlice("$rawPrice/$rawPrice2")
+            rawPrice != null -> listOfNotNull(HybridOptionsParser.parseNumber(rawPrice)?.takeIf { it > 0.0 })
+            else -> emptyList()
+        }
+        if (rawPrice != null && expandedEntries.isEmpty()) return null
+        val price = expandedEntries.firstOrNull()
+        val extraEntries = expandedEntries.drop(1)
 
         val direction = normalizeTeaserDirection(rawDir)
-        val priceNote = price?.let { " @ ${DefaultRulesEngine.formatG(it)}" } ?: ""
+        val priceNote = if (expandedEntries.isNotEmpty()) {
+            " @ ${expandedEntries.joinToString("/") { DefaultRulesEngine.formatG(it) }}"
+        } else ""
         val tpNote = quickTp?.let { " (quick TP ${DefaultRulesEngine.formatG(it)})" } ?: ""
         return ParsedSignal(
             category = "FOREX",
             symbol = normalizedSymbol,
             direction = direction,
             entryPrice = price,
-            additionalEntries = emptyList(),
+            additionalEntries = extraEntries,
             stopLoss = null,
             targets = quickTp?.let { listOf(it) } ?: emptyList(),
             entryMode = "teaser_waiting",
@@ -717,7 +743,7 @@ object SignalParser {
         }
 
         val isTeaserEligible = stopLoss == null &&
-            additionalEntries.isEmpty() &&
+            additionalEntries.size <= 1 &&
             !hasExplicitEntryNow &&
             (targets.isEmpty() || (entryPrice == null && targets.size == 1))
         val teaserCandidate = if (isTeaserEligible) tryParseForexTeaser(cleaned) else null

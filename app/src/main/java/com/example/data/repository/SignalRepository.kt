@@ -1119,10 +1119,14 @@ class SignalRepository(
                 firstItem.status == "parsed" && !firstItem.symbol.isNullOrBlank() && firstItem.direction in setOf("BUY", "SELL")
             ) {
                 if (linkedRefRawId != null) {
+                    val existingRefAdditional = core.getSignalsByRawId(linkedRefRawId).firstOrNull()
+                        ?.let { JsonUtils.jsonToDoubleList(it.additionalEntries) }
+                        .orEmpty()
                     val (mergedEntry, mergedAdditional) = SignalIngestionService.mergeTeaserAndFullEntries(
                         teaserEntry = linkedRefEntry,
                         fullPrimary = firstItem.entryPrice,
-                        fullAdditional = firstItem.additionalEntries
+                        fullAdditional = firstItem.additionalEntries,
+                        teaserAdditional = existingRefAdditional
                     )
                     val resolvedMode = if (firstItem.entryPrice == null && linkedRefEntry != null) "limit" else firstItem.entryMode
                     firstItem = firstItem.copy(
@@ -1148,13 +1152,18 @@ class SignalRepository(
                         linkedRefRawId = matched.rawNotificationId
                         linkedRefTimeIso = TimeUtils.notificationInstant(matched.notificationTime, matched.receivedAt).toString()
                         linkedRefEntry = matched.entryPrice
+                        val matchedAdditional = JsonUtils.jsonToDoubleList(matched.additionalEntries)
                         val (mergedEntry, mergedAdditional) = SignalIngestionService.mergeTeaserAndFullEntries(
                             teaserEntry = matched.entryPrice,
                             fullPrimary = firstItem.entryPrice,
-                            fullAdditional = firstItem.additionalEntries
+                            fullAdditional = firstItem.additionalEntries,
+                            teaserAdditional = matchedAdditional
                         )
                         val resolvedMode = if (firstItem.entryPrice == null && matched.entryPrice != null) "limit" else firstItem.entryMode
-                        val refPriceSuffix = matched.entryPrice?.let { " @ ${DefaultRulesEngine.formatG(it)}" } ?: ""
+                        val allRefEntries = listOfNotNull(matched.entryPrice) + matchedAdditional
+                        val refPriceSuffix = if (allRefEntries.isNotEmpty()) {
+                            " @ ${allRefEntries.joinToString("/") { DefaultRulesEngine.formatG(it) }}"
+                        } else ""
                         val linkNote = "Linked teaser #${matched.id} ($linkedRefTimeIso$refPriceSuffix)"
                         firstItem = firstItem.copy(
                             entryPrice = mergedEntry ?: firstItem.entryPrice,
@@ -1235,14 +1244,18 @@ class SignalRepository(
                         val (mergedEntry, mergedAdditional) = SignalIngestionService.mergeTeaserAndFullEntries(
                             teaserEntry = firstItem.entryPrice,
                             fullPrimary = matchedFull.entryPrice,
-                            fullAdditional = fullAdditional
+                            fullAdditional = fullAdditional,
+                            teaserAdditional = firstItem.additionalEntries
                         )
                         val resolvedMode = if (matchedFull.entryPrice == null && firstItem.entryPrice != null) {
                             "limit"
                         } else {
                             matchedFull.entryMode.ifBlank { "limit" }
                         }
-                        val refPriceSuffix = firstItem.entryPrice?.let { " @ ${DefaultRulesEngine.formatG(it)}" } ?: ""
+                        val allRefEntries = listOfNotNull(firstItem.entryPrice) + firstItem.additionalEntries
+                        val refPriceSuffix = if (allRefEntries.isNotEmpty()) {
+                            " @ ${allRefEntries.joinToString("/") { DefaultRulesEngine.formatG(it) }}"
+                        } else ""
                         var fullExpl = (matchedFull.parsingExplanation.orEmpty().trimEnd('.') +
                             " | Linked teaser #$signalId ($refTimeIso$refPriceSuffix).").trim()
                         // If Forex 1:1 RR is active and teaser supplied an entry price, recompute 1:1 SL/TP from raw full message + merged avg entry

@@ -574,4 +574,88 @@ class CryptoForexParserAndRrTest {
         val reVerified = verificationService.processSignal(sigId, "manual")
         assertEquals("stop_loss_hit", reVerified.status)
     }
+
+    @Test
+    fun `two-entry range teaser GOLD BUY NOW 3640 slash 35 links full setup as primary and evaluates both entries from teaser time`() = runBlocking {
+        // Also verify Crypto 2-entry range teaser parses as waiting_setup
+        val cryptoRangeTeaser = SignalParser.parseSignal("Short FIGHT 0.0146/0.0148", category = "Crypto")
+        assertEquals("waiting_setup", cryptoRangeTeaser.status)
+        assertEquals("FIGHTUSDT", cryptoRangeTeaser.symbol)
+        assertEquals("SELL", cryptoRangeTeaser.direction)
+        assertEquals(0.0146, cryptoRangeTeaser.entryPrice!!, 1e-8)
+        assertEquals(listOf(0.0148), cryptoRangeTeaser.additionalEntries)
+
+        val tTeaser = Instant.now().truncatedTo(ChronoUnit.MINUTES).minus(15, ChronoUnit.MINUTES)
+        val tFull = tTeaser.plus(1, ChronoUnit.MINUTES)
+
+        // 1. First partial message with 2-price range and no SL/TP -> waiting_setup
+        ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = tTeaser.toString(),
+                notificationTime = tTeaser.toString(),
+                channel = "JAGUAR FX",
+                category = "Forex",
+                message = "GOLD BUY NOW 3640/35 🪙",
+                notificationId = "jaguar-1373"
+            )
+        )
+        val waiting = repo.getSignals(category = "Forex", notificationFilter = "primary").first()
+        assertEquals("waiting_setup", waiting.row.parsingStatus)
+        assertEquals("XAUUSD", waiting.row.symbol)
+        assertEquals(3640.0, waiting.row.entryPrice!!, 1e-6)
+        assertEquals(listOf(3635.0), waiting.additionalEntries)
+
+        // 2. Full setup arrives 1 minute later -> becomes Primary (NOT signal_update), archives teaser as Linked Ref
+        ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = tFull.toString(),
+                notificationTime = tFull.toString(),
+                channel = "JAGUAR FX",
+                category = "Forex",
+                message = """
+                    GOLD BUY NOW 3640/35 🪙
+
+                    TP 3645
+                    TP 3650
+                    TP 3655
+                    TP 3660
+                    TP 3665
+                    TP 3670
+
+                    SL 3620
+                """.trimIndent(),
+                notificationId = "jaguar-1374"
+            )
+        )
+
+        val primarySignals = repo.getSignals(category = "Forex", notificationFilter = "primary")
+        assertEquals(1, primarySignals.size)
+        val full = primarySignals.first()
+        assertEquals("jaguar-1374", full.row.notificationId)
+        assertEquals("parsed", full.row.parsingStatus)
+        assertEquals(3640.0, full.row.entryPrice!!, 1e-6)
+        assertEquals(listOf(3635.0), full.additionalEntries)
+        assertEquals(3620.0, full.row.stopLoss!!, 1e-6)
+        // Avg entry = 3637.5, SL = 3620 -> risk = 17.5 -> 1:1 TP1 = 3655.0; drops 3645/3650, keeps 3660/3665/3670
+        assertEquals(listOf(3655.0, 3660.0, 3665.0, 3670.0), full.targets)
+        assertEquals(tTeaser.toString(), full.row.referenceSignalTime)
+
+        val refs = repo.getSignals(category = "Forex", notificationFilter = "references")
+        assertEquals(1, refs.size)
+        assertEquals("teaser_linked", refs.first().row.parsingStatus)
+
+        // 3. Verify candle at teaser time (tTeaser) dipping to 3634 triggers BOTH 3640 and 3635 BEFORE tFull!
+        twelveDataHandler = { _, _, _ ->
+            listOf(
+                Candle("twelve_data", "XAUUSD", "FOREX", "1m", tTeaser.toString(), 3641.0, 3642.0, 3634.0, 3643.0, 15.0),
+                Candle("twelve_data", "XAUUSD", "FOREX", "1m", tFull.toString(), 3643.0, 3658.0, 3642.0, 3657.0, 20.0)
+            ) to 1.0
+        }
+        val vOut = verificationService.processSignal(full.row.id, "manual")
+        assertEquals("target_hit", vOut.status)
+        val verified = repo.getSignalEnriched(full.row.id)!!
+        assertEquals(2, verified.legs.count { it.entered })
+        assertEquals(tTeaser.toString(), verified.legs[0].entryHitAt)
+        assertEquals(tTeaser.toString(), verified.legs[1].entryHitAt)
+    }
 }

@@ -428,17 +428,22 @@ class SignalIngestionService(
                         refSignalTimeIso = TimeUtils.notificationInstant(matched.notificationTime, matched.receivedAt).toString()
                         refEntryPrice = matched.entryPrice
 
+                        val matchedAdditional = JsonUtils.jsonToDoubleList(matched.additionalEntries)
                         val (mergedEntry, mergedAdditional) = mergeTeaserAndFullEntries(
                             teaserEntry = matched.entryPrice,
                             fullPrimary = item.entryPrice,
-                            fullAdditional = item.additionalEntries
+                            fullAdditional = item.additionalEntries,
+                            teaserAdditional = matchedAdditional
                         )
                         val resolvedMode = if (item.entryPrice == null && matched.entryPrice != null) {
                             "limit"
                         } else {
                             item.entryMode
                         }
-                        val refPriceSuffix = matched.entryPrice?.let { " @ ${DefaultRulesEngine.formatG(it)}" } ?: ""
+                        val allRefEntries = listOfNotNull(matched.entryPrice) + matchedAdditional
+                        val refPriceSuffix = if (allRefEntries.isNotEmpty()) {
+                            " @ ${allRefEntries.joinToString("/") { DefaultRulesEngine.formatG(it) }}"
+                        } else ""
                         val linkNote = "Linked teaser #${matched.id} ($refSignalTimeIso$refPriceSuffix)"
                         item = item.copy(
                             entryPrice = mergedEntry ?: item.entryPrice,
@@ -687,7 +692,8 @@ class SignalIngestionService(
         internal fun mergeTeaserAndFullEntries(
             teaserEntry: Double?,
             fullPrimary: Double?,
-            fullAdditional: List<Double>
+            fullAdditional: List<Double>,
+            teaserAdditional: List<Double> = emptyList()
         ): Pair<Double?, List<Double>> {
             val merged = mutableListOf<Double>()
             fun addIfUnique(v: Double?) {
@@ -697,6 +703,7 @@ class SignalIngestionService(
                 }
             }
             addIfUnique(teaserEntry)
+            for (tExtra in teaserAdditional) addIfUnique(tExtra)
             addIfUnique(fullPrimary)
             for (extra in fullAdditional) addIfUnique(extra)
             return merged.firstOrNull() to merged.drop(1)

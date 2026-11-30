@@ -126,6 +126,8 @@
         <label>Parsing status
           <select id="notification-parsing-status">
             <option value="">All statuses</option>
+            <option value="waiting_setup">Waiting for Setup</option>
+            <option value="teaser_linked">Linked Ref</option>
             <option value="needs_review">Needs Review</option>
             <option value="parsed">Parsed</option>
             <option value="manually_corrected">Manually Corrected</option>
@@ -138,6 +140,7 @@
             <option value="primary">Primary Only</option>
             <option value="duplicates">Duplicates</option>
             <option value="updates">Signal Updates</option>
+            <option value="references">Linked Teasers</option>
           </select>
         </label>
         <label>Channel
@@ -281,6 +284,7 @@
           <label>Verification / Status
             <select id="verification-filter">
               <option value="">All Statuses</option>
+              <option value="waiting_setup">Waiting for Setup</option>
               <option value="needs_review">Needs Review (Unparsed)</option>
               <option value="manual_needed">Manual Processing Needed</option>
               <option value="scheduled">Auto-Scheduled (Active)</option>
@@ -323,6 +327,7 @@
               <option value="primary" selected>Primary Notifications</option>
               <option value="duplicates">Duplicates</option>
               <option value="updates">Signal Updates</option>
+              <option value="references">Linked Teasers</option>
             </select>
           </label>
         </div>
@@ -520,6 +525,7 @@
         <label>Timezone<input name="timezone"></label>
         <label>Sync interval (seconds)<input name="sync_interval_seconds" type="number" min="5"></label>
         <label>Duplicate window (minutes)<input name="duplicate_window_minutes" type="number" min="1" value="10"></label>
+        <label>Teaser link window (minutes)<input name="teaser_link_window_minutes" type="number" min="1" max="180" value="15"></label>
         <label>Idle wait before first check (minutes)<input name="verification_initial_wait_minutes" type="number" min="0" value="15"></label>
         <label>Fast check interval during 1st hour (minutes)<input name="verification_repeat_minutes" type="number" min="1" value="15"></label>
         <label>Fast phase duration (minutes)<input name="verification_fast_phase_minutes" type="number" min="15" value="60"></label>

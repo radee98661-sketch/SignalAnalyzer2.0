@@ -243,9 +243,12 @@ fun VerificationStatusPill(
     isAutoScheduled: Boolean,
     closedBySlAfterTp: Boolean = false,
     maxTpHit: Int = 0,
-    monitoringPhase: String = ""
+    monitoringPhase: String = "",
+    parsingStatus: String = ""
 ) {
     val (label, bg, fg) = when {
+        parsingStatus == "waiting_setup" -> Triple("Waiting for Setup", AmberContainer, AmberWarn)
+        parsingStatus == "teaser_linked" -> Triple("Linked Ref", NavyCardElevated, TextSecondary)
         status == "target_hit" && closedBySlAfterTp ->
             Triple("TP${maxOf(1, maxTpHit)} ✓ → SL Closed", EmeraldContainer, EmeraldAccent)
         status == "target_hit" && monitoringPhase == "expired" && maxTpHit >= 1 ->

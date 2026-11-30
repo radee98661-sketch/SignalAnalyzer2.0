@@ -1058,6 +1058,18 @@ class VerificationService(
         if (record.isDuplicate == 1) {
             return ProcessSignalOutput(signalId, "duplicate", "Duplicates are not verified.", null)
         }
+        if (record.parsingStatus == "waiting_setup" || record.parsingStatus == "teaser_linked") {
+            return ProcessSignalOutput(
+                signalId,
+                record.parsingStatus,
+                if (record.parsingStatus == "waiting_setup") {
+                    "Waiting for follow-up full setup before verifying."
+                } else {
+                    "Archived teaser reference — merged into follow-up full setup."
+                },
+                null
+            )
+        }
 
         val runId = verDao.insertVerificationRun(
             VerificationRunEntity(
@@ -1080,7 +1092,11 @@ class VerificationService(
             provider,
             if (":" in resolvedSym) resolvedSym.substringAfter(":") else resolvedSym
         )
-        val sigStart = TimeUtils.truncateToMinute(TimeUtils.notificationInstant(record.notificationTime, record.receivedAt))
+        val fullSigStart = TimeUtils.truncateToMinute(TimeUtils.notificationInstant(record.notificationTime, record.receivedAt))
+        val refSigStart = record.referenceSignalTime
+            ?.let { TimeUtils.parseUtcInstant(it) }
+            ?.let { TimeUtils.truncateToMinute(it) }
+        val candleStart = if (refSigStart != null && refSigStart.isBefore(fullSigStart)) refSigStart else fullSigStart
 
         var resolvedLabel = resolvedSym
         var instLotFromMaster = 0.0
@@ -1105,7 +1121,7 @@ class VerificationService(
                 fetchCandlesForResolvedContract(
                     provider = provider,
                     resolvedSym = resolvedSym,
-                    start = sigStart,
+                    start = candleStart,
                     end = Instant.now(),
                     sampleItem = record,
                     bypassEmptyCooldown = runType.equals("manual", ignoreCase = true)
@@ -1118,16 +1134,19 @@ class VerificationService(
         val candles = market.getCandlesSince(
             provider = provider,
             symbol = cacheSym,
-            startIso = sigStart.toString(),
+            startIso = candleStart.toString(),
             limit = VERIFICATION_CANDLE_LIMIT,
             intervals = MarketDao.ONE_MINUTE_INTERVALS
         ).map {
             Candle(it.provider, it.symbol, it.exchange, it.interval, it.candleTimestamp, it.open, it.high, it.low, it.close, it.volume ?: 0.0)
         }
 
-        // Lock in market_now entry price from first candle open
+        val fullStartIso = fullSigStart.toString()
+        val refStartIso = refSigStart?.toString()
+
+        // Lock in market_now entry price from first candle open at/after full signal time
         if (entryMode == "market_now" && entryPrice == null && candles.isNotEmpty()) {
-            val firstC = candles.first()
+            val firstC = candles.firstOrNull { it.candleTimestamp >= fullStartIso } ?: candles.first()
             val marketEntry = firstC.open.takeIf { it > 0.0 } ?: firstC.close
             entryPrice = marketEntry
             var expl = record.parsingExplanation.orEmpty()
@@ -1165,12 +1184,29 @@ class VerificationService(
         val entryExpiryHours = core.getSetting("verification_entry_expiry_hours")?.toLongOrNull()
             ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
         val entryValidUntil = SignalLifecyclePolicy.entryValidUntil(
-            signalStart = sigStart,
+            signalStart = fullSigStart,
             category = record.category,
             symbol = record.symbol,
             optionType = record.optionType,
             entryExpiryHours = entryExpiryHours
         )
+        val allEntriesOrdered = buildList {
+            entryPrice?.let { add(it) }
+            for (extra in additionalEntries) {
+                if (extra !in this) add(extra)
+            }
+        }
+        val entryStartTimesIso = if (allEntriesOrdered.isEmpty() && entryMode == "market_now") {
+            listOf(fullStartIso)
+        } else {
+            allEntriesOrdered.mapIndexed { idx, ep ->
+                val isRefLeg = idx == 0 &&
+                    refStartIso != null &&
+                    record.referenceEntryPrice != null &&
+                    kotlin.math.abs(ep - record.referenceEntryPrice) < 1e-8
+                if (isRefLeg) refStartIso else fullStartIso
+            }
+        }
         val vRes = VerificationEngine.verifyDetailed(
             signal = VerifiableSignal(
                 direction = record.direction,
@@ -1178,7 +1214,8 @@ class VerificationService(
                 additionalEntries = additionalEntries,
                 stopLoss = stopLoss,
                 targets = targets,
-                entryMode = entryMode
+                entryMode = entryMode,
+                entryStartTimesIso = entryStartTimesIso
             ),
             candles = candles,
             tolerance = tolerance,
@@ -1333,7 +1370,7 @@ class VerificationService(
         val initialWait = core.getSetting("verification_initial_wait_minutes")?.toIntOrNull() ?: 15
         if (status == "awaiting_market_data") {
             if (fetchError != null) detail = "Awaiting market data ($fetchError)"
-            if (runType == "manual" && sigStart.isBefore(Instant.now().minus(Duration.ofMinutes(initialWait.toLong())))) {
+            if (runType == "manual" && fullSigStart.isBefore(Instant.now().minus(Duration.ofMinutes(initialWait.toLong())))) {
                 status = "historical_data_missing"
                 detail = if (fetchError != null) {
                     "Historical provider fetch could not supply candles: $fetchError"
@@ -1383,10 +1420,10 @@ class VerificationService(
                     (status == "target_hit" && enrichedTimeline.allTargetsHit) ||
                     (status == "target_hit" && enrichedTimeline.closedBySlAfterTp)
                 val monitorDays = SignalLifecyclePolicy.resolveTradeMonitorDays(core.getSetting("verification_expiry_days"))
-                val expDt = SignalLifecyclePolicy.effectiveExpiresAt(sigStart, TimeUtils.parseUtcInstant(sched.expiresAt), monitorDays)
+                val expDt = SignalLifecyclePolicy.effectiveExpiresAt(fullSigStart, TimeUtils.parseUtcInstant(sched.expiresAt), monitorDays)
                 val expired = !expDt.isAfter(evalNow)
                 val eligibleForAuto = SignalLifecyclePolicy.isEligibleForAutoMonitoring(
-                    signalStart = sigStart,
+                    signalStart = fullSigStart,
                     now = evalNow,
                     category = record.category,
                     symbol = record.symbol,
@@ -1455,8 +1492,17 @@ class VerificationService(
         return "$cat|$sym|$exp|$strike|$opt"
     }
 
+    private fun effectiveCandleStart(record: SignalJoinedRow): Instant {
+        val fullStart = TimeUtils.truncateToMinute(TimeUtils.notificationInstant(record.notificationTime, record.receivedAt))
+        val refStart = record.referenceSignalTime
+            ?.let { TimeUtils.parseUtcInstant(it) }
+            ?.let { TimeUtils.truncateToMinute(it) }
+        return if (refStart != null && refStart.isBefore(fullStart)) refStart else fullStart
+    }
+
     private fun isVerifiableRecord(record: SignalJoinedRow): Boolean {
         if (record.isDuplicate == 1) return false
+        if (record.parsingStatus in setOf("waiting_setup", "teaser_linked")) return false
         val entryMode = record.entryMode.trim().lowercase(Locale.US).ifEmpty { "limit" }
         return !record.symbol.isNullOrBlank() &&
             !record.direction.isNullOrBlank() &&
@@ -1532,7 +1578,7 @@ class VerificationService(
                 resolveSignalProvider(rec, allowNetworkResolution = true)
             }
             resolvedBySignalId[sid] = resolved
-            val sigStart = TimeUtils.truncateToMinute(TimeUtils.notificationInstant(rec.notificationTime, rec.receivedAt))
+            val sigStart = effectiveCandleStart(rec)
             coalescedItems += CoalescedBatchItem(sid, rec, resolved.first, resolved.second, sigStart)
         }
 
@@ -1595,6 +1641,11 @@ class VerificationService(
             val rec = core.getSignalJoinedById(sched.signalId)
             if (rec == null) {
                 verDao.completeScheduleCycle(sched.id, "completed", nowIso, null, "missing", nowIso)
+                changed++
+                continue
+            }
+            if (rec.parsingStatus in setOf("waiting_setup", "teaser_linked")) {
+                verDao.deleteScheduleForSignal(rec.id)
                 changed++
                 continue
             }
@@ -1780,7 +1831,7 @@ class VerificationService(
                 }
             }
             resolvedBySignalId[rec.id] = resolved
-            val sigStart = TimeUtils.truncateToMinute(TimeUtils.notificationInstant(rec.notificationTime, rec.receivedAt))
+            val sigStart = effectiveCandleStart(rec)
             readyCoalesced += CoalescedBatchItem(rec.id, rec, resolved.first, resolved.second, sigStart)
         }
 

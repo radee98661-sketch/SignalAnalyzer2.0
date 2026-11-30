@@ -94,6 +94,9 @@ data class SignalEntity(
     @ColumnInfo(name = "verification_status") val verificationStatus: String = "pending",
     @ColumnInfo(name = "final_result") val finalResult: String? = null,
     @ColumnInfo(name = "parsing_explanation") val parsingExplanation: String? = null,
+    @ColumnInfo(name = "reference_raw_notification_id") val referenceRawNotificationId: Long? = null,
+    @ColumnInfo(name = "reference_signal_time") val referenceSignalTime: String? = null,
+    @ColumnInfo(name = "reference_entry_price") val referenceEntryPrice: Double? = null,
     @ColumnInfo(name = "updated_at") val updatedAt: String
 )
 

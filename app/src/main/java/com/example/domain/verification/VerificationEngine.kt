@@ -14,7 +14,8 @@ data class VerifiableSignal(
     val additionalEntries: List<Double> = emptyList(),
     val stopLoss: Double? = null,
     val targets: List<Double> = emptyList(),
-    val entryMode: String = "limit"
+    val entryMode: String = "limit",
+    val entryStartTimesIso: List<String?> = emptyList()
 )
 
 object VerificationEngine {
@@ -40,24 +41,34 @@ object VerificationEngine {
         candles: List<Candle>,
         tolerance: Double,
         forceMarketOpen: Boolean,
+        entryStartIso: String? = null,
         entryCutoffIso: String? = null
     ): SingleLegEvaluation {
         var entryIdx: Int? = null
         var entryTs: String? = null
 
         if (forceMarketOpen && candles.isNotEmpty()) {
-            if (entryCutoffIso == null || candles[0].candleTimestamp <= entryCutoffIso) {
-                entryIdx = 0
-                entryTs = candles[0].candleTimestamp
+            val firstEligibleIdx = if (entryStartIso != null) {
+                candles.indexOfFirst { it.candleTimestamp >= entryStartIso }
+            } else {
+                0
+            }
+            if (firstEligibleIdx >= 0 && (entryCutoffIso == null || candles[firstEligibleIdx].candleTimestamp <= entryCutoffIso)) {
+                entryIdx = firstEligibleIdx
+                entryTs = candles[firstEligibleIdx].candleTimestamp
             }
         } else {
             for (idx in candles.indices) {
-                if (entryCutoffIso != null && candles[idx].candleTimestamp > entryCutoffIso) {
+                val ts = candles[idx].candleTimestamp
+                if (entryStartIso != null && ts < entryStartIso) {
+                    continue
+                }
+                if (entryCutoffIso != null && ts > entryCutoffIso) {
                     break
                 }
                 if (touched(candles[idx], entryVal, tolerance)) {
                     entryIdx = idx
-                    entryTs = candles[idx].candleTimestamp
+                    entryTs = ts
                     break
                 }
             }
@@ -282,6 +293,7 @@ object VerificationEngine {
         val legs = mutableListOf<LegResult>()
         val allEvents = mutableListOf<TradeEvent>()
         entries.forEachIndexed { idx, entryVal ->
+            val legStartIso = signal.entryStartTimesIso.getOrNull(idx)
             val eval = evaluateSingleLeg(
                 legNum = idx + 1,
                 totalLegs = entries.size,
@@ -292,6 +304,7 @@ object VerificationEngine {
                 candles = candles,
                 tolerance = tol,
                 forceMarketOpen = (entryMode == "market_now" && idx == 0),
+                entryStartIso = legStartIso,
                 entryCutoffIso = entryCutoffIso
             )
             allEvents.addAll(eval.events)

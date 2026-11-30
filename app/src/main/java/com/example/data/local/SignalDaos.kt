@@ -45,6 +45,9 @@ data class SignalJoinedRow(
     @ColumnInfo(name = "verification_status") val verificationStatus: String,
     @ColumnInfo(name = "final_result") val finalResult: String?,
     @ColumnInfo(name = "parsing_explanation") val parsingExplanation: String?,
+    @ColumnInfo(name = "reference_raw_notification_id") val referenceRawNotificationId: Long? = null,
+    @ColumnInfo(name = "reference_signal_time") val referenceSignalTime: String? = null,
+    @ColumnInfo(name = "reference_entry_price") val referenceEntryPrice: Double? = null,
     @ColumnInfo(name = "updated_at") val updatedAt: String,
     @ColumnInfo(name = "received_at") val receivedAt: String?,
     @ColumnInfo(name = "notification_time") val notificationTime: String?,
@@ -253,6 +256,9 @@ interface CoreDao {
     @Query("UPDATE raw_notifications SET duplicate_reason=:reason WHERE id=:id")
     suspend fun setDuplicateReason(id: Long, reason: String)
 
+    @Query("UPDATE raw_notifications SET is_duplicate=0, duplicate_of=NULL, duplicate_group_id=:groupId, duplicate_reason=:reason WHERE id=:id")
+    suspend fun markRawTeaserReference(id: Long, groupId: String, reason: String)
+
     @Query("SELECT * FROM raw_notifications WHERE is_duplicate = 0 AND duplicate_reason LIKE 'signal_update:%' ORDER BY id")
     suspend fun getSignalUpdateRawNotifications(): List<RawNotificationEntity>
 
@@ -356,6 +362,42 @@ interface CoreDao {
     @Query("UPDATE signals SET verification_status=:status, final_result=:finalResult, updated_at=:updatedAt WHERE id=:id")
     suspend fun updateSignalVerificationStatus(id: Long, status: String, finalResult: String?, updatedAt: String)
 
+    @Query(
+        "UPDATE signals SET parsing_status = 'teaser_linked', manual_review_status = 'not_required', " +
+            "parsing_explanation = :parsingExplanation, updated_at = :updatedAt WHERE id = :id"
+    )
+    suspend fun updateSignalTeaserLinked(id: Long, parsingExplanation: String?, updatedAt: String)
+
+    @Query(
+        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, r.category, r.title, r.message, " +
+            "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
+            "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
+            "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
+            "tr.entry_hit_at, tr.target_hit_at, tr.stop_loss_hit_at, tr.events_json, tr.detail AS trade_detail, " +
+            "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
+            "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
+            "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json " +
+            "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
+            "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
+            "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
+            "WHERE COALESCE(r.channel, '') = :channel " +
+            "AND LOWER(COALESCE(r.category, '')) IN (:categoryAliases) " +
+            "AND UPPER(COALESCE(s.symbol, '')) = UPPER(:symbol) " +
+            "AND UPPER(COALESCE(s.direction, '')) = UPPER(:direction) " +
+            "AND s.parsing_status = 'waiting_setup' " +
+            "AND r.is_duplicate = 0 " +
+            "AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%') " +
+            "AND r.id <> :excludeRawId " +
+            "ORDER BY COALESCE(r.notification_time, r.received_at) DESC, s.id DESC LIMIT 10"
+    )
+    suspend fun findUnlinkedTeaserSignalsForChannel(
+        channel: String,
+        categoryAliases: List<String>,
+        symbol: String,
+        direction: String,
+        excludeRawId: Long
+    ): List<SignalJoinedRow>
+
     @Query("DELETE FROM signals WHERE id = :id")
     suspend fun deleteSignalById(id: Long): Int
 
@@ -411,7 +453,10 @@ interface CoreDao {
             "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
             "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
             "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
-            "WHERE r.is_duplicate = 0 ORDER BY s.id DESC LIMIT 8"
+            "WHERE r.is_duplicate = 0 " +
+            "AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%') " +
+            "AND s.parsing_status <> 'teaser_linked' " +
+            "ORDER BY s.id DESC LIMIT 8"
     )
     suspend fun getRecentSignalsJoined(): List<SignalJoinedRow>
 
@@ -428,7 +473,8 @@ interface CoreDao {
             "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
             "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
             "WHERE (s.stop_loss IS NULL OR s.targets IS NULL OR s.targets = '' OR s.targets = '[]') " +
-            "AND s.entry_price IS NOT NULL AND s.direction IN ('BUY','SELL') AND s.symbol IS NOT NULL"
+            "AND s.entry_price IS NOT NULL AND s.direction IN ('BUY','SELL') AND s.symbol IS NOT NULL " +
+            "AND s.parsing_status NOT IN ('waiting_setup', 'teaser_linked')"
     )
     suspend fun getSignalsMissingDefaults(): List<SignalJoinedRow>
 
@@ -449,41 +495,42 @@ interface CoreDao {
     suspend fun getAllSignals(): List<SignalEntity>
 
     // Overview & Analytics
-    @Query("SELECT COUNT(*) FROM raw_notifications WHERE is_duplicate = 0")
+    @Query("SELECT COUNT(*) FROM raw_notifications WHERE is_duplicate = 0 AND (duplicate_reason IS NULL OR duplicate_reason NOT LIKE 'teaser_reference:%')")
     suspend fun countPrimaryNotifications(): Int
 
-    @Query("SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id WHERE r.is_duplicate = 0 AND s.parsing_status = 'parsed'")
+    @Query("SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id WHERE r.is_duplicate = 0 AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%') AND s.parsing_status = 'parsed'")
     suspend fun countParsedSignals(): Int
 
-    @Query("SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id WHERE r.is_duplicate = 0 AND s.verification_status IN ('target_hit','stop_loss_hit')")
+    @Query("SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id WHERE r.is_duplicate = 0 AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%') AND s.parsing_status <> 'teaser_linked' AND s.verification_status IN ('target_hit','stop_loss_hit')")
     suspend fun countVerifiedSignals(): Int
 
-    @Query("SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id WHERE r.is_duplicate = 0 AND s.verification_status = 'target_hit'")
+    @Query("SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id WHERE r.is_duplicate = 0 AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%') AND s.parsing_status <> 'teaser_linked' AND s.verification_status = 'target_hit'")
     suspend fun countTargetHits(): Int
 
-    @Query("SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id WHERE r.is_duplicate = 0 AND s.verification_status = 'stop_loss_hit'")
+    @Query("SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id WHERE r.is_duplicate = 0 AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%') AND s.parsing_status <> 'teaser_linked' AND s.verification_status = 'stop_loss_hit'")
     suspend fun countStopLossHits(): Int
 
-    @Query("SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id WHERE r.is_duplicate = 0 AND s.verification_status = 'pending'")
+    @Query("SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id WHERE r.is_duplicate = 0 AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%') AND s.parsing_status NOT IN ('waiting_setup','teaser_linked') AND s.verification_status = 'pending'")
     suspend fun countPendingSignals(): Int
 
-    @Query("SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id WHERE r.is_duplicate = 0 AND s.verification_status IN ('entry_hit','target_hit','stop_loss_hit','ambiguous')")
+    @Query("SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id WHERE r.is_duplicate = 0 AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%') AND s.parsing_status <> 'teaser_linked' AND s.verification_status IN ('entry_hit','target_hit','stop_loss_hit','ambiguous')")
     suspend fun countEnteredSignals(): Int
 
-    @Query("SELECT COUNT(*) FROM raw_notifications WHERE is_duplicate = 0 AND substr(COALESCE(notification_time, received_at), 1, 10) = :todayDate")
+    @Query("SELECT COUNT(*) FROM raw_notifications WHERE is_duplicate = 0 AND (duplicate_reason IS NULL OR duplicate_reason NOT LIKE 'teaser_reference:%') AND substr(COALESCE(notification_time, received_at), 1, 10) = :todayDate")
     suspend fun countTodayNotifications(todayDate: String): Int
 
     @Query(
         "SELECT ROUND(COALESCE(SUM(tr.pnl_amount), 0), 2) FROM trade_results tr " +
             "JOIN signals s ON s.id = tr.signal_id JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-            "WHERE r.is_duplicate = 0 AND tr.pnl_currency = :currency"
+            "WHERE r.is_duplicate = 0 AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%') " +
+            "AND s.parsing_status <> 'teaser_linked' AND tr.pnl_currency = :currency"
     )
     suspend fun sumPnlByCurrency(currency: String): Double
 
-    @Query("SELECT category AS name, COUNT(*) AS value FROM raw_notifications WHERE is_duplicate = 0 GROUP BY category")
+    @Query("SELECT category AS name, COUNT(*) AS value FROM raw_notifications WHERE is_duplicate = 0 AND (duplicate_reason IS NULL OR duplicate_reason NOT LIKE 'teaser_reference:%') GROUP BY category")
     suspend fun getCategoryDistribution(): List<NamedCount>
 
-    @Query("SELECT channel AS name, COUNT(*) AS value FROM raw_notifications WHERE is_duplicate = 0 GROUP BY channel ORDER BY value DESC LIMIT 8")
+    @Query("SELECT channel AS name, COUNT(*) AS value FROM raw_notifications WHERE is_duplicate = 0 AND (duplicate_reason IS NULL OR duplicate_reason NOT LIKE 'teaser_reference:%') GROUP BY channel ORDER BY value DESC LIMIT 8")
     suspend fun getChannelDistribution(): List<NamedCount>
 
     @Query(
@@ -495,14 +542,15 @@ interface CoreDao {
             "COALESCE(SUM(tr.trades_count), 0) AS trades_triggered, " +
             "SUM(CASE WHEN s.verification_status = 'target_hit' THEN 1 ELSE 0 END) AS targets, " +
             "SUM(CASE WHEN s.verification_status = 'stop_loss_hit' THEN 1 ELSE 0 END) AS stops, " +
-            "SUM(CASE WHEN s.verification_status = 'pending' THEN 1 ELSE 0 END) AS pending, " +
+            "SUM(CASE WHEN s.verification_status = 'pending' AND s.parsing_status NOT IN ('waiting_setup','teaser_linked') THEN 1 ELSE 0 END) AS pending, " +
             "ROUND(COALESCE(SUM(CASE WHEN tr.pnl_currency = 'INR' THEN tr.pnl_amount ELSE 0 END), 0), 2) AS pnl_inr, " +
             "ROUND(COALESCE(SUM(CASE WHEN tr.pnl_currency = 'USD' THEN tr.pnl_amount ELSE 0 END), 0), 2) AS pnl_usd, " +
             "ROUND(COALESCE(SUM(CASE WHEN substr(COALESCE(r.notification_time, r.received_at), 1, 10) = :today AND tr.pnl_currency = 'INR' THEN tr.pnl_amount ELSE 0 END), 0), 2) AS today_pnl_inr, " +
             "ROUND(COALESCE(SUM(CASE WHEN substr(COALESCE(r.notification_time, r.received_at), 1, 10) = :today AND tr.pnl_currency = 'USD' THEN tr.pnl_amount ELSE 0 END), 0), 2) AS today_pnl_usd " +
             "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
             "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
-            "WHERE r.is_duplicate = 0 GROUP BY r.channel ORDER BY total DESC"
+            "WHERE r.is_duplicate = 0 AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%') " +
+            "AND s.parsing_status <> 'teaser_linked' GROUP BY r.channel ORDER BY total DESC"
     )
     suspend fun getChannelAnalytics(today: String): List<ChannelAnalyticsRow>
 
@@ -743,6 +791,9 @@ interface VerificationDao {
 
     @Query("SELECT * FROM verification_schedules WHERE signal_id = :signalId LIMIT 1")
     suspend fun getScheduleForSignal(signalId: Long): VerificationScheduleEntity?
+
+    @Query("DELETE FROM verification_schedules WHERE signal_id = :signalId")
+    suspend fun deleteScheduleForSignal(signalId: Long): Int
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertSchedule(schedule: VerificationScheduleEntity): Long

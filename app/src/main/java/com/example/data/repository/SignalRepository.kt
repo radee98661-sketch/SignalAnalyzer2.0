@@ -149,7 +149,9 @@ data class SignalChartData(
     val targetHitAt: String?,
     val stopLossHitAt: String?,
     val events: List<TradeEvent>,
-    val candles: List<Candle>
+    val candles: List<Candle>,
+    val referenceSignalTime: String? = null,
+    val referenceEntryPrice: Double? = null
 )
 
 data class SignalEditPayload(
@@ -313,10 +315,16 @@ class SignalRepository(
         val entryExpiryHours = settings["verification_entry_expiry_hours"]?.toLongOrNull()
             ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
         val monitorDays = SignalLifecyclePolicy.resolveTradeMonitorDays(settings)
+        val teaserWindowMins = (settings["teaser_link_window_minutes"]?.toLongOrNull() ?: SignalIngestionService.DEFAULT_TEASER_LINK_WINDOW_MINUTES)
+            .coerceAtLeast(1L)
         val rules = DefaultRulesEngine.rulesFromJson(settings["default_sl_rules"])
 
         suspend fun loadTodayRecentSignals(categoryAliases: List<String>?): List<EnrichedSignal> {
-            val whereParts = mutableListOf("r.is_duplicate = 0")
+            val whereParts = mutableListOf(
+                "r.is_duplicate = 0",
+                "(r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%')",
+                "s.parsing_status <> 'teaser_linked'"
+            )
             val qArgs = mutableListOf<Any>()
             if (!categoryAliases.isNullOrEmpty()) {
                 val ph = categoryAliases.joinToString(",") { "?" }
@@ -356,7 +364,8 @@ class SignalRepository(
                         extendedIntervalMins = extendedIntervalMins,
                         rules = rules,
                         entryExpiryHours = entryExpiryHours,
-                        monitorDays = monitorDays
+                        monitorDays = monitorDays,
+                        teaserWindowMins = teaserWindowMins
                     )
                 }
         }
@@ -372,6 +381,7 @@ class SignalRepository(
             val today = core.queryInt(
                 SimpleSQLiteQuery(
                     "SELECT COUNT(*) FROM raw_notifications r WHERE r.is_duplicate = 0 " +
+                        "AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%') " +
                         "AND COALESCE(r.notification_time, r.received_at) >= ? " +
                         "AND COALESCE(r.notification_time, r.received_at) < ?",
                     arrayOf(todayStartIso, todayEndIso)
@@ -380,7 +390,8 @@ class SignalRepository(
             val todayParsed = core.queryInt(
                 SimpleSQLiteQuery(
                     "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                        "WHERE r.is_duplicate = 0 AND s.parsing_status = 'parsed' " +
+                        "WHERE r.is_duplicate = 0 AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%') " +
+                        "AND s.parsing_status = 'parsed' " +
                         "AND COALESCE(r.notification_time, r.received_at) >= ? " +
                         "AND COALESCE(r.notification_time, r.received_at) < ?",
                     arrayOf(todayStartIso, todayEndIso)
@@ -416,58 +427,59 @@ class SignalRepository(
         val placeholders = aliases.joinToString(",") { "?" }
         val aliasArgs = aliases.toTypedArray<Any>()
 
+        val notTeaserRef = "(r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%')"
         val total = core.queryInt(
             SimpleSQLiteQuery(
-                "SELECT COUNT(*) FROM raw_notifications r WHERE r.is_duplicate = 0 AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
+                "SELECT COUNT(*) FROM raw_notifications r WHERE r.is_duplicate = 0 AND $notTeaserRef AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
                 aliasArgs
             )
         )
         val parsed = core.queryInt(
             SimpleSQLiteQuery(
                 "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND s.parsing_status = 'parsed' AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
+                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status = 'parsed' AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
                 aliasArgs
             )
         )
         val verified = core.queryInt(
             SimpleSQLiteQuery(
                 "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND s.verification_status IN ('target_hit','stop_loss_hit') AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
+                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND s.verification_status IN ('target_hit','stop_loss_hit') AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
                 aliasArgs
             )
         )
         val targets = core.queryInt(
             SimpleSQLiteQuery(
                 "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND s.verification_status = 'target_hit' AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
+                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND s.verification_status = 'target_hit' AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
                 aliasArgs
             )
         )
         val stops = core.queryInt(
             SimpleSQLiteQuery(
                 "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND s.verification_status = 'stop_loss_hit' AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
+                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND s.verification_status = 'stop_loss_hit' AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
                 aliasArgs
             )
         )
         val pending = core.queryInt(
             SimpleSQLiteQuery(
                 "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND s.verification_status = 'pending' AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
+                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status NOT IN ('waiting_setup','teaser_linked') AND s.verification_status = 'pending' AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
                 aliasArgs
             )
         )
         val entered = core.queryInt(
             SimpleSQLiteQuery(
                 "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND s.verification_status IN ('entry_hit','target_hit','stop_loss_hit','ambiguous') " +
+                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND s.verification_status IN ('entry_hit','target_hit','stop_loss_hit','ambiguous') " +
                     "AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
                 aliasArgs
             )
         )
         val today = core.queryInt(
             SimpleSQLiteQuery(
-                "SELECT COUNT(*) FROM raw_notifications r WHERE r.is_duplicate = 0 " +
+                "SELECT COUNT(*) FROM raw_notifications r WHERE r.is_duplicate = 0 AND $notTeaserRef " +
                     "AND COALESCE(r.notification_time, r.received_at) >= ? " +
                     "AND COALESCE(r.notification_time, r.received_at) < ? " +
                     "AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
@@ -477,7 +489,7 @@ class SignalRepository(
         val todayParsed = core.queryInt(
             SimpleSQLiteQuery(
                 "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND s.parsing_status = 'parsed' " +
+                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status = 'parsed' " +
                     "AND COALESCE(r.notification_time, r.received_at) >= ? " +
                     "AND COALESCE(r.notification_time, r.received_at) < ? " +
                     "AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
@@ -488,7 +500,7 @@ class SignalRepository(
             SimpleSQLiteQuery(
                 "SELECT ROUND(COALESCE(SUM(tr.pnl_amount), 0), 2) FROM trade_results tr " +
                     "JOIN signals s ON s.id = tr.signal_id JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND tr.pnl_currency = 'INR' AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
+                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND tr.pnl_currency = 'INR' AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
                 aliasArgs
             )
         )
@@ -496,14 +508,14 @@ class SignalRepository(
             SimpleSQLiteQuery(
                 "SELECT ROUND(COALESCE(SUM(tr.pnl_amount), 0), 2) FROM trade_results tr " +
                     "JOIN signals s ON s.id = tr.signal_id JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND tr.pnl_currency = 'USD' AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
+                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND tr.pnl_currency = 'USD' AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
                 aliasArgs
             )
         )
         val channels = core.queryNamedCounts(
             SimpleSQLiteQuery(
                 "SELECT COALESCE(NULLIF(TRIM(r.channel),''), 'Unknown') AS name, COUNT(*) AS value " +
-                    "FROM raw_notifications r WHERE r.is_duplicate = 0 AND LOWER(COALESCE(r.category,'')) IN ($placeholders) " +
+                    "FROM raw_notifications r WHERE r.is_duplicate = 0 AND $notTeaserRef AND LOWER(COALESCE(r.category,'')) IN ($placeholders) " +
                     "GROUP BY COALESCE(NULLIF(TRIM(r.channel),''), 'Unknown') ORDER BY value DESC LIMIT 12",
                 aliasArgs
             )
@@ -558,6 +570,8 @@ class SignalRepository(
         val entryExpiryHours = settings["verification_entry_expiry_hours"]?.toLongOrNull()
             ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
         val monitorDays = SignalLifecyclePolicy.resolveTradeMonitorDays(settings)
+        val teaserWindowMins = (settings["teaser_link_window_minutes"]?.toLongOrNull() ?: SignalIngestionService.DEFAULT_TEASER_LINK_WINDOW_MINUTES)
+            .coerceAtLeast(1L)
         val rules = DefaultRulesEngine.rulesFromJson(settings["default_sl_rules"])
 
         val where = mutableListOf<String>()
@@ -595,16 +609,19 @@ class SignalRepository(
         }
 
         when (notificationFilter.lowercase(Locale.US)) {
-            "primary" -> where += "r.is_duplicate = 0 AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'signal_update:%')"
+            "primary" -> where += "r.is_duplicate = 0 AND (r.duplicate_reason IS NULL OR (r.duplicate_reason NOT LIKE 'signal_update:%' AND r.duplicate_reason NOT LIKE 'teaser_reference:%')) AND s.parsing_status <> 'teaser_linked'"
             "duplicates" -> where += "r.is_duplicate = 1"
             "updates" -> where += "r.is_duplicate = 0 AND r.duplicate_reason LIKE 'signal_update:%'"
+            "references" -> where += "r.is_duplicate = 0 AND (r.duplicate_reason LIKE 'teaser_reference:%' OR s.parsing_status = 'teaser_linked')"
         }
 
         when (val st = status.trim().lowercase(Locale.US)) {
+            "waiting_setup" -> where += "s.parsing_status = 'waiting_setup'"
             "needs_review" -> where += "(s.parsing_status = 'needs_review' OR s.manual_review_status = 'required')"
             "manual_needed" -> where += "(s.parsing_status = 'needs_review' OR s.manual_review_status = 'required' OR (vs.status = 'manual_required' AND s.verification_status NOT IN ('target_hit','stop_loss_hit','ambiguous','entry_not_hit')))"
             "scheduled" -> where += "(vs.status IN ('scheduled','processing') OR vs.next_scheduled_at IS NOT NULL)"
-            "pending", "awaiting_market_data", "historical_data_missing", "entry_hit", "target_hit", "stop_loss_hit", "entry_not_hit", "ambiguous" -> {
+            "pending" -> where += "s.verification_status = 'pending' AND s.parsing_status NOT IN ('waiting_setup', 'teaser_linked')"
+            "awaiting_market_data", "historical_data_missing", "entry_hit", "target_hit", "stop_loss_hit", "entry_not_hit", "ambiguous" -> {
                 where += "s.verification_status = ?"
                 args += st
             }
@@ -644,7 +661,17 @@ class SignalRepository(
                     .thenByDescending { it.id }
             )
         val enriched = rawRows.map {
-            enrichSignal(it, initialWait, repeatMins, fastPhaseMins, extendedIntervalMins, rules, entryExpiryHours, monitorDays)
+            enrichSignal(
+                row = it,
+                initialWait = initialWait,
+                repeatMins = repeatMins,
+                fastPhaseMins = fastPhaseMins,
+                extendedIntervalMins = extendedIntervalMins,
+                rules = rules,
+                entryExpiryHours = entryExpiryHours,
+                monitorDays = monitorDays,
+                teaserWindowMins = teaserWindowMins
+            )
         }
         return when (tpFilter.trim().lowercase(Locale.US)) {
             "tp1_plus" -> enriched.filter { it.maxTpHit >= 1 }
@@ -1228,7 +1255,9 @@ class SignalRepository(
             }
         } else null
         val sigDt = TimeUtils.notificationInstant(record.notificationTime, record.receivedAt)
-        val chartStart = TimeUtils.truncateToMinute(sigDt).toString()
+        val refDt = record.referenceSignalTime?.let { TimeUtils.parseUtcInstant(it) }
+        val earliestChartDt = if (refDt != null && refDt.isBefore(sigDt)) refDt else sigDt
+        val chartStart = TimeUtils.truncateToMinute(earliestChartDt).toString()
         val candles = db.marketDao().getCandlesSince(
             provider = provider,
             symbol = cacheSym,
@@ -1257,7 +1286,9 @@ class SignalRepository(
             targetHitAt = record.targetHitAt,
             stopLossHitAt = record.stopLossHitAt,
             events = JsonUtils.jsonToEvents(record.eventsJson),
-            candles = candles
+            candles = candles,
+            referenceSignalTime = record.referenceSignalTime,
+            referenceEntryPrice = record.referenceEntryPrice
         )
     }
 
@@ -1305,9 +1336,10 @@ class SignalRepository(
             "unparsed" -> where += "s.id IS NULL"
         }
         when (notificationFilter.lowercase(Locale.US)) {
-            "primary" -> where += "r.is_duplicate = 0 AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'signal_update:%')"
+            "primary" -> where += "r.is_duplicate = 0 AND (r.duplicate_reason IS NULL OR (r.duplicate_reason NOT LIKE 'signal_update:%' AND r.duplicate_reason NOT LIKE 'teaser_reference:%'))"
             "duplicates" -> where += "r.is_duplicate = 1"
             "updates" -> where += "r.is_duplicate = 0 AND r.duplicate_reason LIKE 'signal_update:%'"
+            "references" -> where += "r.is_duplicate = 0 AND r.duplicate_reason LIKE 'teaser_reference:%'"
         }
 
         val sql = buildString {
@@ -1967,22 +1999,26 @@ class SignalRepository(
         extendedIntervalMins: Int = 60,
         rules: Map<String, DefaultSlCategoryRule> = emptyMap(),
         entryExpiryHours: Long = SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS,
-        monitorDays: Long = SignalLifecyclePolicy.DEFAULT_TRADE_MONITOR_DAYS
+        monitorDays: Long = SignalLifecyclePolicy.DEFAULT_TRADE_MONITOR_DAYS,
+        teaserWindowMins: Long = SignalIngestionService.DEFAULT_TEASER_LINK_WINDOW_MINUTES
     ): EnrichedSignal {
         val nowUtc = Instant.now()
         val sigDt = TimeUtils.notificationInstant(row.notificationTime, row.receivedAt)
         val ageMins = maxOf(0.0, Duration.between(sigDt, nowUtc).seconds / 60.0)
         val sStatus = row.schedulerStatus
+        val isWaitingTeaser = row.parsingStatus == "waiting_setup"
+        val isLinkedTeaser = row.parsingStatus == "teaser_linked"
         val closedBySlAfterTp = (row.closedBySlAfterTp ?: 0) == 1
         val allTargetsHit = (row.allTargetsHit ?: 0) == 1
         val maxTpHit = row.maxTpHit ?: 0
         val isTerminalStatus = row.verificationStatus in setOf("stop_loss_hit", "ambiguous", "entry_not_hit") ||
             allTargetsHit || closedBySlAfterTp
-        val isAutoScheduled = !isTerminalStatus && sStatus != "expired" && sStatus != "completed" &&
+        val isAutoScheduled = !isWaitingTeaser && !isLinkedTeaser && !isTerminalStatus && sStatus != "expired" && sStatus != "completed" &&
             (sStatus in setOf("scheduled", "processing") || !row.nextScheduledAt.isNullOrBlank())
         val isRecent = ageMins <= fastPhaseMins.toDouble()
-        val isManualMarket = sStatus == "manual_required" && !isTerminalStatus && row.verificationStatus != "target_hit"
-        val isManualNeeded = row.parsingStatus == "needs_review" || row.manualReviewStatus == "required" || isManualMarket
+        val isManualMarket = !isWaitingTeaser && !isLinkedTeaser && sStatus == "manual_required" && !isTerminalStatus && row.verificationStatus != "target_hit"
+        val isManualNeeded = !isWaitingTeaser && !isLinkedTeaser &&
+            (row.parsingStatus == "needs_review" || row.manualReviewStatus == "required" || isManualMarket)
         val expl = row.parsingExplanation.orEmpty()
         val targets = JsonUtils.jsonToDoubleList(row.targets)
         val additionalEntries = JsonUtils.jsonToDoubleList(row.additionalEntries)
@@ -1992,6 +2028,8 @@ class SignalRepository(
         val firstDt = row.firstScheduledAt?.let { TimeUtils.parseUtcInstant(it) }
             ?: sigDt.plus(Duration.ofMinutes(initialWait.toLong()))
         val monitoringPhase = when {
+            isWaitingTeaser -> "waiting_setup"
+            isLinkedTeaser -> "completed"
             sStatus == "completed" || isTerminalStatus -> "completed"
             sStatus == "expired" -> "expired"
             isManualMarket -> "manual_required"
@@ -2081,7 +2119,8 @@ class SignalRepository(
                 allTargetsHit = allTargetsHit,
                 closedBySlAfterTp = closedBySlAfterTp,
                 entryExpiryHours = entryExpiryHours,
-                monitorDays = monitorDays
+                monitorDays = monitorDays,
+                teaserWindowMins = teaserWindowMins
             ),
             maxTpHit = maxTpHit,
             allTargetsHit = allTargetsHit,
@@ -2107,7 +2146,8 @@ class SignalRepository(
         allTargetsHit: Boolean,
         closedBySlAfterTp: Boolean,
         entryExpiryHours: Long = SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS,
-        monitorDays: Long = SignalLifecyclePolicy.DEFAULT_TRADE_MONITOR_DAYS
+        monitorDays: Long = SignalLifecyclePolicy.DEFAULT_TRADE_MONITOR_DAYS,
+        teaserWindowMins: Long = SignalIngestionService.DEFAULT_TEASER_LINK_WINDOW_MINUTES
     ): String {
         val pStatus = row.parsingStatus
         val vStatus = row.verificationStatus
@@ -2115,6 +2155,14 @@ class SignalRepository(
         val lastRes = row.lastResult
         val tradeDetail = row.tradeDetail
 
+        if (pStatus == "waiting_setup") {
+            val ch = row.channel?.takeIf { it.isNotBlank() } ?: "this channel"
+            val entryHint = row.entryPrice?.let { " (ref entry ${DefaultRulesEngine.formatG(it)} saved)" } ?: ""
+            return "Waiting for full setup within ${teaserWindowMins}m on $ch$entryHint — auto-verification starts once the full trade arrives."
+        }
+        if (pStatus == "teaser_linked") {
+            return "Archived teaser reference — merged into follow-up full setup."
+        }
         if (pStatus == "needs_review") {
             return "Needs manual review: parser could not extract all required fields (Symbol, Direction, or Entry)."
         }

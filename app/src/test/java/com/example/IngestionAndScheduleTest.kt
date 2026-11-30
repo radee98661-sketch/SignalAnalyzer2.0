@@ -131,7 +131,7 @@ class IngestionAndScheduleTest {
         assertEquals("imported", st1)
 
         val sigBefore = db.coreDao().getSignalsByRawId(rawId1!!).single()
-        assertEquals("needs_review", sigBefore.parsingStatus)
+        assertEquals("waiting_setup", sigBefore.parsingStatus)
         assertNull(db.verificationDao().getScheduleForSignal(sigBefore.id))
 
         // Channel edits the same Telegram message (same notificationId) with full signal details

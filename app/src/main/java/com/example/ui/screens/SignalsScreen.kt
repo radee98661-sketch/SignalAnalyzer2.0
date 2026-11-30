@@ -10,6 +10,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -784,6 +785,9 @@ private fun SignalAccordionCard(
                             if (isMarketNow) {
                                 MicroBadge("MKT", SignalBlueContainer, SignalBlue)
                             }
+                            if (!r.referenceSignalTime.isNullOrBlank()) {
+                                MicroBadge("REF", AmberContainer, AmberWarn)
+                            }
                             if (isEdited) {
                                 MicroBadge("EDITED", AmberContainer, AmberWarn)
                             }
@@ -832,10 +836,11 @@ private fun SignalAccordionCard(
                         isAutoScheduled = sig.isAutoScheduled,
                         closedBySlAfterTp = sig.closedBySlAfterTp,
                         maxTpHit = sig.maxTpHit,
-                        monitoringPhase = sig.monitoringPhase
+                        monitoringPhase = sig.monitoringPhase,
+                        parsingStatus = r.parsingStatus
                     )
                     MonitoringPhasePill(sig.monitoringPhase)
-                    if (r.parsingStatus != "parsed") {
+                    if (r.parsingStatus == "needs_review") {
                         Surface(
                             onClick = onEdit,
                             color = AmberContainer,
@@ -872,16 +877,39 @@ private fun SignalAccordionCard(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         // Status banner
+                        val isBannerWarn = sig.isManualNeeded || r.parsingStatus == "waiting_setup"
                         Text(
                             sig.statusReason,
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (sig.isManualNeeded) AmberWarn else SignalBlue,
+                            color = if (isBannerWarn) AmberWarn else SignalBlue,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(if (sig.isManualNeeded) AmberContainer.copy(alpha = 0.45f) else SignalBlueContainer.copy(alpha = 0.45f))
+                                .background(if (isBannerWarn) AmberContainer.copy(alpha = 0.45f) else SignalBlueContainer.copy(alpha = 0.45f))
                                 .padding(10.dp)
                         )
+
+                        // Teaser Reference -> Full Setup Timeline strip
+                        if (!r.referenceSignalTime.isNullOrBlank()) {
+                            val refPricePart = r.referenceEntryPrice?.let { " @ $it" } ?: ""
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(AmberContainer.copy(alpha = 0.35f))
+                                    .border(1.dp, AmberWarn.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 10.dp, vertical = 7.dp)
+                                    .testTag("signal_ref_timeline_${r.id}"),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "REF ${formatShortTimestamp(r.referenceSignalTime)}$refPricePart  →  FULL ${formatShortTimestamp(r.notificationTime)}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+                                    color = AmberWarn
+                                )
+                            }
+                        }
 
                         // Action Buttons
                         Row(
@@ -923,12 +951,16 @@ private fun SignalAccordionCard(
                                     style = MaterialTheme.typography.titleSmall
                                 )
                                 sig.legs.forEach { lg ->
+                                    val isRefLeg = lg.leg == 1 &&
+                                        r.referenceEntryPrice != null &&
+                                        kotlin.math.abs(lg.entryPrice - r.referenceEntryPrice) < 1e-8
+                                    val legName = if (isRefLeg) "Entry 1 (Ref)" else "Entry ${lg.leg}"
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
                                         Text(
-                                            "Entry ${lg.leg} @ ${lg.entryPrice} (${lg.outcome})",
+                                            "$legName @ ${lg.entryPrice} (${lg.outcome})",
                                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
                                             color = if (lg.entered) TextPrimary else TextSecondary
                                         )

@@ -232,8 +232,13 @@ fun OverviewScreen(
                                     )
                                     DirectionPill(s.row.direction)
                                 }
+                                val entrySummary = when {
+                                    s.row.entryPrice != null -> s.row.entryPrice.toString()
+                                    s.row.parsingStatus == "waiting_setup" -> "Waiting"
+                                    else -> s.row.entryMode
+                                }
                                 Text(
-                                    "$sentTimeLabel • ${s.row.channel ?: "—"} • Entry: ${s.row.entryPrice ?: s.row.entryMode}",
+                                    "$sentTimeLabel • ${s.row.channel ?: "—"} • Entry: $entrySummary",
                                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
                                     color = TextSecondary
                                 )
@@ -244,7 +249,8 @@ fun OverviewScreen(
                                 isAutoScheduled = s.isAutoScheduled,
                                 closedBySlAfterTp = s.closedBySlAfterTp,
                                 maxTpHit = s.maxTpHit,
-                                monitoringPhase = s.monitoringPhase
+                                monitoringPhase = s.monitoringPhase,
+                                parsingStatus = s.row.parsingStatus
                             )
                         }
                     }

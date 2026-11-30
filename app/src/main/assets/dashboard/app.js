@@ -319,7 +319,13 @@ function updateBatchBar() {
   }
 }
 
-function statusBadge(status, isManualNeeded, isAutoScheduled, closedBySlAfterTp = false, maxTpHit = 0, monitoringPhase = '') {
+function statusBadge(status, isManualNeeded, isAutoScheduled, closedBySlAfterTp = false, maxTpHit = 0, monitoringPhase = '', parsingStatus = '') {
+  if (parsingStatus === 'waiting_setup') {
+    return '<span class="pill badge-orange">Waiting for Setup</span>';
+  }
+  if (parsingStatus === 'teaser_linked') {
+    return '<span class="pill badge-muted">Linked Ref</span>';
+  }
   if (status === 'target_hit' && closedBySlAfterTp) {
     return `<span class="pill badge-green">TP${Math.max(1, maxTpHit)} ✓ → SL Closed</span>`;
   }
@@ -415,10 +421,12 @@ function buildLegsHtml(r) {
                 : lg.outcome === 'ambiguous'
                   ? 'Ambiguous candle'
                   : 'Open (Monitoring)';
+          const isRefLeg = Number(lg.leg) === 1 && r.reference_entry_price != null && Math.abs(Number(lg.entry_price) - Number(r.reference_entry_price)) < 1e-8;
+          const legLabel = isRefLeg ? 'Entry 1 (Ref)' : `Entry ${lg.leg}`;
           return `
             <div class="leg-item ${entered ? 'leg-active' : 'leg-idle'}">
               <div class="leg-head">
-                <b>Entry ${esc(lg.leg)}: ${esc(lg.entry_price)}</b>
+                <b>${esc(legLabel)}: ${esc(lg.entry_price)}</b>
                 <span class="${pnlCls}"><b>${entered ? esc(fmtPnl(mPnl, lg.currency || r.pnl_currency)) : '—'}</b></span>
               </div>
               <div class="leg-meta">
@@ -450,12 +458,27 @@ function buildTimelineHtml(r) {
     if (ev.type === 'ambiguous' && !ambEvent) ambEvent = ev;
   }
   const allEntries = [r.entry_price, ...(r.additional_entries || [])].filter(v => v != null);
-  const steps = [{ state: 'done', title: 'Signal Sent', price: allEntries.length ? `Entry @ ${allEntries.join(' / ')}` : '—', time: fmtDateTime(r.notification_time) }];
+  const steps = [];
+  if (r.reference_signal_time) {
+    steps.push({
+      state: 'done',
+      title: 'Teaser Reference',
+      price: r.reference_entry_price != null ? `Ref Entry @ ${r.reference_entry_price}` : 'Direction / Symbol alert',
+      time: fmtDateTime(r.reference_signal_time)
+    });
+  }
+  steps.push({
+    state: 'done',
+    title: r.reference_signal_time ? 'Full Setup Sent' : 'Signal Sent',
+    price: allEntries.length ? `Entry @ ${allEntries.join(' / ')}` : '—',
+    time: fmtDateTime(r.notification_time)
+  });
   if (allEntries.length > 1) {
     allEntries.forEach((eVal, idx) => {
       const legNum = idx + 1;
       const hitEv = entryEvents.find(e => Number(e.leg) === legNum) || entryEvents[idx];
-      steps.push({ state: hitEv ? 'done' : 'wait', title: `Entry ${legNum}`, price: `${eVal}`, time: hitEv ? fmtDateTime(hitEv.candle_time) : 'Not reached yet' });
+      const isRefLeg = legNum === 1 && r.reference_entry_price != null && Math.abs(Number(eVal) - Number(r.reference_entry_price)) < 1e-8;
+      steps.push({ state: hitEv ? 'done' : 'wait', title: isRefLeg ? 'Entry 1 (Ref)' : `Entry ${legNum}`, price: `${eVal}`, time: hitEv ? fmtDateTime(hitEv.candle_time) : 'Not reached yet' });
     });
   } else {
     const entryEvent = entryEvents[0] || null;
@@ -498,7 +521,7 @@ function computeChartSignature(chartData, signalObj = null) {
   const evSig = (chartData.events || [])
     .map(e => `${e.type || ''}:${e.candle_time || ''}:${e.price ?? ''}:${e.label || ''}:${e.leg ?? ''}`)
     .join(';');
-  const lvlSig = `${chartData.entry_price ?? ''}|${(chartData.additional_entries || []).join(',')}|${chartData.stop_loss ?? ''}|${(chartData.targets || []).join(',')}|${chartData.direction || ''}|${chartData.notification_time || ''}`;
+  const lvlSig = `${chartData.entry_price ?? ''}|${(chartData.additional_entries || []).join(',')}|${chartData.stop_loss ?? ''}|${(chartData.targets || []).join(',')}|${chartData.direction || ''}|${chartData.notification_time || ''}|${chartData.reference_signal_time || ''}|${chartData.reference_entry_price ?? ''}`;
   const metaSig = `${chartData.provider || ''}|${chartData.trading_symbol || ''}|${chartData.resolved_symbol || ''}`;
   const hdrSig = signalObj
     ? `${signalObj.symbol || ''}|${signalObj.direction || ''}|${signalObj.verification_status || ''}|${signalObj.max_tp_hit || 0}|${signalObj.closed_by_sl_after_tp ? 1 : 0}|${signalObj.is_manual_needed ? 1 : 0}|${signalObj.is_auto_scheduled ? 1 : 0}|${signalObj.trades_count || 0}`
@@ -708,9 +731,24 @@ class CandlestickChartController {
       if (!this.markersByIdx.has(idx)) this.markersByIdx.set(idx, []);
       this.markersByIdx.get(idx).push(item);
     };
-    const sigIdx = this._nearestIdx(this.chartData.notification_time);
-    if (sigIdx >= 0) {
-      addMarker(sigIdx, 'SIG', '#94a3bd', this.candles[sigIdx].close, `Signal Sent (${fmtDateTime(this.chartData.notification_time)})`);
+    this.refIdx = this.chartData.reference_signal_time ? this._nearestIdx(this.chartData.reference_signal_time) : -1;
+    this.sigIdx = this._nearestIdx(this.chartData.notification_time);
+    const hasRef = Boolean(this.chartData.reference_signal_time && this.refIdx >= 0);
+    if (hasRef) {
+      const refPrice = this.chartData.reference_entry_price != null ? Number(this.chartData.reference_entry_price) : this.candles[this.refIdx].close;
+      const refDesc = this.chartData.reference_entry_price != null
+        ? `Teaser Ref @ ${this.chartData.reference_entry_price} (${fmtDateTime(this.chartData.reference_signal_time)})`
+        : `Teaser Ref Sent (${fmtDateTime(this.chartData.reference_signal_time)})`;
+      addMarker(this.refIdx, 'REF', '#f59e0b', refPrice, refDesc);
+    }
+    if (this.sigIdx >= 0) {
+      addMarker(
+        this.sigIdx,
+        hasRef ? 'FULL' : 'SIG',
+        hasRef ? '#60a5fa' : '#94a3bd',
+        this.candles[this.sigIdx].close,
+        `${hasRef ? 'Full Setup Sent' : 'Signal Sent'} (${fmtDateTime(this.chartData.notification_time)})`
+      );
     }
     for (const ev of (this.chartData.events || [])) {
       const idx = this._nearestIdx(ev.candle_time);
@@ -973,6 +1011,32 @@ class CandlestickChartController {
       ctx.fillStyle = '#7f91b0'; ctx.fillText(fmtCompactPrice(p), width - pad.right + 5, y + 3);
     }
     ctx.save(); ctx.beginPath(); ctx.rect(pad.left, pad.top - 14, plotW, plotH + 14); ctx.clip();
+    // Dual vertical dashed time guides for REF (teaser) & FULL (follow-up)
+    if (chartData.reference_signal_time && this.refIdx >= 0) {
+      const drawTimeGuide = (idx, label, color) => {
+        if (idx < startIdx || idx > endIdx) return;
+        const gx = xOf(idx);
+        ctx.save();
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(gx, pad.top);
+        ctx.lineTo(gx, height - pad.bottom);
+        ctx.stroke();
+        ctx.restore();
+        ctx.fillStyle = color;
+        ctx.font = 'bold 9px ui-monospace, monospace';
+        const tw = ctx.measureText(label).width + 8;
+        const tx = Math.max(pad.left, Math.min(width - pad.right - tw, gx - tw / 2));
+        ctx.fillRect(tx, pad.top - 13, tw, 12);
+        ctx.fillStyle = '#090f1d';
+        ctx.fillText(label, tx + 4, pad.top - 4);
+        ctx.font = '10px ui-monospace, monospace';
+      };
+      drawTimeGuide(this.refIdx, 'REF', '#f59e0b');
+      drawTimeGuide(this.sigIdx, 'FULL', '#60a5fa');
+    }
     const drawLevel = (price, label, color) => {
       if (price == null || isNaN(Number(price))) return;
       const num = Number(price); if (num < minP || num > maxP) return;
@@ -980,7 +1044,9 @@ class CandlestickChartController {
       ctx.save(); ctx.setLineDash([4, 4]); ctx.strokeStyle = color; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(width - pad.right, y); ctx.stroke(); ctx.restore();
       ctx.fillStyle = color; ctx.font = 'bold 10px ui-monospace, monospace'; ctx.fillText(`${label}: ${fmtCompactPrice(num)}`, pad.left + 4, Math.max(12, y - 3)); ctx.font = '10px ui-monospace, monospace';
     };
-    drawLevel(chartData.entry_price, 'E1', '#60a5fa');
+    const e1IsRef = chartData.reference_entry_price != null && chartData.entry_price != null &&
+      Math.abs(Number(chartData.entry_price) - Number(chartData.reference_entry_price)) < 1e-8;
+    drawLevel(chartData.entry_price, e1IsRef ? 'E1 (Ref)' : 'E1', e1IsRef ? '#f59e0b' : '#60a5fa');
     (chartData.additional_entries || []).forEach((eVal, i) => drawLevel(eVal, `E${i + 2}`, '#60a5fa'));
     drawLevel(chartData.stop_loss, 'SL', '#ff7285');
     (chartData.targets || []).forEach((tVal, i) => drawLevel(tVal, `TP${i + 1}`, '#62d6a5'));
@@ -1156,7 +1222,7 @@ function computeCardSignature(r, pnlBasis) {
     r.trades_count || 0, r.max_tp_hit || 0, r.all_targets_hit ? 1 : 0, r.closed_by_sl_after_tp ? 1 : 0,
     r.monitoring_phase || '', r.age_minutes ?? '', r.is_manual_needed ? 1 : 0, r.is_auto_scheduled ? 1 : 0,
     r.is_historical ? 1 : 0, r.next_scheduled_at || '', r.status_reason || '',
-    r.channel || '', r.category || '', r.notification_time || '', r.message || '',
+    r.channel || '', r.category || '', r.notification_time || '', r.reference_signal_time || '', r.reference_entry_price ?? '', r.message || '',
     pnlBasis || 'tp1', legsSig, evSig, tpSig
   ].join('|');
 }
@@ -1165,7 +1231,7 @@ function buildCardHeaderInnerHtml(r, isExpanded, isChecked) {
   const dirClass = r.direction === 'BUY' ? 'dir-buy' : r.direction === 'SELL' ? 'dir-sell' : 'dir-none';
   const isMarketNow = r.entry_mode === 'market_now';
   const isEdited = isEditedSignal(r);
-  const needsReview = r.parsing_status !== 'parsed';
+  const needsReview = r.parsing_status === 'needs_review';
   const optionMeta = (r.strike_price || r.option_type) ? ` ${r.strike_price || ''} ${r.option_type || ''}` : '';
   return `
       <label class="card-check" onclick="event.stopPropagation()">
@@ -1177,6 +1243,7 @@ function buildCardHeaderInnerHtml(r, isExpanded, isChecked) {
           <strong class="card-symbol">${esc(r.symbol || 'UNPARSED')}${esc(optionMeta)}</strong>
           ${r.direction ? `<span class="dir-pill ${dirClass}">${esc(r.direction)}</span>` : ''}
           ${isMarketNow ? '<span class="micro-badge micro-mkt">MKT</span>' : ''}
+          ${r.reference_signal_time ? '<span class="micro-badge micro-edited">REF</span>' : ''}
           ${isEdited ? '<span class="micro-badge micro-edited">EDITED</span>' : ''}
           <span class="cat-pill">${esc(r.category || '')}</span>
           <span class="card-channel">${esc(r.channel || '')}</span>
@@ -1189,15 +1256,20 @@ function buildCardHeaderInnerHtml(r, isExpanded, isChecked) {
         ${pnlBadge(r.basis_pnl_amount ?? r.pnl_amount, r.pnl_currency, r.trades_count)}
         ${phaseBadge(r.monitoring_phase)}
         ${needsReview ? `<button type="button" class="quick-fix-chip" data-quick-fix="${r.id}">Quick Fix &#x270E;</button>` : ''}
-        ${statusBadge(r.verification_status, r.is_manual_needed, r.is_auto_scheduled, r.closed_by_sl_after_tp, r.max_tp_hit, r.monitoring_phase)}
+        ${statusBadge(r.verification_status, r.is_manual_needed, r.is_auto_scheduled, r.closed_by_sl_after_tp, r.max_tp_hit, r.monitoring_phase, r.parsing_status)}
         <span class="chevron">${isExpanded ? '▲' : '▼'}</span>
       </div>`;
 }
 
 function buildCardStatusHtml(r) {
+  const refStrip = r.reference_signal_time
+    ? `<div class="muted" style="margin-top:4px;color:#f59e0b"><b>REF → FULL:</b> Teaser ${esc(fmtShortTime(r.reference_signal_time))}${r.reference_entry_price != null ? ` @ ${esc(r.reference_entry_price)}` : ''} &rarr; Full ${esc(fmtShortTime(r.notification_time))}</div>`
+    : '';
+  const isWarn = r.is_manual_needed || r.parsing_status === 'waiting_setup';
   return `
-      <div class="status-banner ${r.is_manual_needed ? 'banner-warn' : 'banner-info'}">
+      <div class="status-banner ${isWarn ? 'banner-warn' : 'banner-info'}">
         <b>Status &amp; Schedule:</b> ${esc(r.status_reason)}
+        ${refStrip}
         ${r.next_scheduled_at ? `<div class="muted" style="margin-top:4px">Next automatic candle fetch: <b>${esc(fmtDateTime(r.next_scheduled_at))}</b></div>` : ''}
       </div>`;
 }
@@ -1230,7 +1302,7 @@ function buildCardRawHtml(r) {
 function createSignalCardElement(r) {
   const isExpanded = expandedSignals.has(r.id);
   const isChecked = selectedSignals.has(r.id);
-  const needsReview = r.parsing_status !== 'parsed';
+  const needsReview = r.parsing_status === 'needs_review';
   const card = document.createElement('div');
   card.className = `signal-card ${isExpanded ? 'open' : ''} ${needsReview ? 'card-needs-review' : ''}`;
   card.dataset.cardId = String(r.id);

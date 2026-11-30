@@ -446,6 +446,7 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
     var entryExpiryHours by remember { mutableStateOf("6") }
     var monitorDays by remember { mutableStateOf("2") }
     var dupWindow by remember { mutableStateOf("10") }
+    var teaserLinkWindow by remember { mutableStateOf("15") }
     var tolerance by remember { mutableStateOf("0") }
     var autoVerify by remember { mutableStateOf(true) }
 
@@ -457,6 +458,7 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
         entryExpiryHours = settings["verification_entry_expiry_hours"] ?: "6"
         monitorDays = settings["verification_expiry_days"] ?: "2"
         dupWindow = settings["duplicate_window_minutes"] ?: "10"
+        teaserLinkWindow = settings["teaser_link_window_minutes"] ?: "15"
         tolerance = settings["entry_tolerance"] ?: "0"
         autoVerify = (settings["automatic_verification_enabled"] ?: "true").equals("true", ignoreCase = true)
     }
@@ -469,7 +471,7 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
         item {
             SectionCard(
                 title = "Verification & Two-Phase Scheduler",
-                subtitle = "Same-day auto-monitoring: idle wait first, fast checks in hour 1, hourly after. Untriggered entries auto-close after Entry Valid (hrs) or market close; open trades auto-close after Max Monitor (days) (default 2d)."
+                subtitle = "Same-day auto-monitoring: idle wait first, fast checks in hour 1, hourly after. Untriggered entries auto-close after Entry Valid (hrs) or market close; open trades auto-close after Max Monitor (days) (default 2d). Crypto/Forex teasers link within Teaser Link (m)."
             ) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = initialWait, onValueChange = { initialWait = it }, label = { Text("Idle Wait (m)") }, modifier = Modifier.weight(1f), singleLine = true)
@@ -497,8 +499,15 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = dupWindow, onValueChange = { dupWindow = it }, label = { Text("Dup Window (m)") }, modifier = Modifier.weight(1f), singleLine = true)
-                    OutlinedTextField(value = tolerance, onValueChange = { tolerance = it }, label = { Text("Entry Tolerance") }, modifier = Modifier.weight(1f), singleLine = true)
+                    OutlinedTextField(
+                        value = teaserLinkWindow,
+                        onValueChange = { teaserLinkWindow = it },
+                        label = { Text("Teaser Link (m)") },
+                        modifier = Modifier.weight(1f).testTag("settings_teaser_link_window"),
+                        singleLine = true
+                    )
                 }
+                OutlinedTextField(value = tolerance, onValueChange = { tolerance = it }, label = { Text("Entry Tolerance") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -510,6 +519,7 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
                 Button(
                     onClick = {
                         val safeDays = monitorDays.trim().toLongOrNull()?.coerceIn(1L, 30L) ?: 2L
+                        val safeTeaserWindow = teaserLinkWindow.trim().toLongOrNull()?.coerceIn(1L, 180L) ?: 15L
                         viewModel.saveSettings(
                             mapOf(
                                 "verification_initial_wait_minutes" to initialWait.trim(),
@@ -520,6 +530,7 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
                                 "verification_expiry_days" to safeDays.toString(),
                                 "verification_expiry_hours" to (safeDays * 24L).toString(),
                                 "duplicate_window_minutes" to dupWindow.trim(),
+                                "teaser_link_window_minutes" to safeTeaserWindow.toString(),
                                 "entry_tolerance" to tolerance.trim(),
                                 "automatic_verification_enabled" to autoVerify.toString()
                             )

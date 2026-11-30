@@ -152,11 +152,29 @@ fun OhlcChartCanvas(
         return best
     }
 
-    val markers = remember(chartData) {
+    val refIdx = remember(chartData, candleTimesMs) { nearestIdx(chartData.referenceSignalTime) }
+    val sigIdx = remember(chartData, candleTimesMs) { nearestIdx(chartData.notificationTime) }
+
+    val markers = remember(chartData, refIdx, sigIdx) {
         val list = mutableListOf<ChartMarker>()
-        val sigIdx = nearestIdx(chartData.notificationTime)
+        val hasRef = !chartData.referenceSignalTime.isNullOrBlank() && refIdx in candles.indices
+        if (hasRef) {
+            val refPrice = chartData.referenceEntryPrice ?: candles[refIdx].close
+            val refDetail = if (chartData.referenceEntryPrice != null) {
+                "Teaser Ref @ ${formatCompactPrice(chartData.referenceEntryPrice)}"
+            } else {
+                "Teaser Ref Sent"
+            }
+            list += ChartMarker(refIdx, "REF", AmberWarn, refPrice, refDetail)
+        }
         if (sigIdx in candles.indices) {
-            list += ChartMarker(sigIdx, "SIG", TextSecondary, candles[sigIdx].close, "Signal Sent")
+            list += ChartMarker(
+                idx = sigIdx,
+                label = if (hasRef) "FULL" else "SIG",
+                color = if (hasRef) SignalBlue else TextSecondary,
+                price = candles[sigIdx].close,
+                detail = if (hasRef) "Full Setup Sent" else "Signal Sent"
+            )
         }
         for (ev in chartData.events) {
             val idx = nearestIdx(ev.candleTime)
@@ -305,7 +323,8 @@ fun OhlcChartCanvas(
             text = if (scrubMode) {
                 "Scrub active • Drag across chart to inspect OHLC & Entry delta"
             } else {
-                "${candles.size} bars • ${chartData.provider} (${chartData.tradingSymbol ?: chartData.resolvedSymbol}) • Pinch/pan or long-press to scrub"
+                val refTag = if (!chartData.referenceSignalTime.isNullOrBlank()) " • REF → FULL" else ""
+                "${candles.size} bars • ${chartData.provider} (${chartData.tradingSymbol ?: chartData.resolvedSymbol})$refTag • Pinch/pan or long-press to scrub"
             },
             style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontSize = 10.sp),
             color = TextSecondary,
@@ -457,6 +476,54 @@ fun OhlcChartCanvas(
                     drawContext.canvas.nativeCanvas.drawText(fmt, size.width - padRight + 8f, y + 7f, labelPaint)
                 }
 
+                // Dual vertical dashed time guides for REF (teaser) & FULL (follow-up setup)
+                val vGuideDash = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
+                val hasRefGuide = !chartData.referenceSignalTime.isNullOrBlank() && refIdx in candles.indices
+                if (hasRefGuide) {
+                    if (refIdx in startIdx..endIdx) {
+                        val rx = xOf(refIdx)
+                        if (rx in padLeft..(size.width - padRight)) {
+                            drawLine(
+                                color = AmberWarn.copy(alpha = 0.72f),
+                                start = Offset(rx, padTop),
+                                end = Offset(rx, size.height - padBottom),
+                                strokeWidth = 1.6f,
+                                pathEffect = vGuideDash
+                            )
+                            val lblW = tagPaint.measureText("REF") + 14f
+                            val pillX = (rx - lblW / 2f).coerceIn(padLeft, size.width - padRight - lblW)
+                            drawRoundRect(
+                                color = AmberWarn,
+                                topLeft = Offset(pillX, 4f),
+                                size = Size(lblW, 22f),
+                                cornerRadius = CornerRadius(5f, 5f)
+                            )
+                            drawContext.canvas.nativeCanvas.drawText("REF", pillX + 7f, 21f, pillTextPaint)
+                        }
+                    }
+                    if (sigIdx in startIdx..endIdx) {
+                        val sx = xOf(sigIdx)
+                        if (sx in padLeft..(size.width - padRight)) {
+                            drawLine(
+                                color = SignalBlue.copy(alpha = 0.72f),
+                                start = Offset(sx, padTop),
+                                end = Offset(sx, size.height - padBottom),
+                                strokeWidth = 1.6f,
+                                pathEffect = vGuideDash
+                            )
+                            val lblW = tagPaint.measureText("FULL") + 14f
+                            val pillX = (sx - lblW / 2f).coerceIn(padLeft, size.width - padRight - lblW)
+                            drawRoundRect(
+                                color = SignalBlue,
+                                topLeft = Offset(pillX, 4f),
+                                size = Size(lblW, 22f),
+                                cornerRadius = CornerRadius(5f, 5f)
+                            )
+                            drawContext.canvas.nativeCanvas.drawText("FULL", pillX + 7f, 21f, pillTextPaint)
+                        }
+                    }
+                }
+
                 // Dashed Trade Levels
                 val dash = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
                 fun drawLevel(price: Double?, label: String, color: Color, hexColor: Int) {
@@ -466,7 +533,15 @@ fun OhlcChartCanvas(
                     tagPaint.color = hexColor
                     drawContext.canvas.nativeCanvas.drawText("$label: ${formatCompactPrice(price)}", padLeft + 6f, max(24f, y - 6f), tagPaint)
                 }
-                drawLevel(chartData.entryPrice, "E1", SignalBlue, android.graphics.Color.parseColor("#60A5FA"))
+                val e1IsRef = chartData.referenceEntryPrice != null &&
+                    chartData.entryPrice != null &&
+                    abs(chartData.entryPrice - chartData.referenceEntryPrice) < 1e-8
+                drawLevel(
+                    chartData.entryPrice,
+                    if (e1IsRef) "E1 (Ref)" else "E1",
+                    if (e1IsRef) AmberWarn else SignalBlue,
+                    android.graphics.Color.parseColor(if (e1IsRef) "#F59E0B" else "#60A5FA")
+                )
                 chartData.additionalEntries.forEachIndexed { idx, v ->
                     drawLevel(v, "E${idx + 2}", SignalBlue, android.graphics.Color.parseColor("#60A5FA"))
                 }

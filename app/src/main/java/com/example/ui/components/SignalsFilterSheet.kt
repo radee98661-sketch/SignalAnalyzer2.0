@@ -58,6 +58,7 @@ fun SignalsFilterSheet(
 
     val statusOptions = listOf(
         "" to "All Statuses",
+        "waiting_setup" to "Waiting for Setup",
         "needs_review" to "Needs Review",
         "manual_needed" to "Manual Needed",
         "scheduled" to "Monitoring",
@@ -96,7 +97,8 @@ fun SignalsFilterSheet(
         "primary" to "Primary Only",
         "all" to "All Messages",
         "duplicates" to "Duplicates",
-        "updates" to "Signal Updates"
+        "updates" to "Signal Updates",
+        "references" to "Linked Teasers"
     )
 
     ModalBottomSheet(

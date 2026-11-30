@@ -255,6 +255,8 @@ class SignalIngestionService(
                                         )
                                     }
                                 }
+                            } else if (item.status == "waiting_setup" || item.status == "teaser_linked") {
+                                verDao.deleteScheduleForSignal(sigId)
                             }
                         }
                     }
@@ -318,6 +320,16 @@ class SignalIngestionService(
                 importedAt = nowIso
             )
 
+            val isTeaserCategory = isTeaserSupportedCategory(rawCat)
+            val incomingHasFullSetup = parsedItems.any { it.status == "parsed" }
+            val nonTeaserRelated = if (isTeaserCategory && incomingHasFullSetup && related.isNotEmpty()) {
+                related.filter { cand ->
+                    core.getSignalsByRawId(cand.id).none { it.parsingStatus == "waiting_setup" }
+                }
+            } else {
+                related
+            }
+
             if (exact.isNotEmpty()) {
                 val allExact = exact + incomingEntity
                 val primary = allExact.minBy { TimeUtils.notificationInstant(it.notificationTime, it.receivedAt) }
@@ -333,8 +345,8 @@ class SignalIngestionService(
                         )
                     }
                 }
-            } else if (related.isNotEmpty()) {
-                val anchor = related.minBy { TimeUtils.notificationInstant(it.notificationTime, it.receivedAt) }
+            } else if (nonTeaserRelated.isNotEmpty()) {
+                val anchor = nonTeaserRelated.minBy { TimeUtils.notificationInstant(it.notificationTime, it.receivedAt) }
                 val group = anchor.duplicateGroupId ?: "update-${anchor.id}-${UUID.randomUUID().toString().replace("-", "").take(8)}"
                 core.setDuplicateGroupPair(anchor.id, rawId, group)
                 core.setDuplicateReason(rawId, DUPLICATE_REASON_UPDATE)
@@ -383,13 +395,71 @@ class SignalIngestionService(
             val entryExpiryHours = settings["verification_entry_expiry_hours"]?.toLongOrNull()
                 ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
             val monitorDays = SignalLifecyclePolicy.resolveTradeMonitorDays(settings)
+            val teaserWindowMinutes = (settings["teaser_link_window_minutes"]?.toLongOrNull() ?: DEFAULT_TEASER_LINK_WINDOW_MINUTES)
+                .coerceAtLeast(1L)
             val timeframe = settings["verification_timeframe"] ?: "1m"
 
             val firstSched = incomingTime.plus(Duration.ofMinutes(initialWait.toLong()))
             val expiresAt = SignalLifecyclePolicy.tradeMonitorUntil(incomingTime, monitorDays)
             val nowInstant = Instant.now()
+            val teaserAliases = teaserCategoryAliases(rawCat)
 
-            for (item in parsedItems) {
+            for (rawItem in parsedItems) {
+                var item = rawItem
+                var linkedTeaser: com.example.data.local.SignalJoinedRow? = null
+                var refRawId: Long? = null
+                var refSignalTimeIso: String? = null
+                var refEntryPrice: Double? = null
+
+                if (!isDup && isTeaserCategory && teaserAliases.isNotEmpty() &&
+                    item.status == "parsed" && !item.symbol.isNullOrBlank() && item.direction in setOf("BUY", "SELL")
+                ) {
+                    val teaserCandidates = core.findUnlinkedTeaserSignalsForChannel(
+                        channel = channel,
+                        categoryAliases = teaserAliases,
+                        symbol = item.symbol!!,
+                        direction = item.direction!!,
+                        excludeRawId = rawId
+                    )
+                    val matched = teaserCandidates.firstOrNull { cand ->
+                        val candTime = TimeUtils.notificationInstant(cand.notificationTime, cand.receivedAt)
+                        val deltaSec = Duration.between(candTime, incomingTime).seconds
+                        deltaSec in 0L..(teaserWindowMinutes * 60L)
+                    }
+                    if (matched != null) {
+                        linkedTeaser = matched
+                        refRawId = matched.rawNotificationId
+                        refSignalTimeIso = TimeUtils.notificationInstant(matched.notificationTime, matched.receivedAt).toString()
+                        refEntryPrice = matched.entryPrice
+
+                        val (mergedEntry, mergedAdditional) = mergeTeaserAndFullEntries(
+                            teaserEntry = matched.entryPrice,
+                            fullPrimary = item.entryPrice,
+                            fullAdditional = item.additionalEntries
+                        )
+                        val resolvedMode = if (item.entryPrice == null && matched.entryPrice != null) {
+                            "limit"
+                        } else {
+                            item.entryMode
+                        }
+                        val refPriceSuffix = matched.entryPrice?.let { " @ ${DefaultRulesEngine.formatG(it)}" } ?: ""
+                        val linkNote = "Linked teaser #${matched.id} ($refSignalTimeIso$refPriceSuffix)"
+                        var mergedItem = item.copy(
+                            entryPrice = mergedEntry ?: item.entryPrice,
+                            additionalEntries = mergedAdditional,
+                            entryMode = resolvedMode,
+                            explanation = (item.explanation.trimEnd('.') + " | $linkNote.").trim()
+                        )
+                        if (mergedItem.stopLoss == null) {
+                            mergedItem = DefaultRulesEngine.applyDefaultSl(mergedItem, rawCat, slRules)
+                        }
+                        if (mergedItem.targets.isEmpty()) {
+                            mergedItem = DefaultRulesEngine.applyDefaultTargets(mergedItem, rawCat, slRules)
+                        }
+                        item = mergedItem
+                    }
+                }
+
                 val signalId = core.insertSignal(
                     SignalEntity(
                         rawNotificationId = rawId,
@@ -408,9 +478,22 @@ class SignalIngestionService(
                         manualReviewStatus = item.review,
                         verificationStatus = "pending",
                         parsingExplanation = item.explanation,
+                        referenceRawNotificationId = refRawId,
+                        referenceSignalTime = refSignalTimeIso,
+                        referenceEntryPrice = refEntryPrice,
                         updatedAt = nowIso
                     )
                 )
+
+                if (linkedTeaser != null) {
+                    val teaserGroup = "teaser-${linkedTeaser.rawNotificationId}-${UUID.randomUUID().toString().replace("-", "").take(8)}"
+                    val teaserReason = "${TEASER_REFERENCE_PREFIX}linked to signal #$signalId"
+                    core.markRawTeaserReference(linkedTeaser.rawNotificationId, teaserGroup, teaserReason)
+                    val archivedExpl = (linkedTeaser.parsingExplanation.orEmpty().trimEnd('.') +
+                        " | Linked into signal #$signalId.").trim()
+                    core.updateSignalTeaserLinked(linkedTeaser.id, archivedExpl, nowIso)
+                    verDao.deleteScheduleForSignal(linkedTeaser.id)
+                }
 
                 val canVerify = item.status == "parsed" &&
                     !isDup &&
@@ -579,18 +662,53 @@ class SignalIngestionService(
                         }
                     }
                 } else if (related.isNotEmpty()) {
-                    val anchor = related.minBy { TimeUtils.notificationInstant(it.notificationTime, it.receivedAt) }
-                    val group = anchor.duplicateGroupId ?: "update-${anchor.id}-${UUID.randomUUID().toString().replace("-", "").take(8)}"
-                    core.setDuplicateGroupPair(anchor.id, row.id, group)
-                    core.setDuplicateReason(row.id, DUPLICATE_REASON_UPDATE)
+                    val nonTeaser = related.filter { cand ->
+                        core.getSignalsByRawId(cand.id).none { it.parsingStatus in setOf("waiting_setup", "teaser_linked") }
+                    }
+                    if (nonTeaser.isNotEmpty()) {
+                        val anchor = nonTeaser.minBy { TimeUtils.notificationInstant(it.notificationTime, it.receivedAt) }
+                        val group = anchor.duplicateGroupId ?: "update-${anchor.id}-${UUID.randomUUID().toString().replace("-", "").take(8)}"
+                        core.setDuplicateGroupPair(anchor.id, row.id, group)
+                        core.setDuplicateReason(row.id, DUPLICATE_REASON_UPDATE)
+                    }
                 }
             }
         }
     }
 
+    private fun isTeaserSupportedCategory(rawCat: String): Boolean =
+        rawCat.trim().lowercase(Locale.US) in setOf("crypto", "forex", "fx")
+
+    private fun teaserCategoryAliases(rawCat: String): List<String> =
+        when (rawCat.trim().lowercase(Locale.US)) {
+            "crypto" -> listOf("crypto")
+            "forex", "fx" -> listOf("forex", "fx")
+            else -> emptyList()
+        }
+
+    private fun mergeTeaserAndFullEntries(
+        teaserEntry: Double?,
+        fullPrimary: Double?,
+        fullAdditional: List<Double>
+    ): Pair<Double?, List<Double>> {
+        val merged = mutableListOf<Double>()
+        fun addIfUnique(v: Double?) {
+            if (v == null || v <= 0.0 || merged.size >= 3) return
+            if (merged.none { abs(it - v) < 1e-8 }) {
+                merged += v
+            }
+        }
+        addIfUnique(teaserEntry)
+        addIfUnique(fullPrimary)
+        for (extra in fullAdditional) addIfUnique(extra)
+        return merged.firstOrNull() to merged.drop(1)
+    }
+
     companion object {
         const val DUPLICATE_REASON_EXACT = "same normalized message from same channel within configured window"
         const val DUPLICATE_REASON_UPDATE = "signal_update: richer same-channel message with entries, targets, stop loss, or leverage"
+        const val TEASER_REFERENCE_PREFIX = "teaser_reference: "
+        const val DEFAULT_TEASER_LINK_WINDOW_MINUTES = 15L
 
         private val PREMIUM_PLACEHOLDER_LINE_RE = Regex(
             "(?:\\b(?:TARGETS?|TP\\d*|SL|STOP\\s*LOSS|ENTRY|ENTRIES)\\b[^\\n]*\\b(?:ONLY\\s+FOR|PREMIUM|PAID|VIP|MEMBERS?|GROUP|CHANNEL|OPEN|COMING\\s+SOON|WILL\\s+UPDATE|SOON)\\b[^\\n]*)",

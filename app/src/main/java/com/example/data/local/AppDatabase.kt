@@ -32,7 +32,7 @@ import com.example.util.TimeUtils
         ParsingRunEntity::class,
         SystemLogEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -69,6 +69,7 @@ abstract class AppDatabase : RoomDatabase() {
             "default_timeframe" to "5m",
             "entry_tolerance" to "0",
             "duplicate_window_minutes" to "10",
+            "teaser_link_window_minutes" to "15",
             "verification_initial_wait_minutes" to "15",
             "verification_repeat_minutes" to "15",
             "verification_fast_phase_minutes" to "60",
@@ -170,6 +171,14 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE signals ADD COLUMN reference_raw_notification_id INTEGER")
+                db.execSQL("ALTER TABLE signals ADD COLUMN reference_signal_time TEXT")
+                db.execSQL("ALTER TABLE signals ADD COLUMN reference_entry_price REAL")
+            }
+        }
+
         @Volatile
         private var instance: AppDatabase? = null
 
@@ -180,7 +189,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     DB_NAME
                 )
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .fallbackToDestructiveMigration(false)
                     .build()
                     .also { instance = it }

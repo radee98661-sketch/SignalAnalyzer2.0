@@ -157,6 +157,15 @@ object SignalParser {
             targets = HybridOptionsParser.cleanTargets(tpInline)
         }
 
+        val teaserCandidate = if (stopLoss == null && targets.isEmpty() && additionalEntries.isEmpty() && entryMode != "market_now") {
+            tryParseCryptoTeaser(cleaned)
+        } else {
+            null
+        }
+        if (teaserCandidate != null) {
+            return teaserCandidate
+        }
+
         val issues = mutableListOf<String>()
         if (symbol == null) issues += "missing crypto symbol"
         if (direction == null) issues += "missing direction"
@@ -192,6 +201,159 @@ object SignalParser {
             res = DefaultRulesEngine.applyDefaultTargets(res, category.ifBlank { "Crypto" }, slRules)
         }
         return res
+    }
+
+    private fun normalizeTeaserLine(cleaned: String): String? {
+        val nonEmptyLines = cleaned.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (nonEmptyLines.isEmpty() || nonEmptyLines.size > 2) return null
+        val joined = nonEmptyLines.joinToString(" ")
+        if (joined.length > 90) return null
+        // Reject full-setup or immediate-execution keywords
+        val fullSetupKeywordRe = Regex(
+            "\\b(?:sl|stoploss|stop\\s*loss|tp\\d*|targets?|take\\s*profit|leverage|cross|isolated|entries|entry|market|cmp|now|limit|stop)\\b",
+            RegexOption.IGNORE_CASE
+        )
+        if (fullSetupKeywordRe.containsMatchIn(joined)) return null
+        // Strip leading/trailing emojis and decorative punctuation, keeping alphanumeric, #, /, ., :, -, @, $, whitespace
+        val sanitized = joined
+            .replace(Regex("[^A-Za-z0-9#/.:\\-@\$\\s,]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .trimEnd('.', '!', ',', ';', ':', '-')
+        return sanitized.takeIf { it.isNotEmpty() }
+    }
+
+    private fun normalizeTeaserDirection(rawDir: String): String =
+        if (rawDir.uppercase(Locale.US) in setOf("SELL", "SHORT")) "SELL" else "BUY"
+
+    private fun tryParseCryptoTeaser(cleaned: String): ParsedSignal? {
+        val compact = normalizeTeaserLine(cleaned) ?: return null
+        val dirFirstRe = Regex(
+            "^(BUY|SELL|LONG|SHORT)\\s+#?([A-Za-z0-9]{2,15}(?:/(?:USDT|USDC|BUSD))?)(?:\\s*(?:@|at|:|-)?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?))?$",
+            RegexOption.IGNORE_CASE
+        )
+        val symFirstRe = Regex(
+            "^#?([A-Za-z0-9]{2,15}(?:/(?:USDT|USDC|BUSD))?)\\s+(BUY|SELL|LONG|SHORT)(?:\\s*(?:@|at|:|-)?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?))?$",
+            RegexOption.IGNORE_CASE
+        )
+
+        var rawDir: String? = null
+        var rawToken: String? = null
+        var rawPrice: String? = null
+
+        val m1 = dirFirstRe.matchEntire(compact)
+        if (m1 != null) {
+            rawDir = m1.groupValues[1]
+            rawToken = m1.groupValues[2]
+            rawPrice = m1.groupValues[3].takeIf { it.isNotBlank() }
+        } else {
+            val m2 = symFirstRe.matchEntire(compact) ?: return null
+            rawToken = m2.groupValues[1]
+            rawDir = m2.groupValues[2]
+            rawPrice = m2.groupValues[3].takeIf { it.isNotBlank() }
+        }
+
+        val upperToken = rawToken.uppercase(Locale.US)
+        val slashParts = upperToken.split("/")
+        val basePart: String
+        val normalizedSymbol: String
+        if (slashParts.size == 2) {
+            basePart = slashParts[0]
+            normalizedSymbol = "${slashParts[0]}${slashParts[1]}"
+        } else if (upperToken.endsWith("USDT") && upperToken.length > 5) {
+            basePart = upperToken.removeSuffix("USDT")
+            normalizedSymbol = upperToken
+        } else if (upperToken.endsWith("USDC") && upperToken.length > 5) {
+            basePart = upperToken.removeSuffix("USDC")
+            normalizedSymbol = upperToken
+        } else if (upperToken.endsWith("BUSD") && upperToken.length > 5) {
+            basePart = upperToken.removeSuffix("BUSD")
+            normalizedSymbol = upperToken
+        } else {
+            basePart = upperToken
+            normalizedSymbol = "${upperToken}USDT"
+        }
+
+        // Validate basePart: must contain at least 2 letters (allow 1000-prefixed tokens like 1000PEPE), never noise/stopword
+        if (!Regex("^(?:1000)?[A-Z]{2,12}[0-9]{0,3}$").matches(basePart)) return null
+        if (ParserConstants.NOISE_WORDS.matches(basePart) || ParserConstants.TEASER_STOPWORDS.matches(basePart)) return null
+
+        val price = rawPrice?.let { HybridOptionsParser.parseNumber(it) }?.takeIf { it > 0.0 }
+        if (rawPrice != null && price == null) return null
+
+        val direction = normalizeTeaserDirection(rawDir)
+        val priceNote = price?.let { " @ ${DefaultRulesEngine.formatG(it)}" } ?: ""
+        return ParsedSignal(
+            category = "CRYPTO",
+            symbol = normalizedSymbol,
+            direction = direction,
+            entryPrice = price,
+            additionalEntries = emptyList(),
+            stopLoss = null,
+            targets = emptyList(),
+            entryMode = "teaser_waiting",
+            status = "waiting_setup",
+            confidence = 0.85,
+            review = "not_required",
+            explanation = "Crypto teaser: $normalizedSymbol $direction$priceNote — waiting for follow-up full setup."
+        )
+    }
+
+    private fun tryParseForexTeaser(cleaned: String): ParsedSignal? {
+        val compact = normalizeTeaserLine(cleaned) ?: return null
+        val fxTokens = (ParserConstants.FOREX_SYMBOL_ALIASES.keys + ParserConstants.FOREX_PAIRS)
+            .sortedByDescending { it.length }
+            .joinToString("|") { Regex.escape(it) }
+        val symGroup = "(?:$fxTokens|[A-Za-z]{3}/[A-Za-z]{3})"
+
+        val dirFirstRe = Regex(
+            "^(BUY|SELL|LONG|SHORT)\\s+#?($symGroup)(?:\\s*(?:@|at|:|-)?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?))?$",
+            RegexOption.IGNORE_CASE
+        )
+        val symFirstRe = Regex(
+            "^#?($symGroup)\\s+(BUY|SELL|LONG|SHORT)(?:\\s*(?:@|at|:|-)?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?))?$",
+            RegexOption.IGNORE_CASE
+        )
+
+        var rawDir: String? = null
+        var rawToken: String? = null
+        var rawPrice: String? = null
+
+        val m1 = dirFirstRe.matchEntire(compact)
+        if (m1 != null) {
+            rawDir = m1.groupValues[1]
+            rawToken = m1.groupValues[2]
+            rawPrice = m1.groupValues[3].takeIf { it.isNotBlank() }
+        } else {
+            val m2 = symFirstRe.matchEntire(compact) ?: return null
+            rawToken = m2.groupValues[1]
+            rawDir = m2.groupValues[2]
+            rawPrice = m2.groupValues[3].takeIf { it.isNotBlank() }
+        }
+
+        val cleanSym = rawToken.uppercase(Locale.US).replace("/", "")
+        val normalizedSymbol = ParserConstants.FOREX_SYMBOL_ALIASES[cleanSym]
+            ?: if (cleanSym in ParserConstants.FOREX_PAIRS && !ParserConstants.FALSE_FOREX_WORDS.matches(cleanSym)) cleanSym else return null
+
+        val price = rawPrice?.let { HybridOptionsParser.parseNumber(it) }?.takeIf { it > 0.0 }
+        if (rawPrice != null && price == null) return null
+
+        val direction = normalizeTeaserDirection(rawDir)
+        val priceNote = price?.let { " @ ${DefaultRulesEngine.formatG(it)}" } ?: ""
+        return ParsedSignal(
+            category = "FOREX",
+            symbol = normalizedSymbol,
+            direction = direction,
+            entryPrice = price,
+            additionalEntries = emptyList(),
+            stopLoss = null,
+            targets = emptyList(),
+            entryMode = "teaser_waiting",
+            status = "waiting_setup",
+            confidence = 0.85,
+            review = "not_required",
+            explanation = "Forex teaser: $normalizedSymbol $direction$priceNote — waiting for follow-up full setup."
+        )
     }
 
     fun forexExpandEntrySlice(sliceText: String?): List<Double> {
@@ -383,6 +545,15 @@ object SignalParser {
             } else {
                 targets.filter { it < refHigh }
             }
+        }
+
+        val teaserCandidate = if (stopLoss == null && targets.isEmpty() && additionalEntries.isEmpty() && entryMode != "market_now") {
+            tryParseForexTeaser(cleaned)
+        } else {
+            null
+        }
+        if (teaserCandidate != null) {
+            return teaserCandidate
         }
 
         val issues = mutableListOf<String>()

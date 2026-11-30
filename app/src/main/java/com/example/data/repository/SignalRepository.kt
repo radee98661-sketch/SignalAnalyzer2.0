@@ -104,7 +104,8 @@ data class OverviewData(
     val recentNotifications: List<RawNotificationEntity>,
     val recentSignals: List<EnrichedSignal>,
     val latestSync: SynchronizationLogEntity?,
-    val integrations: List<IntegrationEntity>
+    val integrations: List<IntegrationEntity>,
+    val todayIstLabel: String = ""
 )
 
 data class InboxChannelItem(
@@ -194,11 +195,21 @@ class SignalRepository(
     suspend fun saveSettings(values: Map<String, String>) {
         val now = TimeUtils.utcNowIso()
         val core = db.coreDao()
-        for ((k, v) in values) {
+        val normalized = linkedMapOf<String, String>()
+        normalized.putAll(values)
+        val rawDays = values["verification_expiry_days"]
+        if (rawDays != null) {
+            val safeDays = SignalLifecyclePolicy.resolveTradeMonitorDays(rawDays)
+            normalized["verification_expiry_days"] = safeDays.toString()
+            normalized["verification_expiry_hours"] = (safeDays * 24L).toString()
+        }
+        for ((k, v) in normalized) {
             core.upsertSetting(ApplicationSettingEntity(k, v, now))
         }
         eventBus.emit(AppEvent("server.status", null, "settings_updated", null, now))
     }
+
+    suspend fun reconcileStaleSchedules(): Int = verificationService.reconcileStaleSchedules()
 
     suspend fun getDefaultSlRules(): MutableMap<String, DefaultSlCategoryRule> =
         DefaultRulesEngine.rulesFromJson(db.coreDao().getSetting("default_sl_rules"))
@@ -278,9 +289,13 @@ class SignalRepository(
         return candidates.size to updated
     }
 
-    suspend fun getOverview(category: String = ""): OverviewData {
+    suspend fun getOverview(category: String = "", now: Instant = Instant.now()): OverviewData {
         val core = db.coreDao()
-        val todayDate = LocalDate.now().toString()
+        val todayIst = SignalLifecyclePolicy.todayIst(now)
+        val todayIstLabel = SignalLifecyclePolicy.formatIstDateLabel(todayIst)
+        val (todayStartUtc, todayEndUtc) = SignalLifecyclePolicy.istDayBoundsUtc(todayIst)
+        val todayStartIso = todayStartUtc.toString()
+        val todayEndIso = todayEndUtc.toString()
         val selectedCat = if (category.isBlank()) "" else canonicalCategory(category)
 
         val catMap = linkedMapOf<String, Int>()
@@ -295,7 +310,56 @@ class SignalRepository(
         val repeatMins = settings["verification_repeat_minutes"]?.toIntOrNull() ?: 15
         val fastPhaseMins = settings["verification_fast_phase_minutes"]?.toIntOrNull() ?: 60
         val extendedIntervalMins = settings["verification_extended_interval_minutes"]?.toIntOrNull() ?: 60
+        val entryExpiryHours = settings["verification_entry_expiry_hours"]?.toLongOrNull()
+            ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
+        val monitorDays = SignalLifecyclePolicy.resolveTradeMonitorDays(settings)
         val rules = DefaultRulesEngine.rulesFromJson(settings["default_sl_rules"])
+
+        suspend fun loadTodayRecentSignals(categoryAliases: List<String>?): List<EnrichedSignal> {
+            val whereParts = mutableListOf("r.is_duplicate = 0")
+            val qArgs = mutableListOf<Any>()
+            if (!categoryAliases.isNullOrEmpty()) {
+                val ph = categoryAliases.joinToString(",") { "?" }
+                whereParts += "LOWER(COALESCE(r.category,'')) IN ($ph)"
+                qArgs.addAll(categoryAliases)
+            }
+            val sql =
+                "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, r.category, r.title, r.message, " +
+                    "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
+                    "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
+                    "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
+                    "tr.entry_hit_at, tr.target_hit_at, tr.stop_loss_hit_at, tr.events_json, tr.detail AS trade_detail, " +
+                    "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
+                    "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
+                    "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json " +
+                    "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
+                    "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
+                    "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
+                    "WHERE ${whereParts.joinToString(" AND ")} " +
+                    "ORDER BY COALESCE(r.notification_time, r.received_at) DESC, s.id DESC LIMIT 250"
+            return core.querySignalsJoined(SimpleSQLiteQuery(sql, qArgs.toTypedArray()))
+                .filter { row ->
+                    val sentAt = TimeUtils.notificationInstant(row.notificationTime, row.receivedAt)
+                    SignalLifecyclePolicy.isOnIstDate(sentAt, todayIst)
+                }
+                .sortedWith(
+                    compareByDescending<SignalJoinedRow> { TimeUtils.notificationInstant(it.notificationTime, it.receivedAt) }
+                        .thenByDescending { it.id }
+                )
+                .take(30)
+                .map {
+                    enrichSignal(
+                        row = it,
+                        initialWait = initWait,
+                        repeatMins = repeatMins,
+                        fastPhaseMins = fastPhaseMins,
+                        extendedIntervalMins = extendedIntervalMins,
+                        rules = rules,
+                        entryExpiryHours = entryExpiryHours,
+                        monitorDays = monitorDays
+                    )
+                }
+        }
 
         if (selectedCat.isBlank()) {
             val total = core.countPrimaryNotifications()
@@ -305,13 +369,21 @@ class SignalRepository(
             val stops = core.countStopLossHits()
             val pending = core.countPendingSignals()
             val entered = core.countEnteredSignals()
-            val today = core.countTodayNotifications(todayDate)
+            val today = core.queryInt(
+                SimpleSQLiteQuery(
+                    "SELECT COUNT(*) FROM raw_notifications r WHERE r.is_duplicate = 0 " +
+                        "AND COALESCE(r.notification_time, r.received_at) >= ? " +
+                        "AND COALESCE(r.notification_time, r.received_at) < ?",
+                    arrayOf(todayStartIso, todayEndIso)
+                )
+            )
             val todayParsed = core.queryInt(
                 SimpleSQLiteQuery(
                     "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
                         "WHERE r.is_duplicate = 0 AND s.parsing_status = 'parsed' " +
-                        "AND substr(COALESCE(r.notification_time, r.received_at), 1, 10) = ?",
-                    arrayOf(todayDate)
+                        "AND COALESCE(r.notification_time, r.received_at) >= ? " +
+                        "AND COALESCE(r.notification_time, r.received_at) < ?",
+                    arrayOf(todayStartIso, todayEndIso)
                 )
             )
             val pnlInr = core.sumPnlByCurrency("INR")
@@ -333,11 +405,10 @@ class SignalRepository(
                 categories = catMap.entries.map { it.key to it.value },
                 channels = core.getChannelDistribution().map { (it.name ?: "Unknown") to it.value },
                 recentNotifications = core.getRecentRawNotifications(),
-                recentSignals = core.getRecentSignalsJoined().map {
-                    enrichSignal(it, initWait, repeatMins, fastPhaseMins, extendedIntervalMins, rules)
-                },
+                recentSignals = loadTodayRecentSignals(null),
                 latestSync = core.getLatestSyncLog(),
-                integrations = core.getAllIntegrations()
+                integrations = core.getAllIntegrations(),
+                todayIstLabel = todayIstLabel
             )
         }
 
@@ -397,18 +468,20 @@ class SignalRepository(
         val today = core.queryInt(
             SimpleSQLiteQuery(
                 "SELECT COUNT(*) FROM raw_notifications r WHERE r.is_duplicate = 0 " +
-                    "AND substr(COALESCE(r.notification_time, r.received_at), 1, 10) = ? " +
+                    "AND COALESCE(r.notification_time, r.received_at) >= ? " +
+                    "AND COALESCE(r.notification_time, r.received_at) < ? " +
                     "AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
-                arrayOf<Any>(todayDate, *aliasArgs)
+                arrayOf<Any>(todayStartIso, todayEndIso, *aliasArgs)
             )
         )
         val todayParsed = core.queryInt(
             SimpleSQLiteQuery(
                 "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
                     "WHERE r.is_duplicate = 0 AND s.parsing_status = 'parsed' " +
-                    "AND substr(COALESCE(r.notification_time, r.received_at), 1, 10) = ? " +
+                    "AND COALESCE(r.notification_time, r.received_at) >= ? " +
+                    "AND COALESCE(r.notification_time, r.received_at) < ? " +
                     "AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
-                arrayOf<Any>(todayDate, *aliasArgs)
+                arrayOf<Any>(todayStartIso, todayEndIso, *aliasArgs)
             )
         )
         val pnlInr = core.queryDouble(
@@ -442,24 +515,7 @@ class SignalRepository(
                 aliasArgs
             )
         )
-        val recentSignals = core.querySignalsJoined(
-            SimpleSQLiteQuery(
-                "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, r.category, r.title, r.message, " +
-                    "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
-                    "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
-                    "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
-                    "tr.entry_hit_at, tr.target_hit_at, tr.stop_loss_hit_at, tr.events_json, tr.detail AS trade_detail, " +
-                    "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
-                    "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
-                    "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json " +
-                    "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
-                    "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
-                    "WHERE r.is_duplicate = 0 AND LOWER(COALESCE(r.category,'')) IN ($placeholders) " +
-                    "ORDER BY s.id DESC LIMIT 12",
-                aliasArgs
-            )
-        ).map { enrichSignal(it, initWait, repeatMins, fastPhaseMins, extendedIntervalMins, rules) }
+        val recentSignals = loadTodayRecentSignals(aliases)
 
         return OverviewData(
             notifications = total,
@@ -479,7 +535,8 @@ class SignalRepository(
             recentNotifications = recentRaw,
             recentSignals = recentSignals,
             latestSync = core.getLatestSyncLog(),
-            integrations = core.getAllIntegrations()
+            integrations = core.getAllIntegrations(),
+            todayIstLabel = todayIstLabel
         )
     }
 
@@ -500,10 +557,14 @@ class SignalRepository(
         val extendedIntervalMins = settings["verification_extended_interval_minutes"]?.toIntOrNull() ?: 60
         val entryExpiryHours = settings["verification_entry_expiry_hours"]?.toLongOrNull()
             ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
+        val monitorDays = SignalLifecyclePolicy.resolveTradeMonitorDays(settings)
         val rules = DefaultRulesEngine.rulesFromJson(settings["default_sl_rules"])
 
         val where = mutableListOf<String>()
         val args = mutableListOf<Any>()
+
+        val parsedFromIst = dateFrom.trim().takeIf { it.isNotEmpty() }?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+        val parsedToIst = dateTo.trim().takeIf { it.isNotEmpty() }?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
 
         if (category.isNotBlank()) {
             val aliases = categoryAliasesFor(category)
@@ -518,11 +579,17 @@ class SignalRepository(
             where += "s.symbol = ?"
             args += symbol
         }
-        if (dateFrom.isNotBlank()) {
+        if (parsedFromIst != null) {
+            where += "substr(COALESCE(r.notification_time, r.received_at), 1, 10) >= ?"
+            args += parsedFromIst.minusDays(1).toString()
+        } else if (dateFrom.isNotBlank()) {
             where += "substr(COALESCE(r.notification_time, r.received_at), 1, 10) >= ?"
             args += dateFrom.trim()
         }
-        if (dateTo.isNotBlank()) {
+        if (parsedToIst != null) {
+            where += "substr(COALESCE(r.notification_time, r.received_at), 1, 10) <= ?"
+            args += parsedToIst.plusDays(1).toString()
+        } else if (dateTo.isNotBlank()) {
             where += "substr(COALESCE(r.notification_time, r.received_at), 1, 10) <= ?"
             args += dateTo.trim()
         }
@@ -559,11 +626,26 @@ class SignalRepository(
                     "LEFT JOIN trade_results tr ON tr.signal_id = s.id"
             )
             if (where.isNotEmpty()) append(" WHERE ").append(where.joinToString(" AND "))
-            append(" ORDER BY s.id DESC LIMIT 500")
+            append(" ORDER BY COALESCE(r.notification_time, r.received_at) DESC, s.id DESC LIMIT 500")
         }
 
         val rawRows = db.coreDao().querySignalsJoined(SimpleSQLiteQuery(sql, args.toTypedArray()))
-        val enriched = rawRows.map { enrichSignal(it, initialWait, repeatMins, fastPhaseMins, extendedIntervalMins, rules, entryExpiryHours) }
+            .filter { row ->
+                if (parsedFromIst == null && parsedToIst == null) return@filter true
+                val sentDateIst = TimeUtils.notificationInstant(row.notificationTime, row.receivedAt)
+                    .atZone(SignalLifecyclePolicy.IST_ZONE)
+                    .toLocalDate()
+                val afterFrom = parsedFromIst == null || !sentDateIst.isBefore(parsedFromIst)
+                val beforeTo = parsedToIst == null || !sentDateIst.isAfter(parsedToIst)
+                afterFrom && beforeTo
+            }
+            .sortedWith(
+                compareByDescending<SignalJoinedRow> { TimeUtils.notificationInstant(it.notificationTime, it.receivedAt) }
+                    .thenByDescending { it.id }
+            )
+        val enriched = rawRows.map {
+            enrichSignal(it, initialWait, repeatMins, fastPhaseMins, extendedIntervalMins, rules, entryExpiryHours, monitorDays)
+        }
         return when (tpFilter.trim().lowercase(Locale.US)) {
             "tp1_plus" -> enriched.filter { it.maxTpHit >= 1 }
             "tp2_plus" -> enriched.filter { it.maxTpHit >= 2 }
@@ -629,7 +711,7 @@ class SignalRepository(
         pnlBasis: String = "tp1"
     ): List<FilteredChannelAnalyticsRow> {
         val normBasis = pnlBasis.trim().lowercase(Locale.US).ifBlank { "tp1" }
-        val today = LocalDate.now().toString()
+        val todayIst = SignalLifecyclePolicy.todayIst()
         val all = getSignals(
             category = category,
             channel = channel,
@@ -658,8 +740,8 @@ class SignalRepository(
                 var todayPnlUsd = 0.0
 
                 for (s in items) {
-                    val sigDate = (s.row.notificationTime ?: s.row.receivedAt ?: "").take(10)
-                    val isToday = sigDate == today
+                    val sentAt = TimeUtils.notificationInstant(s.row.notificationTime, s.row.receivedAt)
+                    val isToday = SignalLifecyclePolicy.isOnIstDate(sentAt, todayIst)
                     if (isToday) todayTotal++
                     if (s.row.parsingStatus in setOf("parsed", "manually_corrected")) parsed++
                     tradesTriggered += s.tradesCount
@@ -1099,9 +1181,9 @@ class SignalRepository(
         val interval = settings["verification_repeat_minutes"]?.toIntOrNull() ?: 15
         val entryExpiryHours = settings["verification_entry_expiry_hours"]?.toLongOrNull()
             ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
-        val expiry = settings["verification_expiry_hours"]?.toLongOrNull() ?: 168L
+        val monitorDays = SignalLifecyclePolicy.resolveTradeMonitorDays(settings)
         val first = sigDt.plus(Duration.ofMinutes(initial.toLong()))
-        val expires = sigDt.plus(Duration.ofHours(expiry))
+        val expires = SignalLifecyclePolicy.tradeMonitorUntil(sigDt, monitorDays)
         val now = Instant.now()
         val eligibleForAuto = SignalLifecyclePolicy.isEligibleForAutoMonitoring(
             signalStart = sigDt,
@@ -1884,7 +1966,8 @@ class SignalRepository(
         fastPhaseMins: Int = 60,
         extendedIntervalMins: Int = 60,
         rules: Map<String, DefaultSlCategoryRule> = emptyMap(),
-        entryExpiryHours: Long = SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
+        entryExpiryHours: Long = SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS,
+        monitorDays: Long = SignalLifecyclePolicy.DEFAULT_TRADE_MONITOR_DAYS
     ): EnrichedSignal {
         val nowUtc = Instant.now()
         val sigDt = TimeUtils.notificationInstant(row.notificationTime, row.receivedAt)
@@ -1895,7 +1978,8 @@ class SignalRepository(
         val maxTpHit = row.maxTpHit ?: 0
         val isTerminalStatus = row.verificationStatus in setOf("stop_loss_hit", "ambiguous", "entry_not_hit") ||
             allTargetsHit || closedBySlAfterTp
-        val isAutoScheduled = !isTerminalStatus && (sStatus in setOf("scheduled", "processing") || !row.nextScheduledAt.isNullOrBlank())
+        val isAutoScheduled = !isTerminalStatus && sStatus != "expired" && sStatus != "completed" &&
+            (sStatus in setOf("scheduled", "processing") || !row.nextScheduledAt.isNullOrBlank())
         val isRecent = ageMins <= fastPhaseMins.toDouble()
         val isManualMarket = sStatus == "manual_required" && !isTerminalStatus && row.verificationStatus != "target_hit"
         val isManualNeeded = row.parsingStatus == "needs_review" || row.manualReviewStatus == "required" || isManualMarket
@@ -1996,7 +2080,8 @@ class SignalRepository(
                 maxTpHit = maxTpHit,
                 allTargetsHit = allTargetsHit,
                 closedBySlAfterTp = closedBySlAfterTp,
-                entryExpiryHours = entryExpiryHours
+                entryExpiryHours = entryExpiryHours,
+                monitorDays = monitorDays
             ),
             maxTpHit = maxTpHit,
             allTargetsHit = allTargetsHit,
@@ -2021,7 +2106,8 @@ class SignalRepository(
         maxTpHit: Int,
         allTargetsHit: Boolean,
         closedBySlAfterTp: Boolean,
-        entryExpiryHours: Long = SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
+        entryExpiryHours: Long = SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS,
+        monitorDays: Long = SignalLifecyclePolicy.DEFAULT_TRADE_MONITOR_DAYS
     ): String {
         val pStatus = row.parsingStatus
         val vStatus = row.verificationStatus
@@ -2043,6 +2129,13 @@ class SignalRepository(
         }
         if (vStatus == "entry_not_hit") {
             return tradeDetail ?: "Entry not hit within the validity window (${entryExpiryHours}h / same-day cutoff). Trade automatically closed."
+        }
+        if (monitoringPhase == "expired") {
+            return when (vStatus) {
+                "target_hit" -> "${tradeDetail ?: "TP${maxOf(1, maxTpHit)} hit."} Auto-monitoring stopped after ${monitorDays}-day limit — trade closed."
+                "entry_hit" -> "Entry hit — auto-monitoring stopped after ${monitorDays}-day limit and trade closed."
+                else -> "Auto-monitoring stopped after ${monitorDays}-day limit — trade closed."
+            }
         }
         if (vStatus == "historical_data_missing" && !tradeDetail.isNullOrBlank()) return tradeDetail
 

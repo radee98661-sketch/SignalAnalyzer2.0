@@ -120,10 +120,10 @@ class SignalIngestionService(
                     val repeatMinutes = settings["verification_repeat_minutes"]?.toIntOrNull() ?: 15
                     val entryExpiryHours = settings["verification_entry_expiry_hours"]?.toLongOrNull()
                         ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
-                    val expiryHours = settings["verification_expiry_hours"]?.toLongOrNull() ?: 168L
+                    val monitorDays = SignalLifecyclePolicy.resolveTradeMonitorDays(settings)
                     val timeframe = settings["verification_timeframe"] ?: "1m"
                     val firstSched = incomingTime.plus(Duration.ofMinutes(initialWait.toLong()))
-                    val expiresAt = incomingTime.plus(Duration.ofHours(expiryHours))
+                    val expiresAt = SignalLifecyclePolicy.tradeMonitorUntil(incomingTime, monitorDays)
                     val nowInstant = Instant.now()
 
                     val existingSignals = core.getSignalsByRawId(existingRaw.id)
@@ -382,11 +382,11 @@ class SignalIngestionService(
             val repeatMinutes = settings["verification_repeat_minutes"]?.toIntOrNull() ?: 15
             val entryExpiryHours = settings["verification_entry_expiry_hours"]?.toLongOrNull()
                 ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
-            val expiryHours = settings["verification_expiry_hours"]?.toLongOrNull() ?: 168L
+            val monitorDays = SignalLifecyclePolicy.resolveTradeMonitorDays(settings)
             val timeframe = settings["verification_timeframe"] ?: "1m"
 
             val firstSched = incomingTime.plus(Duration.ofMinutes(initialWait.toLong()))
-            val expiresAt = incomingTime.plus(Duration.ofHours(expiryHours))
+            val expiresAt = SignalLifecyclePolicy.tradeMonitorUntil(incomingTime, monitorDays)
             val nowInstant = Instant.now()
 
             for (item in parsedItems) {

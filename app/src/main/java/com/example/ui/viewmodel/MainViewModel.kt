@@ -19,6 +19,7 @@ import com.example.domain.model.ParsedSignal
 import com.example.domain.model.SourceNotificationRow
 import com.example.domain.parser.DefaultRulesEngine
 import com.example.domain.parser.SignalParser
+import com.example.domain.verification.SignalLifecyclePolicy
 import com.example.service.BackgroundHealthSnapshot
 import com.example.service.LanNetworkSnapshot
 import com.example.service.NetworkUtils
@@ -228,7 +229,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun resolveDateWindow(preset: String, customFrom: String, customTo: String): Pair<String, String> {
-        val today = LocalDate.now()
+        val today = SignalLifecyclePolicy.todayIst()
         return when (preset) {
             "today" -> today.toString() to today.toString()
             "7d" -> today.minusDays(6).toString() to today.toString()
@@ -603,8 +604,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveSettings(values: Map<String, String>) = viewModelScope.launch(Dispatchers.IO) {
         repo.saveSettings(values)
+        val reconciled = container.verificationService.reconcileStaleSchedules()
         _settings.value = repo.getSettings()
-        _statusMessage.value = "Settings saved."
+        refreshSignals()
+        refreshOverview()
+        _statusMessage.value = if (reconciled > 0) {
+            "Settings saved — $reconciled schedule(s) updated."
+        } else {
+            "Settings saved."
+        }
     }
 
     fun saveDefaultSlRules(rules: Map<String, DefaultSlCategoryRule>) = viewModelScope.launch(Dispatchers.IO) {

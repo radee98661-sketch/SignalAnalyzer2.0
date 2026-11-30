@@ -157,7 +157,15 @@ fun SignalsScreen(
                 add("Status: $statusLabel" to { viewModel.updateSignalFilter { it.copy(status = "") } })
             }
             if (filter.tpFilter.isNotEmpty()) add("TP: ${filter.tpFilter}" to { viewModel.updateSignalFilter { it.copy(tpFilter = "") } })
-            if (filter.datePreset != "all") add("Date: ${filter.datePreset}" to { viewModel.updateSignalFilter { it.copy(datePreset = "all") } })
+            if (filter.datePreset != "all") {
+                val dateLabel = when (filter.datePreset) {
+                    "today" -> "Today (IST)"
+                    "7d" -> "Last 7 Days"
+                    "30d" -> "Last 30 Days"
+                    else -> filter.datePreset
+                }
+                add("Date: $dateLabel" to { viewModel.updateSignalFilter { it.copy(datePreset = "all") } })
+            }
             if (filter.notificationFilter != "primary") add("Msg: ${filter.notificationFilter}" to { viewModel.updateSignalFilter { it.copy(notificationFilter = "primary") } })
             if (filter.pnlBasis != "tp1") add("Basis: ${filter.pnlBasis.uppercase()}" to { viewModel.updateSignalFilter { it.copy(pnlBasis = "tp1") } })
         }
@@ -298,6 +306,31 @@ fun SignalsScreen(
                             text = if (filterCount > 0) "Filters ($filterCount)" else "Filters",
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                             color = if (filterCount > 0) SignalBlue else TextPrimary
+                        )
+                    }
+                }
+
+                // Quick Today (IST) Filter Pill
+                val todayActive = filter.datePreset == "today"
+                Surface(
+                    onClick = {
+                        viewModel.updateSignalFilter {
+                            it.copy(datePreset = if (it.datePreset == "today") "all" else "today")
+                        }
+                    },
+                    color = if (todayActive) EmeraldAccent else EmeraldContainer.copy(alpha = 0.45f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, if (todayActive) EmeraldAccent else EmeraldAccent.copy(alpha = 0.55f)),
+                    modifier = Modifier.height(40.dp).testTag("quick_filter_today_btn")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Today",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = if (todayActive) NavyCanvas else EmeraldAccent
                         )
                     }
                 }

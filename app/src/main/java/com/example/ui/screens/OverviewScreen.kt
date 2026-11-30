@@ -29,6 +29,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.domain.verification.SignalLifecyclePolicy
 import com.example.ui.components.ApiHealthAlertBanner
 import com.example.ui.components.DirectionPill
 import com.example.ui.components.DistributionBarRow
@@ -48,6 +49,7 @@ import com.example.ui.theme.NavyCardElevated
 import com.example.ui.theme.SignalBlue
 import com.example.ui.theme.TextSecondary
 import com.example.ui.viewmodel.MainViewModel
+import com.example.util.TimeUtils
 
 @Composable
 fun OverviewScreen(
@@ -188,10 +190,13 @@ fun OverviewScreen(
             }
         }
 
-        // Recent Parsed Signals
+        // Recent Parsed Signals (Present IST Day Only, Newest Sent Time First)
         item {
+            val todayLabel = overview?.todayIstLabel?.takeIf { it.isNotBlank() }
+                ?: SignalLifecyclePolicy.formatIstDateLabel(SignalLifecyclePolicy.todayIst())
             SectionCard(
                 title = "Recent Parsed Signals",
+                subtitle = "Today ($todayLabel IST) · Newest sent time first",
                 action = {
                     FilledTonalButton(
                         onClick = onNavigateToSignals,
@@ -204,13 +209,15 @@ fun OverviewScreen(
                 val recent = overview?.recentSignals.orEmpty()
                 if (recent.isEmpty()) {
                     Text(
-                        "No parsed signals yet. Use Tools → Parse & Import or configure Google Sheets Sync.",
+                        "No signals received today ($todayLabel IST) yet. Tap View All to browse previous days.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
                 } else {
                     recent.forEachIndexed { index, s ->
                         if (index > 0) HorizontalDivider(color = NavyBorder)
+                        val sentAt = TimeUtils.notificationInstant(s.row.notificationTime, s.row.receivedAt)
+                        val sentTimeLabel = SignalLifecyclePolicy.formatIstTime(sentAt)
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -226,8 +233,8 @@ fun OverviewScreen(
                                     DirectionPill(s.row.direction)
                                 }
                                 Text(
-                                    "${s.row.channel ?: "—"} • Entry: ${s.row.entryPrice ?: s.row.entryMode}",
-                                    style = MaterialTheme.typography.labelSmall,
+                                    "$sentTimeLabel • ${s.row.channel ?: "—"} • Entry: ${s.row.entryPrice ?: s.row.entryMode}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
                                     color = TextSecondary
                                 )
                             }
@@ -236,7 +243,8 @@ fun OverviewScreen(
                                 isManualNeeded = s.isManualNeeded,
                                 isAutoScheduled = s.isAutoScheduled,
                                 closedBySlAfterTp = s.closedBySlAfterTp,
-                                maxTpHit = s.maxTpHit
+                                maxTpHit = s.maxTpHit,
+                                monitoringPhase = s.monitoringPhase
                             )
                         }
                     }

@@ -1382,8 +1382,9 @@ class VerificationService(
                 val isDone = status in TERMINAL_STATUSES ||
                     (status == "target_hit" && enrichedTimeline.allTargetsHit) ||
                     (status == "target_hit" && enrichedTimeline.closedBySlAfterTp)
-                val expDt = TimeUtils.parseUtcInstant(sched.expiresAt)
-                val expired = expDt != null && !expDt.isAfter(evalNow)
+                val monitorDays = SignalLifecyclePolicy.resolveTradeMonitorDays(core.getSetting("verification_expiry_days"))
+                val expDt = SignalLifecyclePolicy.effectiveExpiresAt(sigStart, TimeUtils.parseUtcInstant(sched.expiresAt), monitorDays)
+                val expired = !expDt.isAfter(evalNow)
                 val eligibleForAuto = SignalLifecyclePolicy.isEligibleForAutoMonitoring(
                     signalStart = sigStart,
                     now = evalNow,
@@ -1399,8 +1400,9 @@ class VerificationService(
                         eventBus.emit(AppEvent("schedule.changed", signalId, "completed", statusNote, now))
                     }
                     expired -> {
-                        verDao.completeScheduleCycle(sched.id, "expired", now, null, statusNote, now)
-                        eventBus.emit(AppEvent("schedule.changed", signalId, "expired", statusNote, now))
+                        val closedNote = "Closed after ${monitorDays}-day monitoring limit ($statusNote)"
+                        verDao.completeScheduleCycle(sched.id, "expired", now, null, closedNote, now)
+                        eventBus.emit(AppEvent("schedule.changed", signalId, "expired", closedNote, now))
                     }
                     status == "historical_data_missing" -> {
                         verDao.markScheduleManualRequired(sched.id, "Historical data missing — manual retry available", now)
@@ -1583,6 +1585,7 @@ class VerificationService(
         val verDao = db.verificationDao()
         val entryExpiryHours = core.getSetting("verification_entry_expiry_hours")?.toLongOrNull()
             ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
+        val monitorDays = SignalLifecyclePolicy.resolveTradeMonitorDays(core.getSetting("verification_expiry_days"))
         val nowIso = now.toString()
         val activeSchedules = verDao.getAllScheduled()
         if (activeSchedules.isEmpty()) return 0
@@ -1622,11 +1625,15 @@ class VerificationService(
                 optionType = rec.optionType,
                 entryExpiryHours = entryExpiryHours
             )
-            val expDt = TimeUtils.parseUtcInstant(sched.expiresAt)
-            val expired = expDt != null && !expDt.isAfter(now)
+            val effectiveExp = SignalLifecyclePolicy.effectiveExpiresAt(
+                signalStart = sigStart,
+                storedExpiresAt = TimeUtils.parseUtcInstant(sched.expiresAt),
+                monitorDays = monitorDays
+            )
+            val expired = !effectiveExp.isAfter(now)
             val hasEntered = !rec.entryHitAt.isNullOrBlank() || rec.verificationStatus in setOf("entry_hit", "target_hit")
 
-            if (!hasEntered && !now.isBefore(entryValidUntil)) {
+            if (!hasEntered && !eligibleForAuto && !now.isBefore(entryValidUntil)) {
                 val checkedAfterCutoff = rec.verificationStatus == "pending" && !sched.lastVerifiedAt.isNullOrBlank() &&
                     TimeUtils.parseUtcInstant(sched.lastVerifiedAt)?.let { !it.isBefore(entryValidUntil) } == true
                 if (checkedAfterCutoff) {
@@ -1681,7 +1688,8 @@ class VerificationService(
             }
 
             if (expired) {
-                verDao.completeScheduleCycle(sched.id, "expired", nowIso, null, rec.verificationStatus, nowIso)
+                val closedNote = "Closed after ${monitorDays}-day monitoring limit (${rec.verificationStatus})"
+                verDao.completeScheduleCycle(sched.id, "expired", nowIso, null, closedNote, nowIso)
                 changed++
             }
         }
@@ -1708,6 +1716,7 @@ class VerificationService(
         val retryMins = settings["verification_retry_minutes"]?.toLongOrNull() ?: 15L
         val entryExpiryHours = settings["verification_entry_expiry_hours"]?.toLongOrNull()
             ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
+        val monitorDays = SignalLifecyclePolicy.resolveTradeMonitorDays(settings)
 
         val dueAll = verDao.getDueSchedules(nowIso)
         if (dueAll.isEmpty()) return 0
@@ -1789,14 +1798,18 @@ class VerificationService(
             result: ProcessSignalOutput
         ) {
             val current = Instant.now()
-            val expDt = TimeUtils.parseUtcInstant(job.expiresAt)
-            val expired = expDt != null && !expDt.isAfter(current)
-            val isDone = result.status in TERMINAL_STATUSES ||
-                (result.status == "target_hit" && result.timeline?.allTargetsHit == true) ||
-                (result.status == "target_hit" && result.timeline?.closedBySlAfterTp == true) ||
-                expired
-
             val startDt = TimeUtils.parseUtcInstant(job.signalStartAt) ?: current
+            val effectiveExp = SignalLifecyclePolicy.effectiveExpiresAt(
+                signalStart = startDt,
+                storedExpiresAt = TimeUtils.parseUtcInstant(job.expiresAt),
+                monitorDays = monitorDays
+            )
+            val expired = !effectiveExp.isAfter(current)
+            val isTerminal = result.status in TERMINAL_STATUSES ||
+                (result.status == "target_hit" && result.timeline?.allTargetsHit == true) ||
+                (result.status == "target_hit" && result.timeline?.closedBySlAfterTp == true)
+            val isDone = isTerminal || expired
+
             val entryValidUntil = SignalLifecyclePolicy.entryValidUntil(
                 signalStart = startDt,
                 category = record?.category,
@@ -1817,7 +1830,7 @@ class VerificationService(
             val nextStatus: String
             val nextTime: String?
             if (isDone) {
-                nextStatus = if (!expired) "completed" else "expired"
+                nextStatus = if (isTerminal) "completed" else "expired"
                 nextTime = null
             } else if (!hasEntered && !eligibleForAuto) {
                 // Past active day without entry/candles -> hand off cleanly to manual processing
@@ -1838,6 +1851,11 @@ class VerificationService(
                     val closeCheck = entryValidUntil.plusSeconds(30)
                     if (candidateNext.isAfter(closeCheck)) candidateNext = closeCheck
                 }
+                // For active open trades, clamp the final check to right after the configured monitorDays cap
+                if (current.isBefore(effectiveExp)) {
+                    val expiryCloseCheck = effectiveExp.plusSeconds(30)
+                    if (candidateNext.isAfter(expiryCloseCheck)) candidateNext = expiryCloseCheck
+                }
                 // Align next scheduled check with active provider cooldown expiry so we never hammer early
                 val cdExpiry = activeProviderCooldown(provider).first
                 if (cdExpiry != null) {
@@ -1851,6 +1869,7 @@ class VerificationService(
             val doneNow = TimeUtils.utcNowIso()
             val statusNote = when {
                 nextStatus == "manual_required" -> "Previous-day signal — manual market verification needed"
+                nextStatus == "expired" -> "Closed after ${monitorDays}-day monitoring limit (${result.status})"
                 result.timeline?.closedBySlAfterTp == true -> "target_hit_sl_closed"
                 else -> result.status
             }

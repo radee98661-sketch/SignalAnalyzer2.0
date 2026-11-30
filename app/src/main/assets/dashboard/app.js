@@ -319,12 +319,24 @@ function updateBatchBar() {
   }
 }
 
-function statusBadge(status, isManualNeeded, isAutoScheduled, closedBySlAfterTp = false, maxTpHit = 0) {
+function statusBadge(status, isManualNeeded, isAutoScheduled, closedBySlAfterTp = false, maxTpHit = 0, monitoringPhase = '') {
   if (status === 'target_hit' && closedBySlAfterTp) {
     return `<span class="pill badge-green">TP${Math.max(1, maxTpHit)} ✓ → SL Closed</span>`;
   }
+  if (status === 'target_hit' && monitoringPhase === 'expired') {
+    return `<span class="pill badge-green">${maxTpHit >= 1 ? `TP${maxTpHit} Hit · Closed` : 'TP Hit · Closed'}</span>`;
+  }
   if (status === 'target_hit' && maxTpHit >= 1) {
     return `<span class="pill badge-green">TP${maxTpHit} Hit</span>`;
+  }
+  if (status === 'entry_hit' && monitoringPhase === 'expired') {
+    return `<span class="pill badge-muted">Entry Hit · Closed</span>`;
+  }
+  if ((status === 'pending' || status === 'awaiting_market_data') && monitoringPhase === 'expired') {
+    return `<span class="pill badge-muted">Closed</span>`;
+  }
+  if ((status === 'pending' || status === 'awaiting_market_data') && monitoringPhase === 'manual_required') {
+    return `<span class="pill badge-orange">Manual Verify</span>`;
   }
   const map = {
     target_hit: ['TP Hit', 'badge-green'],
@@ -350,7 +362,7 @@ function phaseBadge(phase) {
     hourly_1h: ['1h Monitor', 'phase-hourly'],
     manual_required: ['Manual Needed', 'phase-hourly'],
     completed: ['Auto-Stopped', 'phase-done'],
-    expired: ['Expired', 'phase-done'],
+    expired: ['Closed', 'phase-done'],
   };
   if (!map[phase]) return '';
   const [lbl, cls] = map[phase];
@@ -501,7 +513,7 @@ function buildFsHeaderInnerHtml(chartData, signalObj) {
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
         <strong style="font-size:16px;color:#fff">${esc(signalObj.symbol || chartData.trading_symbol || chartData.resolved_symbol)}</strong>
         ${signalObj.direction ? `<span class="dir-pill ${signalObj.direction === 'BUY' ? 'dir-buy' : 'dir-sell'}">${esc(signalObj.direction)}</span>` : ''}
-        ${statusBadge(signalObj.verification_status, signalObj.is_manual_needed, signalObj.is_auto_scheduled, signalObj.closed_by_sl_after_tp, signalObj.max_tp_hit)}
+        ${statusBadge(signalObj.verification_status, signalObj.is_manual_needed, signalObj.is_auto_scheduled, signalObj.closed_by_sl_after_tp, signalObj.max_tp_hit, signalObj.monitoring_phase)}
       </div>
       <span class="muted" style="font-size:11px">Scroll to zoom &bull; Drag to pan &bull; Double-click to reset &bull; Esc to exit</span>
     </div>
@@ -1177,7 +1189,7 @@ function buildCardHeaderInnerHtml(r, isExpanded, isChecked) {
         ${pnlBadge(r.basis_pnl_amount ?? r.pnl_amount, r.pnl_currency, r.trades_count)}
         ${phaseBadge(r.monitoring_phase)}
         ${needsReview ? `<button type="button" class="quick-fix-chip" data-quick-fix="${r.id}">Quick Fix &#x270E;</button>` : ''}
-        ${statusBadge(r.verification_status, r.is_manual_needed, r.is_auto_scheduled, r.closed_by_sl_after_tp, r.max_tp_hit)}
+        ${statusBadge(r.verification_status, r.is_manual_needed, r.is_auto_scheduled, r.closed_by_sl_after_tp, r.max_tp_hit, r.monitoring_phase)}
         <span class="chevron">${isExpanded ? '▲' : '▼'}</span>
       </div>`;
 }
@@ -1942,22 +1954,34 @@ async function overview() {
     }).join('')
     : `<p class="muted">No channels recorded for ${esc(scopeLabel)} yet.</p>`;
 
-  // Recent parsed signals scoped to category
+  // Recent parsed signals scoped to today (IST), newest sent time first
   const recent = x.recent_signals || [];
+  const todayLabel = x.today_ist_label ? `Today (${x.today_ist_label} IST)` : 'Today (IST)';
   if ($('#overview-recent-title')) {
     $('#overview-recent-title').textContent = overviewCategory ? `Recent parsed signals — ${overviewCategory}` : 'Recent parsed signals';
   }
   if ($('#overview-recent-sub')) {
-    $('#overview-recent-sub').textContent = `Showing latest ${recent.length}`;
+    $('#overview-recent-sub').textContent = `${todayLabel} · newest sent time first (${recent.length})`;
   }
   const recentHost = $('#recent-signals');
   if (!recent.length) {
-    recentHost.innerHTML = `<p class="muted">No parsed signals for ${esc(scopeLabel)} yet.</p>`;
+    recentHost.innerHTML = `<p class="muted">No signals received ${esc(todayLabel)} for ${esc(scopeLabel)} yet.</p>`;
   } else {
-    recentHost.innerHTML = `<table><thead><tr><th>ID</th><th>Channel</th><th>Category</th><th>Symbol</th><th>Dir</th><th>Entry</th><th>Status</th><th>Actions</th></tr></thead><tbody>${recent.map(s => {
+    const fmtIstTime = (iso) => {
+      if (!iso) return '—';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return String(iso).slice(11, 16);
+      try {
+        return d.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true }) + ' IST';
+      } catch (_) {
+        return d.toISOString().slice(11, 16) + ' UTC';
+      }
+    };
+    recentHost.innerHTML = `<table><thead><tr><th>Time (IST)</th><th>ID</th><th>Channel</th><th>Category</th><th>Symbol</th><th>Dir</th><th>Entry</th><th>Status</th><th>Actions</th></tr></thead><tbody>${recent.map(s => {
       const id = s.id;
       const entry = s.entry_price != null ? s.entry_price : (s.entry_mode || '—');
-      return `<tr><td>#${esc(id)}</td><td>${esc(s.channel || '—')}</td><td>${esc(s.category || '—')}</td><td><b>${esc(s.symbol || '—')}</b></td><td>${esc(s.direction || '—')}</td><td>${esc(entry)}</td><td>${esc(s.verification_status || '—')}</td><td><button type="button" class="ch-btn" data-ov-goto="${id}">Open</button> <button type="button" class="ch-btn" data-ov-rev="${id}">Review</button></td></tr>`;
+      const sentIso = s.notification_time || s.received_at || '';
+      return `<tr><td><b>${esc(fmtIstTime(sentIso))}</b></td><td>#${esc(id)}</td><td>${esc(s.channel || '—')}</td><td>${esc(s.category || '—')}</td><td><b>${esc(s.symbol || '—')}</b></td><td>${esc(s.direction || '—')}</td><td>${esc(entry)}</td><td>${statusBadge(s.verification_status, s.is_manual_needed, s.is_auto_scheduled, s.closed_by_sl_after_tp, s.max_tp_hit, s.monitoring_phase)}</td><td><button type="button" class="ch-btn" data-ov-goto="${id}">Open</button> <button type="button" class="ch-btn" data-ov-rev="${id}">Review</button></td></tr>`;
     }).join('')}</tbody></table>`;
     recentHost.querySelectorAll('[data-ov-goto]').forEach(b => b.onclick = () => openSignalInManagement(+b.dataset.ovGoto));
     recentHost.querySelectorAll('[data-ov-rev]').forEach(b => b.onclick = () => reviewParse(+b.dataset.ovRev));

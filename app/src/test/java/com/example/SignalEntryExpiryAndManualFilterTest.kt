@@ -328,4 +328,197 @@ class SignalEntryExpiryAndManualFilterTest {
         assertNull(afterCheckedSched.nextScheduledAt)
         assertEquals("entry_not_hit", db.coreDao().getSignalJoinedById(checkedId)!!.verificationStatus)
     }
+
+    @Test
+    fun `overview recentSignals and Today filter return only present IST day signals sorted newest sent time first`() = runBlocking {
+        val ist = SignalLifecyclePolicy.IST_ZONE
+        val refNow = ZonedDateTime.of(2026, 11, 30, 14, 0, 0, 0, ist).toInstant()
+
+        val nov24 = ZonedDateTime.of(2026, 11, 24, 10, 0, 0, 0, ist).toInstant()
+        val nov25 = ZonedDateTime.of(2026, 11, 25, 15, 0, 0, 0, ist).toInstant()
+        val nov29Late = ZonedDateTime.of(2026, 11, 29, 23, 55, 0, 0, ist).toInstant()
+        val today0030 = ZonedDateTime.of(2026, 11, 30, 0, 30, 0, 0, ist).toInstant() // 2026-11-29T19:00:00Z in UTC!
+        val today0900 = ZonedDateTime.of(2026, 11, 30, 9, 0, 0, 0, ist).toInstant()
+        val today1200 = ZonedDateTime.of(2026, 11, 30, 12, 0, 0, 0, ist).toInstant()
+        val today1300 = ZonedDateTime.of(2026, 11, 30, 13, 0, 0, 0, ist).toInstant()
+
+        // Ingest deliberately out of chronological order (09:00 -> 13:00 -> 12:00 -> 00:30 plus older dates)
+        val rows = listOf(
+            Triple(nov24, "Index Options", "BUY NIFTY 24000 CE @ 100 SL 80 TGT 130"),
+            Triple(nov25, "Index Options", "BUY NIFTY 24100 CE @ 105 SL 85 TGT 135"),
+            Triple(nov29Late, "Crypto", "#ETH/USDT LONG\nEntry: 3200\nTP: 3300\nSL: 3150"),
+            Triple(today0900, "Index Options", "BUY NIFTY 24500 CE @ 120 SL 100 TGT 150"),
+            Triple(today1300, "Index Options", "BUY BANKNIFTY 52000 CE @ 300 SL 260 TGT 360"),
+            Triple(today1200, "MCX", "BUY CRUDEOIL @ 6100 SL 6050 TGT 6200"),
+            Triple(today0030, "Crypto", "#BTC/USDT LONG\nEntry: 95000\nTP: 97000\nSL: 94000")
+        )
+        rows.forEachIndexed { idx, (ts, cat, msg) ->
+            ingestion.ingest(
+                SourceNotificationRow(
+                    receivedAt = ts.toString(),
+                    notificationTime = ts.toString(),
+                    channel = "Desk$idx",
+                    category = cat,
+                    message = msg,
+                    notificationId = "ord-test-$idx"
+                )
+            )
+        }
+
+        // 1. Overview (All categories): ONLY Nov 30 IST signals, strictly 13:00 -> 12:00 -> 09:00 -> 00:30 IST
+        val overviewAll = repo.getOverview(category = "", now = refNow)
+        assertEquals("30 Nov", overviewAll.todayIstLabel)
+        assertEquals(4, overviewAll.recentSignals.size)
+        assertEquals(
+            listOf("BANKNIFTY", "CRUDEOIL", "NIFTY", "BTCUSDT"),
+            overviewAll.recentSignals.map { it.row.symbol }
+        )
+
+        // 2. Overview (Category-scoped Index Options): ONLY today's Index Options (13:00 -> 09:00), no Nov 24/25
+        val overviewIdx = repo.getOverview(category = "Index Options", now = refNow)
+        assertEquals(2, overviewIdx.recentSignals.size)
+        assertEquals(
+            listOf("BANKNIFTY", "NIFTY"),
+            overviewIdx.recentSignals.map { it.row.symbol }
+        )
+
+        // 3. Signals Today filter (IST date 2026-11-30): matches exact 4 signals including 00:30 IST, newest first
+        val todaySignals = repo.getSignals(dateFrom = "2026-11-30", dateTo = "2026-11-30")
+        assertEquals(4, todaySignals.size)
+        assertEquals(
+            listOf("BANKNIFTY", "CRUDEOIL", "NIFTY", "BTCUSDT"),
+            todaySignals.map { it.row.symbol }
+        )
+    }
+
+    @Test
+    fun `two-day auto-monitoring limit stops and closes active trades across all 5 categories including legacy 7d schedules`() = runBlocking {
+        val now = Instant.now()
+        val nowIso = now.toString()
+        val fiftyHoursAgo = TimeUtils.truncateToMinute(now.minus(Duration.ofHours(50)))
+        val thirtyHoursAgo = TimeUtils.truncateToMinute(now.minus(Duration.ofHours(30)))
+
+        // Default setting is 2 days
+        assertEquals("2", db.coreDao().getSetting("verification_expiry_days"))
+
+        val samples = listOf(
+            Triple("Index Options", "Idx2d", "BUY NIFTY 24500 CE @ 120 SL 100 TGT 150 180"),
+            Triple("Stock Options", "Stk2d", "BUY RELIANCE 1300 CE @ 40 SL 30 TGT 55 70"),
+            Triple("MCX", "Mcx2d", "BUY CRUDEOIL @ 6000 SL 5950 TGT 6100 6200"),
+            Triple("Forex", "Fx2d", "BUY XAUUSD @ 2650 SL 2640 TP 2670 2690"),
+            Triple("Crypto", "Cry2d", "#BTC/USDT LONG\nEntry: 90000\nTP1: 92000\nTP2: 94000\nSL: 89000")
+        )
+
+        val agedIds = samples.mapIndexed { idx, (cat, ch, msg) ->
+            val (rawId, _) = ingestion.ingest(
+                SourceNotificationRow(
+                    receivedAt = fiftyHoursAgo.toString(),
+                    notificationTime = fiftyHoursAgo.toString(),
+                    channel = ch,
+                    category = cat,
+                    message = msg,
+                    notificationId = "aged-2d-$idx"
+                )
+            )
+            val sigId = db.coreDao().getSignalsByRawId(rawId!!).first().id
+            val legacyStatus = if (idx == 0) "target_hit" else "entry_hit"
+            db.coreDao().updateSignalVerificationStatus(sigId, legacyStatus, legacyStatus, nowIso)
+            db.verificationDao().upsertTradeResult(
+                signalId = sigId,
+                entryHitAt = fiftyHoursAgo.plus(Duration.ofMinutes(10)).toString(),
+                targetHitAt = if (idx == 0) fiftyHoursAgo.plus(Duration.ofMinutes(30)).toString() else null,
+                stopLossHitAt = null,
+                eventsJson = "[]",
+                result = legacyStatus,
+                detail = if (idx == 0) "TP1 hit." else "Entry hit.",
+                pnlAmount = if (idx == 0) 1500.0 else 0.0,
+                pnlCurrency = if (cat in setOf("Forex", "Crypto")) "USD" else "INR",
+                tradesCount = 1,
+                legsJson = "[]",
+                maxTpHit = if (idx == 0) 1 else 0,
+                allTargetsHit = 0,
+                closedBySlAfterTp = 0,
+                tp1PnlAmount = if (idx == 0) 1500.0 else 0.0,
+                tp2PnlAmount = 0.0,
+                tp3PnlAmount = 0.0,
+                highestTpPnlAmount = if (idx == 0) 1500.0 else 0.0,
+                slPnlAmount = 0.0,
+                tpLevelsJson = "[]",
+                updatedAt = nowIso
+            )
+            // Simulate legacy schedule still carrying a 7-day expires_at in the future and active 'scheduled' state
+            val sched = db.verificationDao().getScheduleForSignal(sigId)!!
+            db.openHelper.writableDatabase.execSQL(
+                "UPDATE verification_schedules SET expires_at = ? WHERE id = ?",
+                arrayOf<Any>(fiftyHoursAgo.plus(Duration.ofDays(7)).toString(), sched.id)
+            )
+            db.verificationDao().completeScheduleCycle(
+                scheduleId = sched.id,
+                status = "scheduled",
+                verifiedAt = now.minus(Duration.ofHours(1)).toString(),
+                nextAt = now.plus(Duration.ofMinutes(30)).toString(),
+                lastResult = legacyStatus,
+                updatedAt = nowIso
+            )
+            sigId
+        }
+
+        // Also seed a 30-hour-old entered trade (still inside the default 2-day window)
+        val (raw30h, _) = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = thirtyHoursAgo.toString(),
+                notificationTime = thirtyHoursAgo.toString(),
+                channel = "Crypto30h",
+                category = "Crypto",
+                message = "#SOL/USDT LONG\nEntry: 150\nTP: 170\nSL: 140",
+                notificationId = "active-30h-1"
+            )
+        )
+        val id30h = db.coreDao().getSignalsByRawId(raw30h!!).first().id
+        db.coreDao().updateSignalVerificationStatus(id30h, "entry_hit", "entry_hit", nowIso)
+        val sched30h = db.verificationDao().getScheduleForSignal(id30h)!!
+        db.verificationDao().completeScheduleCycle(
+            scheduleId = sched30h.id,
+            status = "scheduled",
+            verifiedAt = now.minus(Duration.ofMinutes(30)).toString(),
+            nextAt = now.plus(Duration.ofMinutes(30)).toString(),
+            lastResult = "entry_hit",
+            updatedAt = nowIso
+        )
+
+        // Reconcile under default 2-day limit -> all 5 aged trades (50h > 48h) stop and close; 30h trade stays active!
+        val closedCount = verificationService.reconcileStaleSchedules(now)
+        assertEquals(5, closedCount)
+
+        val allEnriched = repo.getSignals().associateBy { it.row.id }
+        for ((idx, sid) in agedIds.withIndex()) {
+            val sched = db.verificationDao().getScheduleForSignal(sid)!!
+            assertEquals("expired", sched.status)
+            assertNull(sched.nextScheduledAt)
+            val enr = allEnriched[sid]!!
+            assertEquals("expired", enr.monitoringPhase)
+            assertFalse(enr.isAutoScheduled)
+            assertTrue(enr.statusReason.contains("2-day limit", ignoreCase = true))
+            assertTrue(enr.statusReason.contains("closed", ignoreCase = true))
+            if (idx == 0) {
+                assertEquals("target_hit", enr.row.verificationStatus)
+                assertEquals(1500.0, enr.pnlAmount, 0.01)
+            } else {
+                assertEquals("entry_hit", enr.row.verificationStatus)
+            }
+        }
+
+        // 30h trade is still scheduled under 2-day limit
+        assertEquals("scheduled", db.verificationDao().getScheduleForSignal(id30h)!!.status)
+
+        // Now lower configurable limit to 1 day -> 30h trade immediately closes on reconciliation!
+        repo.saveSettings(mapOf("verification_expiry_days" to "1"))
+        assertEquals("24", db.coreDao().getSetting("verification_expiry_hours"))
+        val closedAfterUpdate = verificationService.reconcileStaleSchedules(now)
+        assertEquals(1, closedAfterUpdate)
+        val sched30hAfter = db.verificationDao().getScheduleForSignal(id30h)!!
+        assertEquals("expired", sched30hAfter.status)
+        assertNull(sched30hAfter.nextScheduledAt)
+    }
 }
+

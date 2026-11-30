@@ -248,20 +248,27 @@ fun VerificationStatusPill(
     val (label, bg, fg) = when {
         status == "target_hit" && closedBySlAfterTp ->
             Triple("TP${maxOf(1, maxTpHit)} ✓ → SL Closed", EmeraldContainer, EmeraldAccent)
+        status == "target_hit" && monitoringPhase == "expired" && maxTpHit >= 1 ->
+            Triple("TP$maxTpHit Hit · Closed", EmeraldContainer, EmeraldAccent)
+        status == "target_hit" && monitoringPhase == "expired" ->
+            Triple("TP Hit · Closed", EmeraldContainer, EmeraldAccent)
         status == "target_hit" && maxTpHit >= 1 ->
             Triple("TP$maxTpHit Hit", EmeraldContainer, EmeraldAccent)
         status == "target_hit" -> Triple("TP Hit", EmeraldContainer, EmeraldAccent)
         status == "stop_loss_hit" -> Triple("SL Hit", CoralContainer, CoralRed)
         status == "entry_not_hit" -> Triple("No Entry (Closed)", NavyCardElevated, TextSecondary)
+        status == "entry_hit" && monitoringPhase == "expired" ->
+            Triple("Entry Hit · Closed", NavyCardElevated, TextSecondary)
         status == "entry_hit" -> Triple("Entry Hit", SignalBlueContainer, SignalBlue)
         status == "ambiguous" -> Triple("Ambiguous", AmberContainer, AmberWarn)
-        status == "awaiting_market_data" -> if (monitoringPhase == "manual_required") {
-            Triple("Manual Verify", AmberContainer, AmberWarn)
-        } else {
-            Triple("Awaiting Data", AmberContainer, AmberWarn)
+        status == "awaiting_market_data" -> when (monitoringPhase) {
+            "manual_required" -> Triple("Manual Verify", AmberContainer, AmberWarn)
+            "expired" -> Triple("Closed", NavyCardElevated, TextSecondary)
+            else -> Triple("Awaiting Data", AmberContainer, AmberWarn)
         }
         status == "historical_data_missing" -> Triple("No Historical Data", NavyCardElevated, TextSecondary)
         status == "pending" -> when {
+            monitoringPhase == "expired" -> Triple("Closed", NavyCardElevated, TextSecondary)
             monitoringPhase == "manual_required" -> Triple("Manual Verify", AmberContainer, AmberWarn)
             isManualNeeded -> Triple("Review Needed", AmberContainer, AmberWarn)
             isAutoScheduled -> Triple("Monitoring", SignalBlueContainer, SignalBlue)
@@ -280,7 +287,7 @@ fun MonitoringPhasePill(phase: String) {
         "hourly_1h" -> Triple("1h Monitor", AmberContainer, AmberWarn)
         "manual_required" -> Triple("Manual Needed", AmberContainer, AmberWarn)
         "completed" -> Triple("Auto-Stopped", NavyCardElevated, TextSecondary)
-        "expired" -> Triple("Expired", NavyCardElevated, TextSecondary)
+        "expired" -> Triple("Closed", NavyCardElevated, TextSecondary)
         else -> return
     }
     StatusPill(label, bg, fg)

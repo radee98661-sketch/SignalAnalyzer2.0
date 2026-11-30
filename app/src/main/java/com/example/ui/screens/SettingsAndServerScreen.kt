@@ -444,7 +444,7 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
     var fastPhaseMins by remember { mutableStateOf("60") }
     var extendedIntervalMins by remember { mutableStateOf("60") }
     var entryExpiryHours by remember { mutableStateOf("6") }
-    var expiryHours by remember { mutableStateOf("168") }
+    var monitorDays by remember { mutableStateOf("2") }
     var dupWindow by remember { mutableStateOf("10") }
     var tolerance by remember { mutableStateOf("0") }
     var autoVerify by remember { mutableStateOf(true) }
@@ -455,7 +455,7 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
         fastPhaseMins = settings["verification_fast_phase_minutes"] ?: "60"
         extendedIntervalMins = settings["verification_extended_interval_minutes"] ?: "60"
         entryExpiryHours = settings["verification_entry_expiry_hours"] ?: "6"
-        expiryHours = settings["verification_expiry_hours"] ?: "168"
+        monitorDays = settings["verification_expiry_days"] ?: "2"
         dupWindow = settings["duplicate_window_minutes"] ?: "10"
         tolerance = settings["entry_tolerance"] ?: "0"
         autoVerify = (settings["automatic_verification_enabled"] ?: "true").equals("true", ignoreCase = true)
@@ -469,7 +469,7 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
         item {
             SectionCard(
                 title = "Verification & Two-Phase Scheduler",
-                subtitle = "Same-day auto-monitoring: idle wait first, fast checks in hour 1, hourly after. Untriggered entries auto-close after Entry Valid (hrs) or market close; previous-day signals are tagged Manual Needed."
+                subtitle = "Same-day auto-monitoring: idle wait first, fast checks in hour 1, hourly after. Untriggered entries auto-close after Entry Valid (hrs) or market close; open trades auto-close after Max Monitor (days) (default 2d)."
             ) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = initialWait, onValueChange = { initialWait = it }, label = { Text("Idle Wait (m)") }, modifier = Modifier.weight(1f), singleLine = true)
@@ -487,7 +487,13 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
                         modifier = Modifier.weight(1f).testTag("settings_entry_expiry_hours"),
                         singleLine = true
                     )
-                    OutlinedTextField(value = expiryHours, onValueChange = { expiryHours = it }, label = { Text("Trade Expiry (hrs)") }, modifier = Modifier.weight(1f), singleLine = true)
+                    OutlinedTextField(
+                        value = monitorDays,
+                        onValueChange = { monitorDays = it },
+                        label = { Text("Max Monitor (days)") },
+                        modifier = Modifier.weight(1f).testTag("settings_monitor_expiry_days"),
+                        singleLine = true
+                    )
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = dupWindow, onValueChange = { dupWindow = it }, label = { Text("Dup Window (m)") }, modifier = Modifier.weight(1f), singleLine = true)
@@ -503,6 +509,7 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
                 }
                 Button(
                     onClick = {
+                        val safeDays = monitorDays.trim().toLongOrNull()?.coerceIn(1L, 30L) ?: 2L
                         viewModel.saveSettings(
                             mapOf(
                                 "verification_initial_wait_minutes" to initialWait.trim(),
@@ -510,7 +517,8 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
                                 "verification_fast_phase_minutes" to fastPhaseMins.trim(),
                                 "verification_extended_interval_minutes" to extendedIntervalMins.trim(),
                                 "verification_entry_expiry_hours" to entryExpiryHours.trim(),
-                                "verification_expiry_hours" to expiryHours.trim(),
+                                "verification_expiry_days" to safeDays.toString(),
+                                "verification_expiry_hours" to (safeDays * 24L).toString(),
                                 "duplicate_window_minutes" to dupWindow.trim(),
                                 "entry_tolerance" to tolerance.trim(),
                                 "automatic_verification_enabled" to autoVerify.toString()

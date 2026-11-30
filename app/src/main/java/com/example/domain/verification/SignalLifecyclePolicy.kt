@@ -3,14 +3,15 @@ package com.example.domain.verification
 import com.example.domain.parser.DefaultRulesEngine
 import java.time.Duration
 import java.time.Instant
+import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 /**
- * Shared signal entry-validity and auto-monitoring lifecycle rules across all 5 categories
- * (Index Options, Stock Options, MCX, Forex, and Crypto):
+ * Shared signal entry-validity, IST day-boundary, and auto-monitoring lifecycle rules across
+ * all 5 categories (Index Options, Stock Options, MCX, Forex, and Crypto):
  *
  * 1. Entry Validity Cutoff:
  *    - Untriggered entries stay valid for at most [entryExpiryHours] (default 6h), AND for
@@ -22,14 +23,67 @@ import java.util.Locale
  *      signals still inside their active entry window across midnight).
  *    - Older previous-day signals are tagged `manual_required` so they are fetched and parsed
  *      normally without burning automatic API calls, and can be filtered and verified manually.
+ * 3. Trade Auto-Monitoring Closure Window:
+ *    - Active monitored trades stop auto-monitoring and close once they reach
+ *      [DEFAULT_TRADE_MONITOR_DAYS] (default 2 days, configurable 1..30 days).
+ * 4. Present-Day IST Calendar Window:
+ *    - Recent Signals and Today filters use the IST (UTC+05:30) calendar day boundaries.
  */
 object SignalLifecyclePolicy {
 
     const val DEFAULT_ENTRY_EXPIRY_HOURS: Long = 6L
+    const val DEFAULT_TRADE_MONITOR_DAYS: Long = 2L
+    const val MAX_TRADE_MONITOR_DAYS: Long = 30L
     val IST_ZONE: ZoneOffset = ZoneOffset.ofHoursMinutes(5, 30)
 
     private val IST_CUTOFF_FMT: DateTimeFormatter =
         DateTimeFormatter.ofPattern("dd MMM HH:mm 'IST'", Locale.US).withZone(IST_ZONE)
+    private val IST_TIME_FMT: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("hh:mm a 'IST'", Locale.US).withZone(IST_ZONE)
+    private val IST_DATE_LABEL_FMT: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("dd MMM", Locale.US)
+
+    fun todayIst(now: Instant = Instant.now()): LocalDate = now.atZone(IST_ZONE).toLocalDate()
+
+    fun istDayBoundsUtc(dateIst: LocalDate): Pair<Instant, Instant> {
+        val start = dateIst.atStartOfDay(IST_ZONE).toInstant()
+        val end = dateIst.plusDays(1).atStartOfDay(IST_ZONE).toInstant()
+        return start to end
+    }
+
+    fun isOnIstDate(instant: Instant, dateIst: LocalDate): Boolean =
+        instant.atZone(IST_ZONE).toLocalDate() == dateIst
+
+    fun resolveTradeMonitorDays(settings: Map<String, String>): Long =
+        resolveTradeMonitorDays(settings["verification_expiry_days"])
+
+    fun resolveTradeMonitorDays(daysValue: String?): Long =
+        daysValue?.trim()?.toLongOrNull()?.coerceIn(1L, MAX_TRADE_MONITOR_DAYS) ?: DEFAULT_TRADE_MONITOR_DAYS
+
+    fun tradeMonitorUntil(
+        signalStart: Instant,
+        monitorDays: Long = DEFAULT_TRADE_MONITOR_DAYS
+    ): Instant {
+        val safeDays = monitorDays.coerceIn(1L, MAX_TRADE_MONITOR_DAYS)
+        return signalStart.plus(Duration.ofDays(safeDays))
+    }
+
+    /**
+     * Retroactively enforces the configured day limit against any pre-existing schedule whose
+     * stored `expiresAt` was written with an older longer window (e.g. legacy 7-day / 168h).
+     */
+    fun effectiveExpiresAt(
+        signalStart: Instant,
+        storedExpiresAt: Instant?,
+        monitorDays: Long = DEFAULT_TRADE_MONITOR_DAYS
+    ): Instant {
+        val configuredCap = tradeMonitorUntil(signalStart, monitorDays)
+        return if (storedExpiresAt != null && storedExpiresAt.isBefore(configuredCap)) {
+            storedExpiresAt
+        } else {
+            configuredCap
+        }
+    }
 
     fun entryValidUntil(
         signalStart: Instant,
@@ -88,4 +142,8 @@ object SignalLifecyclePolicy {
     }
 
     fun formatIstCutoff(instant: Instant): String = IST_CUTOFF_FMT.format(instant)
+
+    fun formatIstTime(instant: Instant): String = IST_TIME_FMT.format(instant)
+
+    fun formatIstDateLabel(dateIst: LocalDate): String = IST_DATE_LABEL_FMT.format(dateIst)
 }

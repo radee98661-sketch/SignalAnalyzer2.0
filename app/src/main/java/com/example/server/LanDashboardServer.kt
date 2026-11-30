@@ -320,6 +320,7 @@ class LanDashboardServer(
                     put("parsed", ov.parsed)
                     put("today", ov.today)
                     put("today_parsed", ov.todayParsed)
+                    put("today_ist_label", ov.todayIstLabel)
                     put("target_hits", ov.targetHits)
                     put("stop_loss_hits", ov.stopLossHits)
                     put("pending", ov.pending)
@@ -800,7 +801,8 @@ class LanDashboardServer(
                 map[k] = body.opt(k)?.toString().orEmpty()
             }
             repository.saveSettings(map)
-            call.respondJson(JSONObject().put("status", "saved"))
+            val reconciled = repository.reconcileStaleSchedules()
+            call.respondJson(JSONObject().put("status", "saved").put("reconciled", reconciled))
         }
         post("/settings") { handleSaveSettings(call) }
         put("/settings") { handleSaveSettings(call) }

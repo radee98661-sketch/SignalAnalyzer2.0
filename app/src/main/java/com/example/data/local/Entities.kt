@@ -144,6 +144,7 @@ data class SynchronizationLogEntity(
         ),
         Index(
             value = ["provider", "symbol", "timeframe", "candle_time"],
+            unique = true,
             name = "idx_candles_lookup"
         )
     ]

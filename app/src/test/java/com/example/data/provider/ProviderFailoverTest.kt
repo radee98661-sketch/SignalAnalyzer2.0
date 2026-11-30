@@ -1,8 +1,10 @@
 package com.example.data.provider
 
 import com.example.data.local.InMemorySecretStore
+import com.example.data.repository.ProviderFailoverManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Duration
@@ -19,33 +21,39 @@ class ProviderFailoverTest {
             "backup_api_key" to "backup-td-key"
         )
 
-        val configured = fm.getTwelveDataAccounts(secrets)
+        val configured = fm.twelveDataAccounts(secrets)
         assertEquals(2, configured.size)
-        assertEquals(ApiAccountSlot.PRIMARY, fm.selectAvailableAccounts("twelve_data", configured) { it.slot }.first().slot)
+        assertEquals(
+            ProviderFailoverManager.SLOT_PRIMARY,
+            fm.selectOrderedAccounts("twelve_data", configured) { it.slot }.first.first().slot
+        )
 
         // Simulate primary hitting daily quota HTTP 429
-        fm.recordFailure("twelve_data", ApiAccountSlot.PRIMARY, "quota_exceeded", 429, "You have run out of API credits for the day.")
+        fm.recordSlotFailure("twelve_data", ProviderFailoverManager.SLOT_PRIMARY, "quota_exceeded", 429, "You have run out of API credits for the day.")
         assertTrue(fm.shouldFailover("quota_exceeded", 429))
 
         // Immediately after failure, only BACKUP should be eligible
-        val afterFail = fm.selectAvailableAccounts("twelve_data", configured) { it.slot }
+        val (afterFail, err) = fm.selectOrderedAccounts("twelve_data", configured) { it.slot }
+        assertNull(err)
         assertEquals(1, afterFail.size)
-        assertEquals(ApiAccountSlot.BACKUP, afterFail.first().slot)
+        assertEquals(ProviderFailoverManager.SLOT_BACKUP, afterFail.first().slot)
 
-        val snap = fm.getStatusSnapshot("twelve_data", secrets)
-        assertTrue(snap.failoverActive)
-        assertTrue(snap.backupConfigured)
-        assertEquals("backup", snap.activeSlot)
+        val status = fm.getFailoverStatus("twelve_data", secrets)
+        assertTrue(status.backupConfigured)
+        assertEquals(ProviderFailoverManager.SLOT_BACKUP, status.activeSlot)
 
         // Still cooling down 5 hours later (15:00 UTC same day)
         now = now.plus(Duration.ofHours(5))
-        assertEquals(listOf(ApiAccountSlot.BACKUP), fm.selectAvailableAccounts("twelve_data", configured) { it.slot }.map { it.slot })
+        assertEquals(
+            listOf(ProviderFailoverManager.SLOT_BACKUP),
+            fm.selectOrderedAccounts("twelve_data", configured) { it.slot }.first.map { it.slot }
+        )
 
         // After UTC midnight reset (next day 00:01 UTC), PRIMARY is eligible and preferred again
         now = Instant.parse("2026-11-25T00:01:00Z")
-        val afterReset = fm.selectAvailableAccounts("twelve_data", configured) { it.slot }
-        assertEquals(listOf(ApiAccountSlot.PRIMARY, ApiAccountSlot.BACKUP), afterReset.map { it.slot })
-        assertFalse(fm.getStatusSnapshot("twelve_data", secrets).failoverActive)
+        val (afterReset, _) = fm.selectOrderedAccounts("twelve_data", configured) { it.slot }
+        assertEquals(listOf(ProviderFailoverManager.SLOT_PRIMARY, ProviderFailoverManager.SLOT_BACKUP), afterReset.map { it.slot })
+        assertEquals(ProviderFailoverManager.SLOT_PRIMARY, fm.getFailoverStatus("twelve_data", secrets).activeSlot)
     }
 
     @Test
@@ -53,13 +61,19 @@ class ProviderFailoverTest {
         var now = Instant.parse("2026-11-24T10:00:00Z")
         val fm = ProviderFailoverManager(clock = { now })
         val secrets = mapOf("api_key" to "p-key", "backup_api_key" to "b-key")
-        val configured = fm.getTwelveDataAccounts(secrets)
+        val configured = fm.twelveDataAccounts(secrets)
 
-        fm.recordFailure("twelve_data", ApiAccountSlot.PRIMARY, "rate_limited", 429, "8 credits per minute exceeded")
-        assertEquals(listOf(ApiAccountSlot.BACKUP), fm.selectAvailableAccounts("twelve_data", configured) { it.slot }.map { it.slot })
+        fm.recordSlotFailure("twelve_data", ProviderFailoverManager.SLOT_PRIMARY, "rate_limited", 429, "8 credits per minute exceeded")
+        assertEquals(
+            listOf(ProviderFailoverManager.SLOT_BACKUP),
+            fm.selectOrderedAccounts("twelve_data", configured) { it.slot }.first.map { it.slot }
+        )
 
         now = now.plusSeconds(66)
-        assertEquals(listOf(ApiAccountSlot.PRIMARY, ApiAccountSlot.BACKUP), fm.selectAvailableAccounts("twelve_data", configured) { it.slot }.map { it.slot })
+        assertEquals(
+            listOf(ProviderFailoverManager.SLOT_PRIMARY, ProviderFailoverManager.SLOT_BACKUP),
+            fm.selectOrderedAccounts("twelve_data", configured) { it.slot }.first.map { it.slot }
+        )
     }
 
     @Test
@@ -77,47 +91,43 @@ class ProviderFailoverTest {
             "backup_totp_secret" to "JBSWY3DPEHPK3PXP"
         )
 
-        val configured = fm.getAngelOneAccounts(secrets)
+        val configured = fm.angelOneAccounts(secrets)
         assertEquals(2, configured.size)
-        assertTrue(fm.hasPrimaryConfigured("angel_one", secrets))
-        assertTrue(fm.hasBackupConfigured("angel_one", secrets))
+        assertTrue(fm.hasBackupCredentials("angel_one", secrets))
 
-        fm.recordFailure("angel_one", ApiAccountSlot.PRIMARY, "auth_error", 401, "Invalid API Key")
-        val available = fm.selectAvailableAccounts("angel_one", configured) { it.slot }
+        fm.recordSlotFailure("angel_one", ProviderFailoverManager.SLOT_PRIMARY, "auth_error", 401, "Invalid API Key")
+        val (available, err) = fm.selectOrderedAccounts("angel_one", configured) { it.slot }
+        assertNull(err)
         assertEquals(1, available.size)
-        assertEquals(ApiAccountSlot.BACKUP, available.first().slot)
+        assertEquals(ProviderFailoverManager.SLOT_BACKUP, available.first().slot)
         assertEquals("good-backup-key", available.first().apiKey)
         assertEquals("C2", available.first().clientId)
 
         // Saving updated credentials calls resetProvider -> PRIMARY is immediately available again
         fm.resetProvider("angel_one")
-        val afterSave = fm.selectAvailableAccounts("angel_one", configured) { it.slot }
-        assertEquals(listOf(ApiAccountSlot.PRIMARY, ApiAccountSlot.BACKUP), afterSave.map { it.slot })
+        val (afterSave, _) = fm.selectOrderedAccounts("angel_one", configured) { it.slot }
+        assertEquals(listOf(ProviderFailoverManager.SLOT_PRIMARY, ProviderFailoverManager.SLOT_BACKUP), afterSave.map { it.slot })
     }
 
     @Test
-    fun emptyTailCooldownPreventsClosedMarketSpamAndClearsOnNewCandles() {
-        var now = Instant.parse("2026-11-28T10:00:00Z") // Saturday
+    fun emptyForwardCooldownPreventsClosedMarketSpamAndClearsOnNewCandles() {
+        var now = Instant.parse("2026-11-28T10:00:00Z")
         val fm = ProviderFailoverManager(clock = { now })
 
-        assertFalse(fm.isEmptyTailCoolingDown("twelve_data", "XAUUSD"))
-        fm.recordEmptyTail("twelve_data", "XAUUSD")
-        assertTrue(fm.isEmptyTailCoolingDown("twelve_data", "XAUUSD"))
+        assertFalse(fm.isForwardFetchCooledDown("twelve_data", "XAUUSD"))
+        fm.markEmptyForwardFetch("twelve_data", "XAUUSD")
+        assertTrue(fm.isForwardFetchCooledDown("twelve_data", "XAUUSD"))
 
-        // Still cooling down at +2m, expires at +3m
-        now = now.plus(Duration.ofMinutes(2))
-        assertTrue(fm.isEmptyTailCoolingDown("twelve_data", "XAUUSD"))
-        now = now.plus(Duration.ofMinutes(2))
-        assertFalse(fm.isEmptyTailCoolingDown("twelve_data", "XAUUSD"))
-
-        // Second consecutive empty response escalates to 10 minutes
-        fm.recordEmptyTail("twelve_data", "XAUUSD")
-        now = now.plus(Duration.ofMinutes(5))
-        assertTrue(fm.isEmptyTailCoolingDown("twelve_data", "XAUUSD"))
+        // Still cooling down at +3m, expires after +5m
+        now = now.plus(Duration.ofMinutes(3))
+        assertTrue(fm.isForwardFetchCooledDown("twelve_data", "XAUUSD"))
+        now = now.plus(Duration.ofMinutes(3))
+        assertFalse(fm.isForwardFetchCooledDown("twelve_data", "XAUUSD"))
 
         // New candle data clears cooldown immediately
-        fm.clearEmptyTail("twelve_data", "XAUUSD")
-        assertFalse(fm.isEmptyTailCoolingDown("twelve_data", "XAUUSD"))
+        fm.markEmptyForwardFetch("twelve_data", "XAUUSD")
+        fm.clearEmptyForwardFetch("twelve_data", "XAUUSD")
+        assertFalse(fm.isForwardFetchCooledDown("twelve_data", "XAUUSD"))
     }
 
     @Test

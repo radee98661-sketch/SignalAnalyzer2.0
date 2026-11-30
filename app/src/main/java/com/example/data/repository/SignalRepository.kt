@@ -14,6 +14,7 @@ import com.example.domain.parser.SignalParser
 import com.example.util.JsonUtils
 import com.example.util.TimeUtils
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -1121,11 +1122,26 @@ class SignalRepository(
     suspend fun getSignalChart(signalId: Long): SignalChartData? {
         val record = db.coreDao().getSignalJoinedById(signalId) ?: return null
         val (provider, resolvedSym) = verificationService.resolveSignalProvider(record)
-        val cacheSym = if (":" in resolvedSym) resolvedSym.substringAfter(":") else resolvedSym
-        val instRow = if (provider == "angel_one") db.marketDao().getInstrumentByToken(cacheSym) else null
+        val rawCacheSym = if (":" in resolvedSym) resolvedSym.substringAfter(":") else resolvedSym
+        val cacheSym = VerificationService.normalizeCacheSymbol(provider, rawCacheSym)
+        val instRow = if (provider == "angel_one") {
+            if (":" in resolvedSym) {
+                val exch = resolvedSym.substringBefore(":")
+                db.marketDao().getInstrumentByTokenAndExchange(cacheSym, exch)
+                    ?: db.marketDao().getInstrumentByToken(cacheSym)
+            } else {
+                db.marketDao().getInstrumentByToken(cacheSym)
+            }
+        } else null
         val sigDt = TimeUtils.notificationInstant(record.notificationTime, record.receivedAt)
         val chartStart = TimeUtils.truncateToMinute(sigDt).toString()
-        val candles = db.marketDao().getCandlesSince(provider, cacheSym, chartStart, 1500).map {
+        val candles = db.marketDao().getCandlesSince(
+            provider = provider,
+            symbol = cacheSym,
+            startIso = chartStart,
+            limit = VerificationService.CHART_CANDLE_LIMIT,
+            intervals = MarketDao.ONE_MINUTE_INTERVALS
+        ).map {
             Candle(it.provider, it.symbol, it.exchange, it.interval, it.candleTimestamp, it.open, it.high, it.low, it.close, it.volume ?: 0.0)
         }
         return SignalChartData(
@@ -1570,9 +1586,27 @@ class SignalRepository(
         val cfg = integration?.let { jsonToMap(it.configJson) } ?: emptyMap()
         val start = startIso?.takeIf { it.isNotBlank() }?.let { TimeUtils.parseUtcInstant(it) }
         val end = endIso?.takeIf { it.isNotBlank() }?.let { TimeUtils.parseUtcInstant(it) }
-        val (candles, credits, _) = verificationService.fetchTwelveDataWithFailover(symbol, interval, start, end, cfg)
-        val stored = verificationService.storeCandles(candles)
-        return Triple(candles.size, stored, credits)
+        val collected = mutableListOf<Candle>()
+        var totalCredits = 0.0
+        if (start != null && end != null && end.isAfter(start) && interval == "1min") {
+            val windows = VerificationService.sliceTimeWindow(
+                start,
+                end,
+                Duration.ofMinutes(VerificationService.TWELVE_DATA_CHUNK_MINUTES)
+            )
+            for ((idx, w) in windows.withIndex()) {
+                val (batch, credits, _) = verificationService.fetchTwelveDataWithFailover(symbol, interval, w.first, w.second, cfg)
+                collected += batch
+                totalCredits += credits
+                if (idx + 1 < windows.size) delay(120)
+            }
+        } else {
+            val (batch, credits, _) = verificationService.fetchTwelveDataWithFailover(symbol, interval, start, end, cfg)
+            collected += batch
+            totalCredits = credits
+        }
+        val stored = verificationService.storeCandles(collected)
+        return Triple(collected.size, stored, totalCredits)
     }
 
     suspend fun fetchManualAngelCandles(exchange: String, token: String, rawInterval: String, startIso: String, endIso: String): Pair<Int, Int> {
@@ -1583,16 +1617,38 @@ class SignalRepository(
         val tok = token.trim()
         if (exch.isEmpty() || tok.isEmpty()) throw IllegalArgumentException("Select a valid exchange and contract token first.")
         val interval = ANGEL_INTERVAL_MAP[rawInterval.trim()] ?: rawInterval.trim()
-        val (candles, _) = verificationService.fetchAngelCandlesWithFailover(
-            exchange = exch,
-            token = tok,
-            interval = interval,
-            fromStr = angelDateFmt.format(start),
-            toStr = angelDateFmt.format(end),
-            requestKey = "$exch:$tok"
-        )
-        val stored = verificationService.storeCandles(candles)
-        return candles.size to stored
+        val collected = mutableListOf<Candle>()
+        if (interval == "ONE_MINUTE") {
+            val windows = VerificationService.sliceTimeWindow(
+                start,
+                end,
+                Duration.ofDays(VerificationService.ANGEL_ONE_1M_CHUNK_DAYS)
+            )
+            for ((idx, w) in windows.withIndex()) {
+                val (batch, _) = verificationService.fetchAngelCandlesWithFailover(
+                    exchange = exch,
+                    token = tok,
+                    interval = interval,
+                    fromStr = angelDateFmt.format(w.first),
+                    toStr = angelDateFmt.format(w.second),
+                    requestKey = "$exch:$tok"
+                )
+                collected += batch
+                if (idx + 1 < windows.size) delay(120)
+            }
+        } else {
+            val (batch, _) = verificationService.fetchAngelCandlesWithFailover(
+                exchange = exch,
+                token = tok,
+                interval = interval,
+                fromStr = angelDateFmt.format(start),
+                toStr = angelDateFmt.format(end),
+                requestKey = "$exch:$tok"
+            )
+            collected += batch
+        }
+        val stored = verificationService.storeCandles(collected)
+        return collected.size to stored
     }
 
     suspend fun getTwelveDataUsage(): Map<String, Double> {
@@ -1645,10 +1701,22 @@ class SignalRepository(
     }
 
     suspend fun deleteMarketCache(provider: String, symbol: String): Int {
-        val deleted = db.marketDao().deleteCacheForSymbol(provider, symbol)
+        val trimmed = symbol.trim()
+        val candidates = linkedSetOf(trimmed)
+        if (provider.equals("angel_one", ignoreCase = true)) {
+            val parenMatch = Regex("\\(([^()]+)\\)\\s*$").find(trimmed)
+            parenMatch?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }?.let { candidates += it }
+        }
+        val normalized = VerificationService.normalizeCacheSymbol(provider, trimmed)
+        if (normalized.isNotEmpty()) candidates += normalized
+
+        var deleted = 0
+        for (sym in candidates) {
+            deleted += db.marketDao().deleteCacheForSymbol(provider, sym)
+        }
         val now = TimeUtils.utcNowIso()
-        db.coreDao().insertSystemLog(SystemLogEntity(createdAt = now, severity = "WARNING", source = "market_data", message = "Deleted $deleted cached candles for $provider:$symbol."))
-        eventBus.emit(AppEvent("market.cache.changed", null, "deleted", "$provider:$symbol", now))
+        db.coreDao().insertSystemLog(SystemLogEntity(createdAt = now, severity = "WARNING", source = "market_data", message = "Deleted $deleted cached candles for $provider:$trimmed."))
+        eventBus.emit(AppEvent("market.cache.changed", null, "deleted", "$provider:$trimmed", now))
         return deleted
     }
 

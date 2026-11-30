@@ -5,6 +5,7 @@ import com.example.util.TimeUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -13,14 +14,115 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+
+/**
+ * Custom OkHttp Dns mirroring providers.py's Cloudflare DoH + IPv4 fallback for Binance hosts.
+ * Bypasses ISP DNS sinkholes on *binance* domains while delegating all other hosts to system DNS.
+ */
+class BinanceDoHDns(
+    private val systemDns: Dns = Dns.SYSTEM,
+    private val dohFetcher: (String) -> List<String> = { host -> queryCloudflareDoh(host) },
+    private val ttlMs: Long = 15 * 60 * 1000L,
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
+) : Dns {
+
+    private data class CachedEntry(val ips: List<String>, val expiresAtMs: Long)
+    private val cache = ConcurrentHashMap<String, CachedEntry>()
+
+    override fun lookup(hostname: String): List<InetAddress> {
+        val lower = hostname.trim().lowercase(Locale.US)
+        if ("binance" !in lower) {
+            return systemDns.lookup(hostname)
+        }
+
+        val now = clockMs()
+        val cached = cache[lower]?.takeIf { it.expiresAtMs > now }
+        val dohIps = cached?.ips ?: run {
+            val fresh = try {
+                dohFetcher(lower)
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (fresh.isNotEmpty()) {
+                cache[lower] = CachedEntry(fresh, now + ttlMs)
+            }
+            fresh
+        }
+
+        if (dohIps.isNotEmpty()) {
+            val resolved = dohIps.mapNotNull { ip ->
+                try {
+                    InetAddress.getByName(ip)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (resolved.isNotEmpty()) return resolved
+        }
+
+        val sysAll = systemDns.lookup(hostname)
+        val ipv4 = sysAll.filterIsInstance<Inet4Address>()
+        return ipv4.ifEmpty { sysAll }
+    }
+
+    companion object {
+        private val dohClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .dns(Dns.SYSTEM)
+                .connectTimeout(6, TimeUnit.SECONDS)
+                .readTimeout(6, TimeUnit.SECONDS)
+                .build()
+        }
+
+        fun parseDohAnswerIps(jsonBody: String): List<String> {
+            return try {
+                val obj = JSONObject(jsonBody)
+                val answers = obj.optJSONArray("Answer") ?: return emptyList()
+                val out = mutableListOf<String>()
+                for (i in 0 until answers.length()) {
+                    val ans = answers.optJSONObject(i) ?: continue
+                    if (ans.optInt("type", -1) == 1) {
+                        val ip = ans.optString("data", "").trim()
+                        if (ip.isNotEmpty() && ip !in out) out += ip
+                    }
+                }
+                out
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
+        private fun queryCloudflareDoh(hostname: String): List<String> {
+            val url = "https://1.1.1.1/dns-query".toHttpUrlOrNull()
+                ?.newBuilder()
+                ?.addQueryParameter("name", hostname)
+                ?.addQueryParameter("type", "A")
+                ?.build()
+                ?: return emptyList()
+            val req = Request.Builder()
+                .url(url)
+                .header("Accept", "application/dns-json")
+                .header("User-Agent", "SignalAnalyzer/1.0")
+                .get()
+                .build()
+            dohClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return emptyList()
+                return parseDohAnswerIps(resp.body?.string().orEmpty())
+            }
+        }
+    }
+}
 
 class ProviderError(
     message: String,
@@ -621,6 +723,7 @@ class OkHttpMarketDataProviders(
         )
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .dns(BinanceDoHDns())
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(20, TimeUnit.SECONDS)

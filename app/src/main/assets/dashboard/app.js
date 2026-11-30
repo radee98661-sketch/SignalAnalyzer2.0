@@ -2471,11 +2471,12 @@ async function coverage() {
   const rows = await api('/api/v1/market/coverage');
   const host = $('#coverage');
   if (!rows.length) { host.innerHTML = '<p class="muted">No cached candles yet.</p>'; return; }
-  host.innerHTML = `<table><thead><tr><th>Provider</th><th>Symbol</th><th>Exchange</th><th>Interval</th><th>Candles</th><th>Earliest</th><th>Latest</th><th>Action</th></tr></thead><tbody>${rows.map(r => `<tr><td>${esc(r.provider)}</td><td>${esc(r.symbol)}</td><td>${esc(r.exchange)}</td><td>${esc(r.interval)}</td><td>${esc(r.candles)}</td><td>${esc(r.earliest)}</td><td>${esc(r.latest)}</td><td><button type="button" class="ch-btn btn-danger" data-del-cache="${esc(r.provider)}|${esc(r.symbol)}">Delete</button></td></tr>`).join('')}</tbody></table>`;
+  host.innerHTML = `<table><thead><tr><th>Provider</th><th>Symbol</th><th>Exchange</th><th>Interval</th><th>Candles</th><th>Earliest</th><th>Latest</th><th>Action</th></tr></thead><tbody>${rows.map(r => `<tr><td>${esc(r.provider)}</td><td>${esc(r.symbol)}</td><td>${esc(r.exchange)}</td><td>${esc(r.interval)}</td><td>${esc(r.candles)}</td><td>${esc(r.earliest)}</td><td>${esc(r.latest)}</td><td><button type="button" class="ch-btn btn-danger" data-del-cache="${esc(r.provider)}|${esc(r.raw_symbol || r.symbol)}" data-del-label="${esc(r.symbol)}">Delete</button></td></tr>`).join('')}</tbody></table>`;
   host.querySelectorAll('[data-del-cache]').forEach(b => {
     b.onclick = async () => {
       const [prov, sym] = b.dataset.delCache.split('|');
-      if (!confirm(`Delete cached candles for ${prov}:${sym}?`)) return;
+      const label = b.dataset.delLabel || sym;
+      if (!confirm(`Delete cached candles for ${prov}:${label}?`)) return;
       await api(`/api/v1/market/cache?provider=${encodeURIComponent(prov)}&symbol=${encodeURIComponent(sym)}`, { method: 'DELETE' });
       coverage();
     };

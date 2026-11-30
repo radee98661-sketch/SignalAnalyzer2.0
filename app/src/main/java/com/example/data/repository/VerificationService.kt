@@ -1,10 +1,12 @@
 package com.example.data.repository
 
+import androidx.room.withTransaction
 import com.example.data.local.ApiRequestLogEntity
 import com.example.data.local.AppDatabase
 import com.example.data.local.ApplicationSettingEntity
 import com.example.data.local.InstrumentEntity
 import com.example.data.local.MarketCandleEntity
+import com.example.data.local.MarketDao
 import com.example.data.local.SecretStore
 import com.example.data.local.SignalAnalysisEntity
 import com.example.data.local.SignalJoinedRow
@@ -24,10 +26,13 @@ import com.example.domain.verification.VerifiableSignal
 import com.example.domain.verification.VerificationEngine
 import com.example.util.JsonUtils
 import com.example.util.TimeUtils
+import kotlinx.coroutines.delay
 import org.json.JSONObject
+import java.time.DayOfWeek
 import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalTime
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeFormatterBuilder
@@ -154,25 +159,27 @@ class VerificationService(
             val arr = providers.downloadAngelScripMaster()
             val market = db.marketDao()
             val nowIso = TimeUtils.utcNowIso()
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val token = obj.optString("token", "").trim()
-                if (token.isEmpty()) continue
-                market.upsertInstrument(
-                    symbol = obj.optString("symbol", null),
-                    tradingSymbol = obj.optString("symbol", ""),
-                    token = token,
-                    exchange = obj.optString("exch_seg", ""),
-                    instType = obj.optString("instrumenttype", null),
-                    expiry = obj.optString("expiry", null),
-                    strike = obj.optString("strike", "0").toDoubleOrNull() ?: 0.0,
-                    lotSize = obj.optString("lotsize", "0").toDoubleOrNull() ?: 0.0,
-                    tickSize = obj.optString("tick_size", "0").toDoubleOrNull() ?: 0.0,
-                    rawJson = obj.toString(),
-                    updatedAt = nowIso
-                )
+            db.withTransaction {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val token = obj.optString("token", "").trim()
+                    if (token.isEmpty()) continue
+                    market.upsertInstrument(
+                        symbol = obj.optString("symbol", null),
+                        tradingSymbol = obj.optString("symbol", ""),
+                        token = token,
+                        exchange = obj.optString("exch_seg", ""),
+                        instType = obj.optString("instrumenttype", null),
+                        expiry = obj.optString("expiry", null),
+                        strike = obj.optString("strike", "0").toDoubleOrNull() ?: 0.0,
+                        lotSize = obj.optString("lotsize", "0").toDoubleOrNull() ?: 0.0,
+                        tickSize = obj.optString("tick_size", "0").toDoubleOrNull() ?: 0.0,
+                        rawJson = obj.toString(),
+                        updatedAt = nowIso
+                    )
+                }
+                core.upsertSetting(ApplicationSettingEntity("angel_master_auto_refreshed_at", nowIso, nowIso))
             }
-            core.upsertSetting(ApplicationSettingEntity("angel_master_auto_refreshed_at", nowIso, nowIso))
             lastMasterError = null
             true
         } catch (e: Exception) {
@@ -369,7 +376,7 @@ class VerificationService(
             put("token", pick.tok)
             put("exch_seg", pick.exch)
         }.toString()
-        db.marketDao().upsertInstrument(
+        db.marketDao().upsertInstrumentLiveSearch(
             symbol = pick.rawTsym,
             tradingSymbol = pick.rawTsym,
             token = pick.tok,
@@ -487,13 +494,18 @@ class VerificationService(
         return "${best.exchangeSegment}:${best.instrumentToken}"
     }
 
-    suspend fun storeCandles(candles: List<Candle>): Int {
+    suspend fun storeCandles(candles: List<Candle>, nowInstant: Instant = Instant.now()): Int {
         if (candles.isEmpty()) return 0
-        val now = TimeUtils.utcNowIso()
-        val entities = candles.map { c ->
-            MarketCandleEntity(
+        val nowIso = nowInstant.toString()
+        val formingCutoff = nowInstant.minus(Duration.ofMinutes(FORMING_BAR_WINDOW_MINUTES))
+        val historicalOrMirror = mutableListOf<MarketCandleEntity>()
+        val recentPrimary = mutableListOf<MarketCandleEntity>()
+
+        for (c in candles) {
+            val normalizedSymbol = normalizeCacheSymbol(c.provider, c.symbol)
+            val entity = MarketCandleEntity(
                 provider = c.provider,
-                symbol = c.symbol,
+                symbol = normalizedSymbol,
                 exchange = c.exchange,
                 interval = c.interval,
                 candleTimestamp = c.candleTimestamp,
@@ -504,14 +516,32 @@ class VerificationService(
                 low = c.low,
                 close = c.close,
                 volume = c.volume,
-                retrievedAt = now
+                retrievedAt = nowIso
             )
+            val barDt = TimeUtils.parseUtcInstant(c.candleTimestamp)
+            val isRecentForming = barDt != null && !barDt.isBefore(formingCutoff)
+            // Upsert recent/forming bars so mid-minute partial OHLC gets finalized,
+            // but never let a Binance SPOT_MIRROR fallback overwrite an existing USD-M bar.
+            if (isRecentForming && !c.exchange.equals("SPOT_MIRROR", ignoreCase = true)) {
+                recentPrimary += entity
+            } else {
+                historicalOrMirror += entity
+            }
         }
-        val inserted = db.marketDao().insertCandlesIgnore(entities).count { it > 0 }
-        if (inserted > 0) {
-            eventBus.emit(AppEvent("market.cache.changed", null, "stored", "${candles.first().provider}:${candles.first().symbol}", now))
+
+        val market = db.marketDao()
+        var storedCount = 0
+        if (historicalOrMirror.isNotEmpty()) {
+            storedCount += market.insertCandlesIgnore(historicalOrMirror).count { it > 0 }
         }
-        return inserted
+        if (recentPrimary.isNotEmpty()) {
+            storedCount += market.insertCandlesReplace(recentPrimary).count { it > 0 }
+        }
+        if (storedCount > 0) {
+            val firstNorm = normalizeCacheSymbol(candles.first().provider, candles.first().symbol)
+            eventBus.emit(AppEvent("market.cache.changed", null, "stored", "${candles.first().provider}:$firstNorm", nowIso))
+        }
+        return storedCount
     }
 
     suspend fun recordApiCall(
@@ -715,8 +745,14 @@ class VerificationService(
                 val tdSym = if (Regex("^[A-Z]{6}$").matches(cacheSym)) {
                     "${cacheSym.substring(0, 3)}/${cacheSym.substring(3)}"
                 } else cacheSym
-                val (fetched, _, _) = fetchTwelveDataWithFailover(tdSym, "1min", fetchStart, fetchEnd, configMap)
-                fetched.map { it.copy(symbol = cacheSym) }
+                val windows = sliceTimeWindow(fetchStart, fetchEnd, Duration.ofMinutes(TWELVE_DATA_CHUNK_MINUTES))
+                val collected = mutableListOf<Candle>()
+                for ((idx, w) in windows.withIndex()) {
+                    val (fetched, _, _) = fetchTwelveDataWithFailover(tdSym, "1min", w.first, w.second, configMap)
+                    collected += fetched.map { it.copy(symbol = cacheSym) }
+                    if (idx + 1 < windows.size) delay(120)
+                }
+                collected
             }
             else -> {
                 if (":" !in resolvedSym) {
@@ -730,24 +766,141 @@ class VerificationService(
                     throw ProviderError(errMsg)
                 }
                 val (exchange, token) = resolvedSym.split(":", limit = 2)
-                val fromStr = angelDateFmt.format(fetchStart)
-                val toStr = angelDateFmt.format(fetchEnd)
-                fetchAngelCandlesWithFailover(exchange, token, "ONE_MINUTE", fromStr, toStr, resolvedSym).first
+                val windows = sliceTimeWindow(fetchStart, fetchEnd, Duration.ofDays(ANGEL_ONE_1M_CHUNK_DAYS))
+                val collected = mutableListOf<Candle>()
+                for ((idx, w) in windows.withIndex()) {
+                    val fromStr = angelDateFmt.format(w.first)
+                    val toStr = angelDateFmt.format(w.second)
+                    collected += fetchAngelCandlesWithFailover(exchange, token, "ONE_MINUTE", fromStr, toStr, resolvedSym).first
+                    if (idx + 1 < windows.size) delay(120)
+                }
+                collected
             }
         }
         storeCandles(candles)
         return candles.size
     }
 
-    suspend fun fetchCandlesForSignal(item: SignalJoinedRow, start: Instant, end: Instant): Int {
+    internal fun findInteriorGapWindows(
+        provider: String,
+        cachedTimestamps: List<String>,
+        rangeStart: Instant,
+        rangeEnd: Instant,
+        maxWindows: Int = 4
+    ): List<Pair<Instant, Instant>> {
+        if (!rangeEnd.isAfter(rangeStart.plusSeconds(120))) return emptyList()
+        val parsed = cachedTimestamps.mapNotNull { TimeUtils.parseUtcInstant(it) }.sorted()
+        val is24x7 = provider == "binance"
+
+        if (parsed.isEmpty()) {
+            return if (is24x7 || isWithinTradingSession(provider, rangeStart) || isWithinTradingSession(provider, rangeEnd)) {
+                listOf(rangeStart to rangeEnd)
+            } else {
+                emptyList()
+            }
+        }
+
+        val rawGaps = mutableListOf<Pair<Instant, Instant>>()
+        val first = parsed.first()
+        if (Duration.between(rangeStart, first).toMinutes() > 2) {
+            if (is24x7 || isSameSessionInteriorGap(provider, rangeStart, first)) {
+                rawGaps += rangeStart to first
+            }
+        }
+
+        for (i in 0 until parsed.size - 1) {
+            val prev = parsed[i]
+            val next = parsed[i + 1]
+            val gapMins = Duration.between(prev, next).toMinutes()
+            if (gapMins <= 2) continue
+            if (is24x7) {
+                rawGaps += prev.plusSeconds(60) to next
+            } else if (isSameSessionInteriorGap(provider, prev, next)) {
+                rawGaps += prev.plusSeconds(60) to next
+            }
+        }
+
+        val last = parsed.last()
+        if (Duration.between(last, rangeEnd).toMinutes() > 2) {
+            if (is24x7 || isSameSessionInteriorGap(provider, last, rangeEnd)) {
+                rawGaps += last.plusSeconds(60) to rangeEnd
+            }
+        }
+
+        if (rawGaps.isEmpty()) return emptyList()
+
+        // Merge nearby gap windows (<= 5 min apart) and cap requests per cycle
+        val merged = mutableListOf<Pair<Instant, Instant>>()
+        for (g in rawGaps) {
+            val prev = merged.lastOrNull()
+            if (prev != null && !g.first.isAfter(prev.second.plus(Duration.ofMinutes(5)))) {
+                merged[merged.lastIndex] = prev.first to maxOf(prev.second, g.second)
+            } else {
+                merged += g
+            }
+        }
+        return merged.take(maxWindows)
+    }
+
+    private fun isWithinTradingSession(provider: String, dt: Instant): Boolean {
+        return when (provider) {
+            "angel_one" -> {
+                val zdt = dt.atZone(istZone)
+                val dow = zdt.dayOfWeek
+                if (dow == DayOfWeek.SATURDAY || dow == DayOfWeek.SUNDAY) return false
+                val t = zdt.toLocalTime()
+                !t.isBefore(LocalTime.of(9, 15)) && !t.isAfter(LocalTime.of(23, 30))
+            }
+            "twelve_data" -> {
+                val zdt = dt.atZone(ZoneOffset.UTC)
+                val dow = zdt.dayOfWeek
+                dow != DayOfWeek.SATURDAY && dow != DayOfWeek.SUNDAY
+            }
+            else -> true
+        }
+    }
+
+    private fun isSameSessionInteriorGap(provider: String, start: Instant, end: Instant): Boolean {
+        val gapMins = Duration.between(start, end).toMinutes()
+        // Ignore overnight/holiday/weekend spans (> 4 hours) for session-based exchanges
+        if (gapMins <= 2 || gapMins > 240) return false
+        return when (provider) {
+            "angel_one" -> {
+                val sIst = start.atZone(istZone)
+                val eIst = end.atZone(istZone)
+                sIst.toLocalDate() == eIst.toLocalDate() &&
+                    isWithinTradingSession(provider, start) &&
+                    isWithinTradingSession(provider, end)
+            }
+            "twelve_data" -> {
+                val sUtc = start.atZone(ZoneOffset.UTC)
+                val eUtc = end.atZone(ZoneOffset.UTC)
+                sUtc.toLocalDate() == eUtc.toLocalDate() &&
+                    isWithinTradingSession(provider, start) &&
+                    isWithinTradingSession(provider, end)
+            }
+            else -> true
+        }
+    }
+
+    suspend fun fetchCandlesForSignal(
+        item: SignalJoinedRow,
+        start: Instant,
+        end: Instant,
+        bypassEmptyCooldown: Boolean = false
+    ): Int {
         val (provider, resolvedSym) = resolveSignalProvider(item)
         if (resolvedSym.isBlank()) throw ProviderError("Signal has no resolved symbol.")
 
         val desiredStart = TimeUtils.truncateToMinute(start)
         if (!end.isAfter(desiredStart.plusSeconds(30))) return 0
 
-        val cacheSym = if (":" in resolvedSym) resolvedSym.substringAfter(":") else resolvedSym
-        val bounds = db.marketDao().getCandleBounds(provider, cacheSym)
+        val cacheSym = normalizeCacheSymbol(
+            provider,
+            if (":" in resolvedSym) resolvedSym.substringAfter(":") else resolvedSym
+        )
+        val market = db.marketDao()
+        val bounds = market.getCandleBounds(provider, cacheSym, MarketDao.ONE_MINUTE_INTERVALS)
         val minDt = TimeUtils.parseUtcInstant(bounds?.minTs)
         val maxDt = TimeUtils.parseUtcInstant(bounds?.maxTs)
 
@@ -761,14 +914,37 @@ class VerificationService(
         if (desiredStart.isBefore(minDt)) {
             fetchedTotal += fetchProviderRange(provider, resolvedSym, cacheSym, desiredStart, minDt, item)
         }
-        if (end.isAfter(maxDt.plusSeconds(30)) && !failover.isForwardFetchCooledDown(provider, cacheSym)) {
-            val forwardStart = if (desiredStart.isAfter(maxDt)) desiredStart else maxDt
+
+        // Inspect and backfill any interior 1m gaps inside the already-bounded overlap window
+        val overlapStart = if (desiredStart.isAfter(minDt)) desiredStart else minDt
+        val overlapEnd = if (end.isBefore(maxDt)) end else maxDt
+        if (overlapEnd.isAfter(overlapStart.plusSeconds(120))) {
+            val existingTs = market.getCandleTimestampsInRange(
+                provider,
+                cacheSym,
+                overlapStart.toString(),
+                overlapEnd.toString(),
+                MarketDao.ONE_MINUTE_INTERVALS
+            )
+            val gapWindows = findInteriorGapWindows(provider, existingTs, overlapStart, overlapEnd)
+            for ((gStart, gEnd) in gapWindows) {
+                fetchedTotal += fetchProviderRange(provider, resolvedSym, cacheSym, gStart, gEnd, item)
+            }
+        }
+
+        val needsForward = end.isAfter(maxDt.plusSeconds(30))
+        val recentFormingRefresh = bypassEmptyCooldown &&
+            !maxDt.isBefore(end.minus(Duration.ofMinutes(FORMING_BAR_WINDOW_MINUTES)))
+        if ((needsForward || recentFormingRefresh) && (bypassEmptyCooldown || !failover.isForwardFetchCooledDown(provider, cacheSym))) {
+            // Re-include the last 2 minutes when extending the live tail so an in-progress bar gets finalized
+            val liveTailStart = maxDt.minusSeconds(120)
+            val forwardStart = if (desiredStart.isAfter(liveTailStart)) desiredStart else liveTailStart
             val forwardFetched = fetchProviderRange(provider, resolvedSym, cacheSym, forwardStart, end, item)
             fetchedTotal += forwardFetched
-            if (forwardFetched == 0) {
-                // Market likely closed / no new candle formed yet — avoid burning credits every tick
+            if (forwardFetched == 0 && !bypassEmptyCooldown) {
+                // Market likely closed / no new candle formed yet — avoid burning credits every automatic tick
                 failover.markEmptyForwardFetch(provider, cacheSym)
-            } else {
+            } else if (forwardFetched > 0) {
                 failover.clearEmptyForwardFetch(provider, cacheSym)
             }
         }
@@ -808,14 +984,18 @@ class VerificationService(
         val entryMode = record.entryMode.trim().lowercase(Locale.US).ifEmpty { "limit" }
 
         val (provider, resolvedSym) = resolveSignalProvider(record)
-        val cacheSym = if (":" in resolvedSym) resolvedSym.substringAfter(":") else resolvedSym
+        val cacheSym = normalizeCacheSymbol(
+            provider,
+            if (":" in resolvedSym) resolvedSym.substringAfter(":") else resolvedSym
+        )
         val sigStart = TimeUtils.truncateToMinute(TimeUtils.notificationInstant(record.notificationTime, record.receivedAt))
 
         var resolvedLabel = resolvedSym
         var instLotFromMaster = 0.0
         if (provider == "angel_one" && ":" in resolvedSym) {
             val (exchPart, tokPart) = resolvedSym.split(":", limit = 2)
-            val instRow = market.getInstrumentByToken(tokPart)
+            val instRow = market.getInstrumentByTokenAndExchange(tokPart, exchPart)
+                ?: market.getInstrumentByToken(tokPart)
             if (instRow != null) {
                 if (instRow.tradingSymbol.isNotBlank()) {
                     resolvedLabel = "$exchPart:${instRow.tradingSymbol} (token $tokPart)"
@@ -829,13 +1009,24 @@ class VerificationService(
             (entryPrice != null || entryMode == "market_now")
         ) {
             try {
-                fetchCandlesForSignal(record, sigStart, Instant.now())
+                fetchCandlesForSignal(
+                    item = record,
+                    start = sigStart,
+                    end = Instant.now(),
+                    bypassEmptyCooldown = runType.equals("manual", ignoreCase = true)
+                )
             } catch (e: Exception) {
                 fetchError = e.message?.take(400) ?: "provider fetch error"
             }
         }
 
-        val candles = market.getCandlesSince(provider, cacheSym, sigStart.toString()).map {
+        val candles = market.getCandlesSince(
+            provider = provider,
+            symbol = cacheSym,
+            startIso = sigStart.toString(),
+            limit = VERIFICATION_CANDLE_LIMIT,
+            intervals = MarketDao.ONE_MINUTE_INTERVALS
+        ).map {
             Candle(it.provider, it.symbol, it.exchange, it.interval, it.candleTimestamp, it.open, it.high, it.low, it.close, it.volume ?: 0.0)
         }
 
@@ -1190,6 +1381,37 @@ class VerificationService(
     }
 
     companion object {
+        const val VERIFICATION_CANDLE_LIMIT = 10500
+        const val CHART_CANDLE_LIMIT = 3000
+        const val FORMING_BAR_WINDOW_MINUTES = 3L
+        const val ANGEL_ONE_1M_CHUNK_DAYS = 25L
+        const val TWELVE_DATA_CHUNK_MINUTES = 4500L
+
+        fun normalizeCacheSymbol(provider: String, symbol: String): String {
+            val trimmed = symbol.trim()
+            if (provider.equals("twelve_data", ignoreCase = true)) {
+                return trimmed.replace("/", "").uppercase(Locale.US)
+            }
+            if (provider.equals("binance", ignoreCase = true)) {
+                return trimmed.uppercase(Locale.US)
+            }
+            return trimmed
+        }
+
+        fun sliceTimeWindow(start: Instant, end: Instant, maxChunk: Duration): List<Pair<Instant, Instant>> {
+            if (!end.isAfter(start)) return emptyList()
+            val out = mutableListOf<Pair<Instant, Instant>>()
+            var cursor = start
+            while (cursor.isBefore(end)) {
+                val next = cursor.plus(maxChunk)
+                val sliceEnd = if (next.isBefore(end)) next else end
+                out += cursor to sliceEnd
+                if (!sliceEnd.isBefore(end)) break
+                cursor = sliceEnd
+            }
+            return out
+        }
+
         val TERMINAL_STATUSES = setOf("stop_loss_hit", "ambiguous")
         val INDEX_BFO = setOf("SENSEX", "BANKEX")
         val INDEX_NFO = setOf("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50")

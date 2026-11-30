@@ -1119,6 +1119,7 @@ class LanDashboardServer(
                 JSONObject().apply {
                     put("provider", r.provider)
                     put("symbol", r.symbol)
+                    put("raw_symbol", r.rawSymbol)
                     put("exchange", r.exchange)
                     put("interval", r.interval)
                     put("candles", r.candles)

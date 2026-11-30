@@ -32,7 +32,7 @@ import com.example.util.TimeUtils
         ParsingRunEntity::class,
         SystemLogEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -111,6 +111,63 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 1. Normalize legacy Twelve Data symbols containing '/' (e.g. EUR/USD -> EURUSD)
+                db.execSQL(
+                    """
+                    DELETE FROM market_candles
+                    WHERE provider = 'twelve_data' AND INSTR(symbol, '/') > 0
+                      AND EXISTS (
+                        SELECT 1 FROM market_candles m2
+                        WHERE m2.provider = market_candles.provider
+                          AND m2.symbol = REPLACE(market_candles.symbol, '/', '')
+                          AND m2.timeframe = market_candles.timeframe
+                          AND m2.candle_time = market_candles.candle_time
+                      )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    UPDATE OR IGNORE market_candles
+                    SET symbol = REPLACE(symbol, '/', '')
+                    WHERE provider = 'twelve_data' AND INSTR(symbol, '/') > 0
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    DELETE FROM market_candles
+                    WHERE provider = 'twelve_data' AND INSTR(symbol, '/') > 0
+                    """.trimIndent()
+                )
+                // 2. Deduplicate (provider, symbol, timeframe, candle_time), preferring USD-M over SPOT_MIRROR and newer rows
+                db.execSQL(
+                    """
+                    DELETE FROM market_candles
+                    WHERE EXISTS (
+                      SELECT 1 FROM market_candles m2
+                      WHERE m2.provider = market_candles.provider
+                        AND m2.symbol = market_candles.symbol
+                        AND m2.timeframe = market_candles.timeframe
+                        AND m2.candle_time = market_candles.candle_time
+                        AND (
+                          (CASE WHEN m2.exchange = 'USD-M' THEN 1 ELSE 0 END) > (CASE WHEN market_candles.exchange = 'USD-M' THEN 1 ELSE 0 END)
+                          OR (
+                            (CASE WHEN m2.exchange = 'USD-M' THEN 1 ELSE 0 END) = (CASE WHEN market_candles.exchange = 'USD-M' THEN 1 ELSE 0 END)
+                            AND m2.id > market_candles.id
+                          )
+                        )
+                    )
+                    """.trimIndent()
+                )
+                // 3. Enforce unique index matching database.py UNIQUE(provider, symbol, timeframe, candle_time)
+                db.execSQL("DROP INDEX IF EXISTS idx_candles_lookup")
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_candles_lookup ON market_candles(provider, symbol, timeframe, candle_time)"
+                )
+            }
+        }
+
         @Volatile
         private var instance: AppDatabase? = null
 
@@ -121,7 +178,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     DB_NAME
                 )
-                    .addMigrations(MIGRATION_2_3)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
                     .fallbackToDestructiveMigration(false)
                     .build()
                     .also { instance = it }

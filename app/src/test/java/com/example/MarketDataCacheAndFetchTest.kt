@@ -1,0 +1,469 @@
+package com.example
+
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import androidx.room.Room
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.AppDatabase
+import com.example.data.local.InMemorySecretStore
+import com.example.data.local.MarketDao
+import com.example.data.local.VerificationScheduleEntity
+import com.example.data.provider.BinanceDoHDns
+import com.example.data.provider.GoogleSheetsSyncClient
+import com.example.data.provider.MarketDataProviders
+import com.example.data.repository.EventBus
+import com.example.data.repository.SignalIngestionService
+import com.example.data.repository.SignalRepository
+import com.example.data.repository.VerificationService
+import com.example.domain.model.Candle
+import com.example.domain.model.SourceNotificationRow
+import com.example.util.TimeUtils
+import kotlinx.coroutines.runBlocking
+import okhttp3.Dns
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.time.Duration
+import java.time.Instant
+import java.time.ZonedDateTime
+import java.time.ZoneOffset
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class MarketDataCacheAndFetchTest {
+
+    private lateinit var context: Context
+    private lateinit var db: AppDatabase
+    private lateinit var secretStore: InMemorySecretStore
+    private lateinit var eventBus: EventBus
+    private lateinit var ingestion: SignalIngestionService
+
+    private val binanceCalls = mutableListOf<Pair<Instant, Instant>>()
+    private var binanceHandler: (String, String, Instant, Instant) -> List<Candle> = { _, _, _, _ -> emptyList() }
+    private var twelveDataHandler: (String, String, Instant?, Instant?) -> Pair<List<Candle>, Double> = { _, _, _, _ -> emptyList<Candle>() to 0.0 }
+
+    private val fakeProviders = object : MarketDataProviders {
+        override suspend fun fetchBinanceCandles(symbol: String, interval: String, start: Instant, end: Instant, config: Map<String, Any?>): List<Candle> {
+            binanceCalls += start to end
+            return binanceHandler(symbol, interval, start, end)
+        }
+
+        override suspend fun fetchTwelveDataCandles(symbol: String, interval: String, start: Instant?, end: Instant?, config: Map<String, Any?>, apiKey: String): Pair<List<Candle>, Double> {
+            return twelveDataHandler(symbol, interval, start, end)
+        }
+
+        override suspend fun authenticateAngelOne(secrets: Map<String, String>, forceRefresh: Boolean) = "jwt" to TimeUtils.utcNowIso()
+        override suspend fun searchAngelScrip(jwtToken: String, apiKey: String, exchange: String, searchSymbol: String) = emptyList<JSONObject>()
+        override suspend fun fetchAngelCandles(jwtToken: String, apiKey: String, exchange: String, symbolToken: String, interval: String, startIstFormatted: String, endIstFormatted: String) = emptyList<Candle>()
+        override suspend fun downloadAngelScripMaster() = JSONArray()
+    }
+
+    private lateinit var verificationService: VerificationService
+    private lateinit var repo: SignalRepository
+
+    @Before
+    fun setUp() = runBlocking {
+        context = ApplicationProvider.getApplicationContext()
+        db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        db.initializeDefaults()
+        secretStore = InMemorySecretStore()
+        eventBus = EventBus()
+        ingestion = SignalIngestionService(db, eventBus)
+        verificationService = VerificationService(db, secretStore, fakeProviders, eventBus)
+        repo = SignalRepository(context, db, secretStore, fakeProviders, ingestion, verificationService, GoogleSheetsSyncClient(db, secretStore, ingestion, eventBus), eventBus)
+        binanceCalls.clear()
+    }
+
+    @After
+    fun tearDown() {
+        db.close()
+    }
+
+    @Test
+    fun `BinanceDoHDns parses A records caches binance lookups falls back to IPv4 and skips non-binance`() {
+        val sampleJson = """
+            {
+              "Status": 0,
+              "Answer": [
+                {"name": "fapi.binance.com.", "type": 5, "data": "fapi.binance.com.cdn."},
+                {"name": "fapi.binance.com.cdn.", "type": 1, "data": "13.35.120.10"},
+                {"name": "fapi.binance.com.cdn.", "type": 1, "data": "13.35.120.11"},
+                {"name": "fapi.binance.com.cdn.", "type": 1, "data": "13.35.120.10"}
+              ]
+            }
+        """.trimIndent()
+        assertEquals(listOf("13.35.120.10", "13.35.120.11"), BinanceDoHDns.parseDohAnswerIps(sampleJson))
+
+        var dohCount = 0
+        val fakeSystemDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                return if (hostname == "fapi2.binance.com") {
+                    listOf(
+                        InetAddress.getByName("2606:4700::1"),
+                        InetAddress.getByName("52.84.10.20")
+                    )
+                } else {
+                    listOf(InetAddress.getByName("104.18.1.2"))
+                }
+            }
+        }
+        val dns = BinanceDoHDns(
+            systemDns = fakeSystemDns,
+            dohFetcher = { host ->
+                dohCount++
+                if (host == "fapi.binance.com") listOf("13.35.120.10") else emptyList()
+            }
+        )
+
+        // Binance host resolves via DoH and caches on second lookup
+        val first = dns.lookup("fapi.binance.com")
+        val second = dns.lookup("fapi.binance.com")
+        assertEquals("13.35.120.10", first.single().hostAddress)
+        assertEquals("13.35.120.10", second.single().hostAddress)
+        assertEquals(1, dohCount)
+
+        // When DoH returns empty, falls back to IPv4-only from system DNS
+        val fallback = dns.lookup("fapi2.binance.com")
+        assertEquals(1, fallback.size)
+        assertTrue(fallback.single() is Inet4Address)
+        assertEquals("52.84.10.20", fallback.single().hostAddress)
+
+        // Non-binance host delegates directly to system DNS without calling DoH
+        val beforeNonBinance = dohCount
+        val td = dns.lookup("api.twelvedata.com")
+        assertEquals("104.18.1.2", td.single().hostAddress)
+        assertEquals(beforeNonBinance, dohCount)
+    }
+
+    @Test
+    fun `MIGRATION_3_4 deduplicates USD-M over SPOT_MIRROR and normalizes twelve_data slash symbols`() {
+        val dbFile = File(context.cacheDir, "mig34_test_${System.nanoTime()}.db")
+        try {
+            val helper = FrameworkSQLiteOpenHelperFactory().create(
+                SupportSQLiteOpenHelper.Configuration.builder(context)
+                    .name(dbFile.absolutePath)
+                    .callback(object : SupportSQLiteOpenHelper.Callback(3) {
+                        override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                            db.execSQL(
+                                """
+                                CREATE TABLE market_candles (
+                                  id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                                  provider TEXT NOT NULL,
+                                  symbol TEXT NOT NULL,
+                                  exchange TEXT NOT NULL,
+                                  interval TEXT NOT NULL,
+                                  candle_timestamp TEXT NOT NULL,
+                                  timeframe TEXT NOT NULL,
+                                  candle_time TEXT NOT NULL,
+                                  open REAL NOT NULL,
+                                  high REAL NOT NULL,
+                                  low REAL NOT NULL,
+                                  close REAL NOT NULL,
+                                  volume REAL,
+                                  retrieved_at TEXT
+                                )
+                                """.trimIndent()
+                            )
+                            db.execSQL("CREATE UNIQUE INDEX idx_candles_normalized ON market_candles(provider, symbol, exchange, interval, candle_timestamp)")
+                            db.execSQL("CREATE INDEX idx_candles_lookup ON market_candles(provider, symbol, timeframe, candle_time)")
+                        }
+                        override fun onUpgrade(db: androidx.sqlite.db.SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+                    })
+                    .build()
+            )
+
+            val wdb = helper.writableDatabase
+            val ts = "2026-11-27T10:00:00Z"
+            // Insert both SPOT_MIRROR and USD-M for the exact same Binance 1m bar
+            wdb.execSQL("INSERT INTO market_candles(provider,symbol,exchange,interval,candle_timestamp,timeframe,candle_time,open,high,low,close,volume) VALUES('binance','BTCUSDT','SPOT_MIRROR','1m','$ts','1m','$ts',100,101,99,100.5,10)")
+            wdb.execSQL("INSERT INTO market_candles(provider,symbol,exchange,interval,candle_timestamp,timeframe,candle_time,open,high,low,close,volume) VALUES('binance','BTCUSDT','USD-M','1m','$ts','1m','$ts',100,102,99,101.0,20)")
+            // Insert legacy EUR/USD and EURUSD rows for twelve_data
+            wdb.execSQL("INSERT INTO market_candles(provider,symbol,exchange,interval,candle_timestamp,timeframe,candle_time,open,high,low,close,volume) VALUES('twelve_data','EUR/USD','FOREX','1min','$ts','1min','$ts',1.08,1.09,1.07,1.085,0)")
+            wdb.execSQL("INSERT INTO market_candles(provider,symbol,exchange,interval,candle_timestamp,timeframe,candle_time,open,high,low,close,volume) VALUES('twelve_data','EUR/USD','FOREX','1min','2026-11-27T10:01:00Z','1min','2026-11-27T10:01:00Z',1.085,1.09,1.08,1.088,0)")
+            wdb.execSQL("INSERT INTO market_candles(provider,symbol,exchange,interval,candle_timestamp,timeframe,candle_time,open,high,low,close,volume) VALUES('twelve_data','EURUSD','FOREX','1min','$ts','1min','$ts',1.08,1.09,1.07,1.086,0)")
+
+            AppDatabase.MIGRATION_3_4.migrate(wdb)
+
+            // Only USD-M bar remains for Binance
+            wdb.query("SELECT exchange, close FROM market_candles WHERE provider='binance' AND symbol='BTCUSDT'").use { c ->
+                assertEquals(1, c.count)
+                assertTrue(c.moveToFirst())
+                assertEquals("USD-M", c.getString(0))
+                assertEquals(101.0, c.getDouble(1), 1e-6)
+            }
+
+            // Twelve Data slash symbols normalized to EURUSD with 2 unique timestamps
+            wdb.query("SELECT symbol, candle_timestamp FROM market_candles WHERE provider='twelve_data' ORDER BY candle_timestamp ASC").use { c ->
+                assertEquals(2, c.count)
+                assertTrue(c.moveToFirst())
+                assertEquals("EURUSD", c.getString(0))
+                assertTrue(c.moveToNext())
+                assertEquals("EURUSD", c.getString(0))
+            }
+
+            helper.close()
+        } finally {
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun `1m cache bounds and reads ignore 5m and 1h bars and manual Twelve Data EUR_USD normalizes to EURUSD`() = runBlocking {
+        val base = Instant.parse("2026-11-27T08:00:00Z")
+        // Store 1h and 5m bars spanning wider bounds than 1m bars
+        verificationService.storeCandles(
+            listOf(
+                Candle("binance", "BTCUSDT", "USD-M", "1h", base.minus(Duration.ofHours(5)).toString(), 60000.0, 61000.0, 59500.0, 60500.0, 100.0),
+                Candle("binance", "BTCUSDT", "USD-M", "5m", base.plus(Duration.ofHours(5)).toString(), 65000.0, 66000.0, 64500.0, 65500.0, 50.0),
+                Candle("binance", "BTCUSDT", "USD-M", "1m", base.toString(), 64000.0, 64100.0, 63900.0, 64050.0, 10.0),
+                Candle("binance", "BTCUSDT", "USD-M", "1m", base.plusSeconds(60).toString(), 64050.0, 64200.0, 64000.0, 64150.0, 12.0)
+            ),
+            nowInstant = base.plus(Duration.ofHours(10))
+        )
+
+        val bounds = db.marketDao().getCandleBounds("binance", "BTCUSDT", MarketDao.ONE_MINUTE_INTERVALS)
+        assertNotNull(bounds)
+        assertEquals(base.toString(), bounds!!.minTs)
+        assertEquals(base.plusSeconds(60).toString(), bounds.maxTs)
+
+        val rows = db.marketDao().getCandlesSince("binance", "BTCUSDT", base.minus(Duration.ofHours(6)).toString())
+        assertEquals(2, rows.size)
+        assertTrue(rows.all { it.interval == "1m" })
+
+        // Twelve Data EUR/USD stored via manual fetch normalizes to EURUSD and is readable under EURUSD
+        verificationService.storeCandles(
+            listOf(
+                Candle("twelve_data", "EUR/USD", "FOREX", "1min", base.toString(), 1.080, 1.082, 1.079, 1.081, 0.0)
+            ),
+            nowInstant = base.plus(Duration.ofHours(1))
+        )
+        val tdRows = db.marketDao().getCandlesSince("twelve_data", "EURUSD", base.toString())
+        assertEquals(1, tdRows.size)
+        assertEquals("EURUSD", tdRows.single().symbol)
+    }
+
+    @Test
+    fun `recent forming bar updates OHLC while SPOT_MIRROR never overwrites USD-M and historical bars ignore`() = runBlocking {
+        val now = Instant.parse("2026-11-27T10:15:30Z")
+        val oldTs = Instant.parse("2026-11-27T09:00:00Z").toString()
+        val liveTs = Instant.parse("2026-11-27T10:15:00Z").toString()
+
+        // Initial store: old bar + partial live bar
+        verificationService.storeCandles(
+            listOf(
+                Candle("binance", "ETHUSDT", "USD-M", "1m", oldTs, 3000.0, 3010.0, 2995.0, 3005.0, 10.0),
+                Candle("binance", "ETHUSDT", "USD-M", "1m", liveTs, 3100.0, 3102.0, 3099.0, 3101.0, 5.0)
+            ),
+            nowInstant = now
+        )
+
+        // Second store: finalized live bar with higher wick, plus attempted overwrite of old bar
+        verificationService.storeCandles(
+            listOf(
+                Candle("binance", "ETHUSDT", "USD-M", "1m", oldTs, 3000.0, 3999.0, 2995.0, 3005.0, 99.0),
+                Candle("binance", "ETHUSDT", "USD-M", "1m", liveTs, 3100.0, 3150.0, 3095.0, 3140.0, 42.0)
+            ),
+            nowInstant = now
+        )
+
+        // Third store: SPOT_MIRROR fallback for the same live timestamp should NOT clobber USD-M
+        verificationService.storeCandles(
+            listOf(
+                Candle("binance", "ETHUSDT", "SPOT_MIRROR", "1m", liveTs, 3090.0, 3095.0, 3085.0, 3092.0, 1.0)
+            ),
+            nowInstant = now
+        )
+
+        val rows = db.marketDao().getCandlesSince("binance", "ETHUSDT", oldTs)
+        assertEquals(2, rows.size)
+        assertEquals(3010.0, rows[0].high, 1e-6) // historical ignored
+        assertEquals(3150.0, rows[1].high, 1e-6) // live USD-M updated
+        assertEquals("USD-M", rows[1].exchange)  // SPOT_MIRROR did not overwrite USD-M
+    }
+
+    @Test
+    fun `interior gap detection backfills 24x7 crypto holes and intraday NSE holes but skips weekends`() {
+        val base = Instant.parse("2026-11-27T10:00:00Z")
+        // 10:00, 10:01, [GAP 10:02..10:19], 10:20, 10:21
+        val cryptoTs = listOf(
+            base.toString(),
+            base.plusSeconds(60).toString(),
+            base.plus(Duration.ofMinutes(20)).toString(),
+            base.plus(Duration.ofMinutes(21)).toString()
+        )
+        val cryptoGaps = verificationService.findInteriorGapWindows(
+            provider = "binance",
+            cachedTimestamps = cryptoTs,
+            rangeStart = base,
+            rangeEnd = base.plus(Duration.ofMinutes(21))
+        )
+        assertEquals(1, cryptoGaps.size)
+        assertEquals(base.plusSeconds(120), cryptoGaps.single().first)
+        assertEquals(base.plus(Duration.ofMinutes(20)), cryptoGaps.single().second)
+
+        // Angel One intraday gap on Friday 2026-11-27 10:00 IST -> 10:20 IST (same trading session)
+        val istZone = ZoneOffset.ofHoursMinutes(5, 30)
+        val fri1000 = ZonedDateTime.of(2026, 11, 27, 10, 0, 0, 0, istZone).toInstant()
+        val fri1020 = ZonedDateTime.of(2026, 11, 27, 10, 20, 0, 0, istZone).toInstant()
+        val nseGaps = verificationService.findInteriorGapWindows(
+            provider = "angel_one",
+            cachedTimestamps = listOf(fri1000.toString(), fri1020.toString()),
+            rangeStart = fri1000,
+            rangeEnd = fri1020
+        )
+        assertEquals(1, nseGaps.size)
+
+        // Angel One weekend gap Friday 15:29 IST -> Monday 09:15 IST must NOT be flagged as an interior gap
+        val friClose = ZonedDateTime.of(2026, 11, 27, 15, 29, 0, 0, istZone).toInstant()
+        val monOpen = ZonedDateTime.of(2026, 11, 30, 9, 15, 0, 0, istZone).toInstant()
+        val weekendGaps = verificationService.findInteriorGapWindows(
+            provider = "angel_one",
+            cachedTimestamps = listOf(friClose.toString(), monOpen.toString()),
+            rangeStart = friClose,
+            rangeEnd = monOpen
+        )
+        assertTrue(weekendGaps.isEmpty())
+    }
+
+    @Test
+    fun `manual verify bypasses closed-market empty-forward cooldown while automatic run respects it`() = runBlocking {
+        val t0 = Instant.now().minus(Duration.ofMinutes(30))
+        val (sigId, _) = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = t0.toString(),
+                notificationTime = t0.toString(),
+                channel = "CryptoVIP",
+                category = "Crypto",
+                message = "#SOL/USDT LONG\nEntry: 150\nTP: 160\nSL: 145",
+                notificationId = "sol-cd-1"
+            )
+        )
+        assertNotNull(sigId)
+
+        // Seed initial candle at t0 so subsequent calls go through the forward-tail branch
+        verificationService.storeCandles(
+            listOf(Candle("binance", "SOLUSDT", "USD-M", "1m", TimeUtils.truncateToMinute(t0).toString(), 151.0, 152.0, 150.5, 151.5, 10.0)),
+            nowInstant = t0.plus(Duration.ofMinutes(10))
+        )
+
+        // Provider returns empty on forward fetch
+        binanceHandler = { _, _, _, _ -> emptyList() }
+        val row = db.coreDao().getSignalJoinedById(sigId!!)!!
+
+        // 1st automatic run calls provider and marks empty-forward cooldown
+        verificationService.fetchCandlesForSignal(row, t0, Instant.now(), bypassEmptyCooldown = false)
+        assertEquals(1, binanceCalls.size)
+
+        // 2nd automatic run immediately after is skipped due to cooldown
+        verificationService.fetchCandlesForSignal(row, t0, Instant.now(), bypassEmptyCooldown = false)
+        assertEquals(1, binanceCalls.size)
+
+        // Manual run bypasses cooldown and calls provider again
+        verificationService.fetchCandlesForSignal(row, t0, Instant.now(), bypassEmptyCooldown = true)
+        assertEquals(2, binanceCalls.size)
+    }
+
+    @Test
+    fun `liveSearch upsert preserves lot_size and deleteMarketCache handles formatted Angel One labels`() = runBlocking {
+        val now = TimeUtils.utcNowIso()
+        db.marketDao().upsertInstrument(
+            symbol = "NIFTY",
+            tradingSymbol = "NIFTY28MAY2624500CE",
+            token = "99901",
+            exchange = "NFO",
+            instType = "OPTIDX",
+            expiry = "28MAY2026",
+            strike = 2450000.0,
+            lotSize = 75.0,
+            tickSize = 0.05,
+            rawJson = """{"name":"NIFTY","token":"99901"}""",
+            updatedAt = now
+        )
+
+        // Live search upsert with lotSize=0.0 must preserve existing lotSize=75.0 and expiry
+        db.marketDao().upsertInstrumentLiveSearch(
+            symbol = "NIFTY28MAY2624500CE",
+            tradingSymbol = "NIFTY28MAY2624500CE",
+            token = "99901",
+            exchange = "NFO",
+            instType = "OPTIDX",
+            expiry = "28MAY2026",
+            strike = 2450000.0,
+            lotSize = 0.0,
+            tickSize = 0.0,
+            rawJson = "{}",
+            updatedAt = now
+        )
+        val after = db.marketDao().getInstrumentByTokenAndExchange("99901", "NFO")
+        assertNotNull(after)
+        assertEquals(75.0, after!!.lotSize ?: 0.0, 1e-6)
+
+        // Store Angel One candles under token 99901 and verify coverage + delete by formatted label
+        val ts = "2026-11-27T04:00:00Z"
+        verificationService.storeCandles(
+            listOf(Candle("angel_one", "99901", "NFO", "ONE_MINUTE", ts, 120.0, 125.0, 118.0, 122.0, 500.0)),
+            nowInstant = Instant.parse("2026-11-27T05:00:00Z")
+        )
+        val cov = db.marketDao().getMarketCoverage().single { it.provider == "angel_one" }
+        assertEquals("99901", cov.rawSymbol)
+        assertEquals("NIFTY28MAY2624500CE (99901)", cov.symbol)
+
+        // Even if called with the formatted display label, deleteMarketCache deletes token 99901 cleanly
+        val deleted = repo.deleteMarketCache("angel_one", cov.symbol)
+        assertEquals(1, deleted)
+        assertTrue(db.marketDao().getMarketCoverage().none { it.provider == "angel_one" })
+    }
+
+    @Test
+    fun `sliceTimeWindow chunks 60 days into 25d slices and due schedules run oldest-first`() = runBlocking {
+        val start = Instant.parse("2026-10-01T00:00:00Z")
+        val end = start.plus(Duration.ofDays(60))
+        val slices = VerificationService.sliceTimeWindow(start, end, Duration.ofDays(VerificationService.ANGEL_ONE_1M_CHUNK_DAYS))
+        assertEquals(3, slices.size)
+        assertEquals(25L, Duration.between(slices[0].first, slices[0].second).toDays())
+        assertEquals(25L, Duration.between(slices[1].first, slices[1].second).toDays())
+        assertEquals(10L, Duration.between(slices[2].first, slices[2].second).toDays())
+
+        val now = Instant.now()
+        val newerT = now.minus(Duration.ofMinutes(20))
+        val olderT = now.minus(Duration.ofMinutes(60))
+        val (newerId, _) = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = newerT.toString(),
+                notificationTime = newerT.toString(),
+                channel = "CryptoVIP",
+                category = "Crypto",
+                message = "#BTC/USDT LONG\nEntry: 65000\nTP: 67000\nSL: 64000",
+                notificationId = "ord-new"
+            )
+        )
+        val (olderId, _) = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = olderT.toString(),
+                notificationTime = olderT.toString(),
+                channel = "AltSignals",
+                category = "Crypto",
+                message = "#BTC/USDT LONG\nEntry: 64800\nTP: 66800\nSL: 63800",
+                notificationId = "ord-old"
+            )
+        )
+        val due = db.verificationDao().getDueSchedules(now.plusSeconds(10).toString())
+        val orderedIds = due.map { it.signalId }
+        assertTrue("Expected olderId ($olderId) before newerId ($newerId) in $orderedIds", orderedIds.indexOf(olderId) >= 0 && orderedIds.indexOf(olderId) < orderedIds.indexOf(newerId))
+    }
+}

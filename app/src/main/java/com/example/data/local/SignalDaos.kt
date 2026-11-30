@@ -563,20 +563,51 @@ interface MarketDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertCandlesIgnore(candles: List<MarketCandleEntity>): List<Long>
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertCandlesReplace(candles: List<MarketCandleEntity>): List<Long>
+
     @Query(
         "SELECT * FROM market_candles WHERE provider = :provider AND symbol = :symbol " +
-            "AND candle_timestamp >= :startIso ORDER BY candle_timestamp ASC LIMIT :limit"
+            "AND interval IN (:intervals) AND candle_timestamp >= :startIso " +
+            "ORDER BY candle_timestamp ASC LIMIT :limit"
     )
-    suspend fun getCandlesSince(provider: String, symbol: String, startIso: String, limit: Int = 5000): List<MarketCandleEntity>
+    suspend fun getCandlesSince(
+        provider: String,
+        symbol: String,
+        startIso: String,
+        limit: Int = 10500,
+        intervals: List<String> = ONE_MINUTE_INTERVALS
+    ): List<MarketCandleEntity>
 
-    @Query("SELECT MIN(candle_timestamp) AS minTs, MAX(candle_timestamp) AS maxTs FROM market_candles WHERE provider = :provider AND symbol = :symbol")
-    suspend fun getCandleBounds(provider: String, symbol: String): CandleBounds?
+    @Query(
+        "SELECT MIN(candle_timestamp) AS minTs, MAX(candle_timestamp) AS maxTs " +
+            "FROM market_candles WHERE provider = :provider AND symbol = :symbol AND interval IN (:intervals)"
+    )
+    suspend fun getCandleBounds(
+        provider: String,
+        symbol: String,
+        intervals: List<String> = ONE_MINUTE_INTERVALS
+    ): CandleBounds?
+
+    @Query(
+        "SELECT candle_timestamp FROM market_candles WHERE provider = :provider AND symbol = :symbol " +
+            "AND interval IN (:intervals) AND candle_timestamp >= :startIso AND candle_timestamp <= :endIso " +
+            "ORDER BY candle_timestamp ASC"
+    )
+    suspend fun getCandleTimestampsInRange(
+        provider: String,
+        symbol: String,
+        startIso: String,
+        endIso: String,
+        intervals: List<String> = ONE_MINUTE_INTERVALS
+    ): List<String>
 
     @Query(
         "SELECT mc.provider, COALESCE(i.trading_symbol || ' (' || mc.symbol || ')', mc.symbol) AS symbol, " +
             "mc.symbol AS raw_symbol, mc.exchange, mc.interval, COUNT(*) AS candles, " +
             "MIN(mc.candle_timestamp) AS earliest, MAX(mc.candle_timestamp) AS latest, MAX(mc.retrieved_at) AS last_retrieved " +
             "FROM market_candles mc LEFT JOIN instruments i ON mc.provider = 'angel_one' AND i.instrument_token = mc.symbol " +
+            "AND (mc.exchange = '' OR UPPER(i.exchange_segment) = UPPER(mc.exchange)) " +
             "GROUP BY mc.provider, mc.symbol, mc.exchange, mc.interval ORDER BY mc.provider, symbol"
     )
     suspend fun getMarketCoverage(): List<MarketCoverageRow>
@@ -591,7 +622,7 @@ interface MarketDao {
     @Query("SELECT * FROM instruments WHERE instrument_token = :token LIMIT 1")
     suspend fun getInstrumentByToken(token: String): InstrumentEntity?
 
-    @Query("SELECT * FROM instruments WHERE instrument_token = :token AND exchange_segment = :exchange LIMIT 1")
+    @Query("SELECT * FROM instruments WHERE instrument_token = :token AND UPPER(exchange_segment) = UPPER(:exchange) LIMIT 1")
     suspend fun getInstrumentByTokenAndExchange(token: String, exchange: String): InstrumentEntity?
 
     @Query(
@@ -614,6 +645,30 @@ interface MarketDao {
         rawJson: String?,
         updatedAt: String
     )
+
+    @Query(
+        "INSERT INTO instruments(symbol, trading_symbol, instrument_token, exchange_segment, instrument_type, expiry, strike, lot_size, tick_size, raw_json, updated_at) " +
+            "VALUES(:symbol, :tradingSymbol, :token, :exchange, :instType, :expiry, :strike, :lotSize, :tickSize, :rawJson, :updatedAt) " +
+            "ON CONFLICT(instrument_token) DO UPDATE SET trading_symbol=excluded.trading_symbol, " +
+            "exchange_segment=excluded.exchange_segment, updated_at=excluded.updated_at"
+    )
+    suspend fun upsertInstrumentLiveSearch(
+        symbol: String?,
+        tradingSymbol: String,
+        token: String,
+        exchange: String,
+        instType: String?,
+        expiry: String?,
+        strike: Double,
+        lotSize: Double,
+        tickSize: Double,
+        rawJson: String?,
+        updatedAt: String
+    )
+
+    companion object {
+        val ONE_MINUTE_INTERVALS: List<String> = listOf("1m", "1min", "ONE_MINUTE")
+    }
 
     @Query("SELECT * FROM instruments WHERE UPPER(exchange_segment) = :exchange AND (:instType = 'ALL' OR UPPER(instrument_type) = :instType)")
     suspend fun getInstrumentsForCatalog(exchange: String, instType: String): List<InstrumentEntity>
@@ -716,7 +771,7 @@ interface VerificationDao {
 
     @Query(
         "SELECT * FROM verification_schedules WHERE status = 'scheduled' AND next_scheduled_at <= :nowIso " +
-            "AND (expires_at IS NULL OR expires_at > :nowIso) ORDER BY next_scheduled_at ASC LIMIT 25"
+            "AND (expires_at IS NULL OR expires_at > :nowIso) ORDER BY signal_start_at ASC, next_scheduled_at ASC LIMIT 25"
     )
     suspend fun getDueSchedules(nowIso: String): List<VerificationScheduleEntity>
 

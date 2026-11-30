@@ -396,7 +396,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun previewParse(message: String, category: String) = viewModelScope.launch(Dispatchers.IO) {
         val rules = repo.getDefaultSlRules()
-        _parsePreview.value = SignalParser.parseSignals(message, category, slRules = rules)
+        val forexRrConfig = com.example.domain.parser.DefaultRulesEngine.resolveForexRrConfig(repo.getSettings())
+        _parsePreview.value = SignalParser.parseSignals(message, category, slRules = rules, forexRrConfig = forexRrConfig)
     }
 
     fun importManualSignal(channel: String, category: String, message: String) = viewModelScope.launch(Dispatchers.IO) {

@@ -8,6 +8,10 @@ import kotlin.math.pow
 
 object SignalParser {
 
+    private val CIRCLED_DIGIT_RE = Regex("[\\u2460-\\u2473\\u2776-\\u277F\\u24EA\\u24F5-\\u24FE]")
+
+    private fun stripCircledBullets(raw: String): String = CIRCLED_DIGIT_RE.replace(raw, " ")
+
     private fun stripLeverageNoise(text: String): String {
         var cleaned = Regex(
             "(?:leverage|lev)?\\s*[:\\-]?\\s*(?:cross|isolated)?\\s*\\d+(?:\\.\\d+)?\\s*[x×X](?:\\s*[\\-/,to]+\\s*\\d+(?:\\.\\d+)?\\s*[x×X])*",
@@ -53,11 +57,29 @@ object SignalParser {
                 "\\b(?:tp|target)\\s*(?:\\d+(?:st|nd|rd|th)?|1st|2nd|3rd|4th|5th)\\s*[:\\-]?\\s*",
                 RegexOption.IGNORE_CASE
             ).replace(cleanLine, " ")
-            for (num in extractCleanNumbers(cleanLine)) {
+            val lineNums = HybridOptionsParser.extractNumbers(cleanLine).filter { it > 0.0 }
+            val extracted = if (lineNums.size >= 3) lineNums else extractCleanNumbers(cleanLine)
+            for (num in extracted) {
                 if (num !in targets) targets += num
             }
         }
         return HybridOptionsParser.cleanTargets(targets)
+    }
+
+    private fun extractEntriesFromBlock(blockText: String?): List<Double> {
+        if (blockText.isNullOrBlank()) return emptyList()
+        val entries = mutableListOf<Double>()
+        for (line in blockText.lines()) {
+            var cleanLine = line.trim()
+            if (cleanLine.isEmpty()) continue
+            cleanLine = Regex("(?:^|\\s)\\d{1,2}\\s*\\)\\s*").replace(cleanLine, " ")
+            cleanLine = Regex("^\\s*\\d{1,2}\\s*[.:\\-]\\s+").replace(cleanLine, "")
+            cleanLine = Regex("^(?:entry|entries|entrys|e)\\s*\\d*\\s*[:\\-]?\\s*", RegexOption.IGNORE_CASE).replace(cleanLine, "")
+            for (num in extractCleanNumbers(cleanLine)) {
+                if (num > 0.0 && num !in entries) entries += num
+            }
+        }
+        return entries
     }
 
     fun parseSingleCryptoBlock(
@@ -65,13 +87,15 @@ object SignalParser {
         category: String = "Crypto",
         slRules: Map<String, DefaultSlCategoryRule>? = null
     ): ParsedSignal {
-        val raw = HybridOptionsParser.normalizeText(rawBlock)
+        val raw = HybridOptionsParser.normalizeText(stripCircledBullets(rawBlock))
         val cleaned = stripLeverageNoise(raw)
 
         var symbol: String? = null
-        val mPair = Regex("#?([A-Z0-9]{2,15})\\s*/\\s*(USDT|USDC|BUSD)\\b", RegexOption.IGNORE_CASE).find(cleaned)
+        val mPair = Regex("#?\\$?([A-Z0-9]{2,15})\\s*[/_\\-]\\s*(USDT|USDC|BUSD|USD)\\b", RegexOption.IGNORE_CASE).find(cleaned)
         if (mPair != null) {
-            symbol = "${mPair.groupValues[1].uppercase(Locale.US)}${mPair.groupValues[2].uppercase(Locale.US)}"
+            val quoteRaw = mPair.groupValues[2].uppercase(Locale.US)
+            val quoteNorm = if (quoteRaw == "USD") "USDT" else quoteRaw
+            symbol = "${mPair.groupValues[1].uppercase(Locale.US)}$quoteNorm"
         }
         if (symbol == null) {
             val mHash = Regex("#([A-Z0-9]{2,15})(?=[.\\s,:;\\-]|$)", RegexOption.IGNORE_CASE).find(cleaned)
@@ -91,79 +115,184 @@ object SignalParser {
             else -> null
         }
 
+        // Mask trailing configuration and risk/sizing boilerplate so their numbers never leak into entries/SL/TPs
+        var working = cleaned
+        val mTrailing = Regex("(?is)\\btrailing\\s+configuration\\b[\\s\\S]*$").find(working)
+        if (mTrailing != null) {
+            working = HybridOptionsParser.maskSpan(working, mTrailing.range.first, mTrailing.range.last + 1)
+        }
+        val sizingLineRe = Regex(
+            "(?im)^[^\\n]*(?:\\b(?:account\\s*usage|position\\s*size|margin\\s*use|use\\s+only\\s+\\d+(?:\\.\\d+)?\\s*%|amount\\s*[:\\-]|risk\\s*(?:setting|management|per\\s*trade)?\\s*[:\\-])|\\d+(?:\\.\\d+)?\\s*%\\s*margin)[^\\n]*$"
+        )
+        for (mSize in sizingLineRe.findAll(working).toList()) {
+            working = HybridOptionsParser.maskSpan(working, mSize.range.first, mSize.range.last + 1)
+        }
+
+        // Extract & mask Stop Loss FIRST (supports SL, Stop Loss, Stop-Loss, Stop Target(s), Risk Limit, :- and $ separators, multi-line numbered bullets)
+        var stopLoss: Double? = null
+        val mSl = Regex(
+            "\\b(?:stoploss|stop[\\s\\-]*loss|stop\\s*targets?|risk\\s*limit|sl)\\b[ \\t]*[:\\-=]{0,2}[ \\t]*(?:(?:\\r?\\n[ \\t]*)+(?:\\d{1,2}\\s*(?:\\)[ \\t]*|[.:\\-][ \\t]+))?)?[^\\d\\nA-Za-z]{0,12}([0-9,]+(?:\\.[0-9]+)?)",
+            RegexOption.IGNORE_CASE
+        ).find(working)
+        if (mSl != null) {
+            stopLoss = HybridOptionsParser.parseNumber(mSl.groupValues[1])
+            working = HybridOptionsParser.maskSpan(working, mSl.range.first, mSl.range.last + 1)
+        }
+
+        // Extract & mask Entry (multi-line Entry Targets/Entries section FIRST, then single-line Entry/Entrys/Entry Area)
         var entryPrice: Double? = null
         var additionalEntries: List<Double> = emptyList()
         var entryMode = "limit"
+        var hasExplicitEntryNow = false
 
-        val mEntryLine = Regex(
-            "(?:take\\s+entry\\s+now|take\\s+entry|entries|entry\\s*zone|entry\\s*price|entry|buy\\s+at|sell\\s+at|cmp)[ \\t]*[:\\-]?[ \\t]*([^\\n]+)",
+        val mEntrySec = Regex(
+            "(?:^|\\n)[^\\nA-Za-z0-9]{0,8}(?:take\\s+entry\\s+now|take\\s+entry|entry\\s*targets?|entry\\s*zone|entry\\s*area|entry\\s*price|entries|entrys|entry)[ \\t]*[:\\-=]{0,2}[ \\t]*\\r?\\n([\\s\\S]*?)(?=\\n[^\\nA-Za-z0-9]{0,8}(?:take[\\s\\-]+profit|targets?|tps?|stop|risk\\s*limit|sl\\b|leverage|published|manage\\s+your\\s+risk|trailing|account|position|amount|margin\\s*use)|$)",
             RegexOption.IGNORE_CASE
-        ).find(cleaned)
-        if (mEntryLine != null) {
-            val entrySeg = mEntryLine.groupValues[1].trim()
-            val nums = extractCleanNumbers(entrySeg)
-            if (nums.isNotEmpty()) {
-                entryPrice = nums[0]
-                additionalEntries = nums.drop(1)
-            } else if (Regex("\\b(?:now|market|cmp)\\b", RegexOption.IGNORE_CASE).containsMatchIn(entrySeg)) {
+        ).find(working)
+        if (mEntrySec != null) {
+            val secNums = extractEntriesFromBlock(mEntrySec.groupValues[1])
+            if (secNums.isNotEmpty()) {
+                entryPrice = secNums[0]
+                additionalEntries = secNums.drop(1)
+                working = HybridOptionsParser.maskSpan(working, mEntrySec.range.first, mEntrySec.range.last + 1)
+            } else if (Regex("\\b(?:now|market|cmp)\\b", RegexOption.IGNORE_CASE).containsMatchIn(mEntrySec.groupValues[1])) {
                 entryMode = "market_now"
+                hasExplicitEntryNow = true
+                working = HybridOptionsParser.maskSpan(working, mEntrySec.range.first, mEntrySec.range.last + 1)
             }
         }
 
-        if (entryPrice == null && entryMode != "market_now") {
-            val mDirPrice = Regex("\\b(?:buy|sell|long|short)[ \\t]*[:\\-][ \\t]*([^\\n]+)", RegexOption.IGNORE_CASE).find(cleaned)
-            if (mDirPrice != null) {
-                val nums = extractCleanNumbers(mDirPrice.groupValues[1])
+        if (entryPrice == null && !hasExplicitEntryNow) {
+            val mEntryLine = Regex(
+                "(?:take\\s+entry\\s+now|take\\s+entry|entry\\s*targets?|entries|entrys|entry\\s*zone|entry\\s*area|entry\\s*price|entry|buy\\s+at|sell\\s+at|cmp)[ \\t]*[:\\-=]{0,2}[ \\t]*([^\\n]+?)(?=\\s*\\b(?:tp\\d*|targets?|take[\\s\\-]+profit|sl|stoploss|stop[\\s\\-]*loss|stop\\s*targets?|risk\\s*limit)\\b|\\r?\\n|$)",
+                RegexOption.IGNORE_CASE
+            ).find(working)
+            if (mEntryLine != null) {
+                val entrySeg = mEntryLine.groupValues[1].trim()
+                val nums = extractCleanNumbers(entrySeg)
                 if (nums.isNotEmpty()) {
                     entryPrice = nums[0]
                     additionalEntries = nums.drop(1)
+                    working = HybridOptionsParser.maskSpan(working, mEntryLine.range.first, mEntryLine.range.last + 1)
+                } else if (Regex("\\b(?:now|market|cmp)\\b", RegexOption.IGNORE_CASE).containsMatchIn(entrySeg)) {
+                    entryMode = "market_now"
+                    hasExplicitEntryNow = true
+                    working = HybridOptionsParser.maskSpan(working, mEntryLine.range.first, mEntryLine.range.last + 1)
                 }
             }
         }
 
         if (entryPrice == null && entryMode != "market_now") {
-            if (Regex("\\b(?:buy|sell|long|short|entry)\\s*(?:[\\-:]\\s*)?now\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleaned)) {
-                entryMode = "market_now"
-            } else if (symbol != null && direction != null &&
-                Regex("\\b(?:tp|target|sl|stoploss|stop\\s*loss)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleaned)
-            ) {
-                entryMode = "market_now"
+            val mDirPrice = Regex("\\b(?:buy|sell|long|short)[ \\t]*[:\\-=]{1,2}[ \\t]*([^\\n]+)", RegexOption.IGNORE_CASE).find(working)
+            if (mDirPrice != null) {
+                val nums = extractCleanNumbers(mDirPrice.groupValues[1])
+                if (nums.isNotEmpty()) {
+                    entryPrice = nums[0]
+                    additionalEntries = nums.drop(1)
+                    working = HybridOptionsParser.maskSpan(working, mDirPrice.range.first, mDirPrice.range.last + 1)
+                }
             }
         }
 
-        val mSl = Regex(
-            "\\b(?:stoploss|stop\\s*loss|sl)[ \\t]*[:\\-]?[ \\t]*(?:\\r?\\n[ \\t]*)?([0-9,]+(?:\\.[0-9]+)?)",
-            RegexOption.IGNORE_CASE
-        ).find(cleaned)
-        val stopLoss = mSl?.let { HybridOptionsParser.parseNumber(it.groupValues[1]) }
+        // Capture separate-line secondary entries (e.g., "2nd ENTRY: 0.07780", "3rd ENTRY: ...", "Entry 2: ...")
+        if (entryPrice != null) {
+            val secEntryRe = Regex(
+                "(?:\\b(?:2nd|3rd|second|third|next|extra|dca)[ \\t]*entry(?:[ \\t]*(?:price|zone|area))?|\\bentry[ \\t]*[23]\\b)[ \\t]*[:\\-=]{0,2}[ \\t]*([^\\n]+?)(?=\\s*\\b(?:tp\\d*|targets?|take[\\s\\-]+profit|sl|stoploss|stop[\\s\\-]*loss|stop\\s*targets?|risk\\s*limit)\\b|\\r?\\n|$)",
+                RegexOption.IGNORE_CASE
+            )
+            val extraEntries = additionalEntries.toMutableList()
+            for (mExtra in secEntryRe.findAll(working).toList()) {
+                val nums = extractCleanNumbers(mExtra.groupValues[1])
+                var captured = false
+                for (n in nums) {
+                    val already = abs(n - entryPrice) < 1e-8 || extraEntries.any { abs(it - n) < 1e-8 }
+                    if (!already && (1 + extraEntries.size) < 3) {
+                        extraEntries += n
+                        captured = true
+                    }
+                }
+                if (captured || nums.isNotEmpty()) {
+                    working = HybridOptionsParser.maskSpan(working, mExtra.range.first, mExtra.range.last + 1)
+                }
+            }
+            additionalEntries = extraEntries
+        }
 
+        // Extract Targets from masked working text (Entry, SL, Trailing, and Sizing are already masked out)
         var targets: List<Double> = emptyList()
         val mTpSec = Regex(
-            "\\b(?:take\\s+profit\\s+targets?|take\\s+profit|targets?|tps?)\\b(.*?)(?=\\b(?:stoploss|stop\\s*loss|sl|leverage|published|manage\\s+your\\s+risk)\\b|$)",
+            "\\b(?:take[\\s\\-]+profit\\s+targets?|take[\\s\\-]+profit|targets?|tps?)\\b(.*?)(?=\\b(?:stoploss|stop[\\s\\-]*loss|stop\\s*targets?|risk\\s*limit|sl|leverage|published|manage\\s+your\\s+risk|trailing|account\\s*usage|position\\s*size|margin\\s*use|amount|entry\\s*targets?|entries|entrys)\\b|$)",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
-        ).find(cleaned)
+        ).find(working)
         if (mTpSec != null) {
             targets = extractTargetsFromBlock(mTpSec.groupValues[1])
         }
         if (targets.isEmpty()) {
             val tpInline = mutableListOf<Double>()
             val reInline = Regex(
-                "^\\s*(?:tp\\s*\\d*|target\\s*\\d*)\\s*[:\\-]?\\s*([^\\n]+)$",
+                "^[^\\nA-Za-z0-9]{0,6}(?:tp\\s*\\d*|target\\s*\\d*)\\s*[:\\-=]{0,2}\\s*([^\\n]+)$",
                 setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE)
             )
-            for (mTp in reInline.findAll(cleaned)) {
+            for (mTp in reInline.findAll(working)) {
                 tpInline.addAll(extractTargetsFromBlock(mTp.groupValues[1]))
             }
             targets = HybridOptionsParser.cleanTargets(tpInline)
         }
 
-        val teaserCandidate = if (stopLoss == null && targets.isEmpty() && additionalEntries.isEmpty() && entryMode != "market_now") {
-            tryParseCryptoTeaser(cleaned)
-        } else {
-            null
+        // Direction sanity filter on targets when explicit entry price exists
+        if (entryPrice != null && direction in setOf("BUY", "SELL")) {
+            val allEnt = listOf(entryPrice) + additionalEntries
+            val refLow = allEnt.min()
+            val refHigh = allEnt.max()
+            targets = if (direction == "BUY") {
+                targets.filter { it > refLow }
+            } else {
+                targets.filter { it < refHigh }
+            }
         }
+
+        // Additive fallback: recover unlabeled dash/slash/comma-separated target rows (e.g. "0.07550 - 0.07400 - 0.0700")
+        // when the TP header was separated/interrupted and targets is still empty.
+        if (targets.isEmpty() && entryPrice != null && direction in setOf("BUY", "SELL")) {
+            val allEnt = listOf(entryPrice) + additionalEntries
+            val refLow = allEnt.min()
+            val refHigh = allEnt.max()
+            val refAvg = allEnt.average()
+            val priceRowRe = Regex("^[\\s\$@]*[0-9,]+(?:\\.[0-9]+)?(?:\\s*[-–—/,|]\\s*\\$?[0-9,]+(?:\\.[0-9]+)?)+\\s*$")
+            for (ln in working.lines()) {
+                val trimmed = ln.trim()
+                if (!priceRowRe.matches(trimmed)) continue
+                val rowNums = HybridOptionsParser.extractNumbers(trimmed).filter { it > 0.0 }.distinct()
+                if (rowNums.size < 2) continue
+                val saneScale = rowNums.all { it >= refAvg * 0.15 && it <= refAvg * 6.0 }
+                val saneDir = if (direction == "BUY") rowNums.all { it > refLow } else rowNums.all { it < refHigh }
+                if (saneScale && saneDir) {
+                    targets = HybridOptionsParser.cleanTargets(rowNums)
+                    break
+                }
+            }
+        }
+
+        // Check short teaser BEFORE implicit market_now fallback:
+        // Covers price-less ("Short Evaa", "Long eul now 20X"), priced ("Short fight 0.0146", "Fight long 0.01495 20x"),
+        // and quick no-entry/no-SL single-TP teasers ("Long #FIGHT 🤑\nTp 0.0137💎")
+        val isTeaserEligible = stopLoss == null &&
+            additionalEntries.isEmpty() &&
+            !hasExplicitEntryNow &&
+            (targets.isEmpty() || (entryPrice == null && targets.size == 1))
+        val teaserCandidate = if (isTeaserEligible) tryParseCryptoTeaser(cleaned) else null
         if (teaserCandidate != null) {
             return teaserCandidate
+        }
+
+        if (entryPrice == null && entryMode != "market_now") {
+            if (Regex("\\b(?:buy|sell|long|short|entry)\\s*(?:[\\-:]\\s*)?now\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleaned)) {
+                entryMode = "market_now"
+            } else if (symbol != null && direction != null &&
+                Regex("\\b(?:tp|target|sl|stoploss|stop[\\s\\-]*loss|stop\\s*target)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleaned)
+            ) {
+                entryMode = "market_now"
+            }
         }
 
         val issues = mutableListOf<String>()
@@ -203,37 +332,63 @@ object SignalParser {
         return res
     }
 
-    private fun normalizeTeaserLine(cleaned: String): String? {
+    private fun extractTeaserParts(cleaned: String): Pair<String, Double?>? {
         val nonEmptyLines = cleaned.lines().map { it.trim() }.filter { it.isNotEmpty() }
         if (nonEmptyLines.isEmpty() || nonEmptyLines.size > 2) return null
         val joined = nonEmptyLines.joinToString(" ")
         if (joined.length > 90) return null
-        // Reject full-setup or immediate-execution keywords
+
+        // Reject full-setup structural keywords
         val fullSetupKeywordRe = Regex(
-            "\\b(?:sl|stoploss|stop\\s*loss|tp\\d*|targets?|take\\s*profit|leverage|cross|isolated|entries|entry|market|cmp|now|limit|stop)\\b",
+            "\\b(?:sl|stoploss|stop[\\s\\-]*loss|stop\\s*targets?|take[\\s\\-]+profit|leverage|cross|isolated|entries|entrys|entry|limit|stop)\\b",
             RegexOption.IGNORE_CASE
         )
         if (fullSetupKeywordRe.containsMatchIn(joined)) return null
-        // Strip leading/trailing emojis and decorative punctuation, keeping alphanumeric, #, /, ., :, -, @, $, whitespace
-        val sanitized = joined
-            .replace(Regex("[^A-Za-z0-9#/.:\\-@\$\\s,]"), " ")
+
+        fun sanitize(s: String): String = s
+            .replace(Regex("[^A-Za-z0-9#/_.:\\-@\$\\s,]"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
             .trimEnd('.', '!', ',', ';', ':', '-')
-        return sanitized.takeIf { it.isNotEmpty() }
+
+        val quickTpLineRe = Regex("^(?:tp|target)\\s*[:\\-]?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?)$", RegexOption.IGNORE_CASE)
+        if (nonEmptyLines.size == 2) {
+            val s2 = sanitize(nonEmptyLines[1])
+            val mTp = quickTpLineRe.matchEntire(s2)
+            if (mTp != null) {
+                val mainPart = sanitize(nonEmptyLines[0])
+                val tpVal = HybridOptionsParser.parseNumber(mTp.groupValues[1])?.takeIf { it > 0.0 }
+                return if (mainPart.isNotEmpty() && tpVal != null) mainPart to tpVal else null
+            }
+        }
+
+        val sanitized = sanitize(joined)
+        if (sanitized.isEmpty()) return null
+        // Also support inline trailing "tp <price>" on a single line (e.g. "Long #FIGHT tp 0.0137")
+        val inlineQuickTpRe = Regex("^(.+?)\\s+(?:tp|target)\\s*[:\\-]?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?)$", RegexOption.IGNORE_CASE)
+        val mInlineTp = inlineQuickTpRe.matchEntire(sanitized)
+        if (mInlineTp != null) {
+            val mainPart = mInlineTp.groupValues[1].trim()
+            val tpVal = HybridOptionsParser.parseNumber(mInlineTp.groupValues[2])?.takeIf { it > 0.0 }
+            if (mainPart.isNotEmpty() && tpVal != null) return mainPart to tpVal
+        }
+
+        // If any bare tp/target word remains without matching a clean single quick TP, reject
+        if (Regex("\\b(?:tp\\d*|targets?)\\b", RegexOption.IGNORE_CASE).containsMatchIn(sanitized)) return null
+        return sanitized to null
     }
 
     private fun normalizeTeaserDirection(rawDir: String): String =
         if (rawDir.uppercase(Locale.US) in setOf("SELL", "SHORT")) "SELL" else "BUY"
 
     private fun tryParseCryptoTeaser(cleaned: String): ParsedSignal? {
-        val compact = normalizeTeaserLine(cleaned) ?: return null
+        val (compact, quickTp) = extractTeaserParts(cleaned) ?: return null
         val dirFirstRe = Regex(
-            "^(BUY|SELL|LONG|SHORT)\\s+#?([A-Za-z0-9]{2,15}(?:/(?:USDT|USDC|BUSD))?)(?:\\s*(?:@|at|:|-)?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?))?$",
+            "^(BUY|SELL|LONG|SHORT)\\s+(?:(?:now|cmp|market)\\s+)?#?\\$?([A-Za-z0-9]{2,15}(?:[/_\\-](?:USDT|USDC|BUSD|USD))?)(?:\\s+(?:now|cmp|market))?(?:\\s*(?:@|at|:|-)?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?))?$",
             RegexOption.IGNORE_CASE
         )
         val symFirstRe = Regex(
-            "^#?([A-Za-z0-9]{2,15}(?:/(?:USDT|USDC|BUSD))?)\\s+(BUY|SELL|LONG|SHORT)(?:\\s*(?:@|at|:|-)?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?))?$",
+            "^#?\\$?([A-Za-z0-9]{2,15}(?:[/_\\-](?:USDT|USDC|BUSD|USD))?)\\s+(BUY|SELL|LONG|SHORT)(?:\\s+(?:now|cmp|market))?(?:\\s*(?:@|at|:|-)?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?))?$",
             RegexOption.IGNORE_CASE
         )
 
@@ -253,13 +408,17 @@ object SignalParser {
             rawPrice = m2.groupValues[3].takeIf { it.isNotBlank() }
         }
 
+        // If both explicit entry price AND a TP are present, that's a regular parsed setup, not a teaser
+        if (quickTp != null && rawPrice != null) return null
+
         val upperToken = rawToken.uppercase(Locale.US)
-        val slashParts = upperToken.split("/")
+        val sepParts = upperToken.split(Regex("[/_\\-]"))
         val basePart: String
         val normalizedSymbol: String
-        if (slashParts.size == 2) {
-            basePart = slashParts[0]
-            normalizedSymbol = "${slashParts[0]}${slashParts[1]}"
+        if (sepParts.size == 2) {
+            basePart = sepParts[0]
+            val qNorm = if (sepParts[1] == "USD") "USDT" else sepParts[1]
+            normalizedSymbol = "${sepParts[0]}$qNorm"
         } else if (upperToken.endsWith("USDT") && upperToken.length > 5) {
             basePart = upperToken.removeSuffix("USDT")
             normalizedSymbol = upperToken
@@ -283,6 +442,7 @@ object SignalParser {
 
         val direction = normalizeTeaserDirection(rawDir)
         val priceNote = price?.let { " @ ${DefaultRulesEngine.formatG(it)}" } ?: ""
+        val tpNote = quickTp?.let { " (quick TP ${DefaultRulesEngine.formatG(it)})" } ?: ""
         return ParsedSignal(
             category = "CRYPTO",
             symbol = normalizedSymbol,
@@ -290,28 +450,28 @@ object SignalParser {
             entryPrice = price,
             additionalEntries = emptyList(),
             stopLoss = null,
-            targets = emptyList(),
+            targets = quickTp?.let { listOf(it) } ?: emptyList(),
             entryMode = "teaser_waiting",
             status = "waiting_setup",
             confidence = 0.85,
             review = "not_required",
-            explanation = "Crypto teaser: $normalizedSymbol $direction$priceNote — waiting for follow-up full setup."
+            explanation = "Crypto teaser: $normalizedSymbol $direction$priceNote$tpNote — waiting for follow-up full setup."
         )
     }
 
     private fun tryParseForexTeaser(cleaned: String): ParsedSignal? {
-        val compact = normalizeTeaserLine(cleaned) ?: return null
+        val (compact, quickTp) = extractTeaserParts(cleaned) ?: return null
         val fxTokens = (ParserConstants.FOREX_SYMBOL_ALIASES.keys + ParserConstants.FOREX_PAIRS)
             .sortedByDescending { it.length }
             .joinToString("|") { Regex.escape(it) }
         val symGroup = "(?:$fxTokens|[A-Za-z]{3}/[A-Za-z]{3})"
 
         val dirFirstRe = Regex(
-            "^(BUY|SELL|LONG|SHORT)\\s+#?($symGroup)(?:\\s*(?:@|at|:|-)?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?))?$",
+            "^(BUY|SELL|LONG|SHORT)\\s+(?:(?:now|cmp|market)\\s+)?#?($symGroup)(?:\\s+(?:now|cmp|market))?(?:\\s*(?:@|at|:|-)?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?))?$",
             RegexOption.IGNORE_CASE
         )
         val symFirstRe = Regex(
-            "^#?($symGroup)\\s+(BUY|SELL|LONG|SHORT)(?:\\s*(?:@|at|:|-)?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?))?$",
+            "^#?($symGroup)\\s+(BUY|SELL|LONG|SHORT)(?:\\s+(?:now|cmp|market))?(?:\\s*(?:@|at|:|-)?\\s*\\$?([0-9,]+(?:\\.[0-9]+)?))?$",
             RegexOption.IGNORE_CASE
         )
 
@@ -331,6 +491,8 @@ object SignalParser {
             rawPrice = m2.groupValues[3].takeIf { it.isNotBlank() }
         }
 
+        if (quickTp != null && rawPrice != null) return null
+
         val cleanSym = rawToken.uppercase(Locale.US).replace("/", "")
         val normalizedSymbol = ParserConstants.FOREX_SYMBOL_ALIASES[cleanSym]
             ?: if (cleanSym in ParserConstants.FOREX_PAIRS && !ParserConstants.FALSE_FOREX_WORDS.matches(cleanSym)) cleanSym else return null
@@ -340,6 +502,7 @@ object SignalParser {
 
         val direction = normalizeTeaserDirection(rawDir)
         val priceNote = price?.let { " @ ${DefaultRulesEngine.formatG(it)}" } ?: ""
+        val tpNote = quickTp?.let { " (quick TP ${DefaultRulesEngine.formatG(it)})" } ?: ""
         return ParsedSignal(
             category = "FOREX",
             symbol = normalizedSymbol,
@@ -347,12 +510,12 @@ object SignalParser {
             entryPrice = price,
             additionalEntries = emptyList(),
             stopLoss = null,
-            targets = emptyList(),
+            targets = quickTp?.let { listOf(it) } ?: emptyList(),
             entryMode = "teaser_waiting",
             status = "waiting_setup",
             confidence = 0.85,
             review = "not_required",
-            explanation = "Forex teaser: $normalizedSymbol $direction$priceNote — waiting for follow-up full setup."
+            explanation = "Forex teaser: $normalizedSymbol $direction$priceNote$tpNote — waiting for follow-up full setup."
         )
     }
 
@@ -383,22 +546,23 @@ object SignalParser {
     fun forexParseTargetLine(line: String): List<Double> {
         var s = line.trim()
         if (s.isEmpty()) return emptyList()
-        s = Regex("^\\d{1,2}\\s*[).:\\-]?(?=\\s*(?:take\\s+profit|targets?|tps?)\\b)", RegexOption.IGNORE_CASE).replace(s, "")
+        s = Regex("^\\d{1,2}\\s*[).:\\-_]?(?=\\s*(?:take[\\s\\-]+profit|targets?|tps?)\\b)", RegexOption.IGNORE_CASE).replace(s, "")
         s = s.trim()
         s = Regex(
-            "^(?:take\\s+profit\\s+targets?|take\\s+profit|targets?|tps?)(?:\\d{1,2}|\\s+(?:1st|2nd|3rd|\\d{1,2}(?:st|nd|rd|th)|\\d{1,2}(?=\\s*[):\\-])))?\\s*[):\\-]?\\s*",
+            "^(?:take[\\s\\-]+profit\\s+targets?|take[\\s\\-]+profit|targets?|tps?)(?:\\d{1,2}|\\s+(?:1st|2nd|3rd|\\d{1,2}(?:st|nd|rd|th)|\\d{1,2}(?=\\s*[):\\-])))?\\s*[.):\\-@]*\\s*",
             RegexOption.IGNORE_CASE
         ).replace(s, "")
-        s = Regex("^\\d{1,2}\\s*(?:\\)|[.:\\-]\\s+)").replace(s, "")
+        s = Regex("^\\d{1,2}\\s*(?:\\)|[.:\\-_]\\s+)").replace(s, "")
         return HybridOptionsParser.extractNumbers(s).filter { it > 0.0 }
     }
 
     fun parseSingleForexBlock(
         rawBlock: String,
         category: String = "Forex",
-        slRules: Map<String, DefaultSlCategoryRule>? = null
+        slRules: Map<String, DefaultSlCategoryRule>? = null,
+        forexRrConfig: DefaultRulesEngine.ForexRrConfig? = null
     ): ParsedSignal {
-        var raw = HybridOptionsParser.normalizeText(rawBlock)
+        var raw = HybridOptionsParser.normalizeText(stripCircledBullets(rawBlock))
         raw = Regex("[→➔➜➤➡⇒]+|->").replace(raw, ":")
         raw = Regex("\\b(sl|stoploss|stop\\s*loss|tp|target)\\s*\\.(?=\\s*\\d)", RegexOption.IGNORE_CASE).replace(raw, "$1:")
         val cleaned = stripLeverageNoise(raw)
@@ -432,11 +596,11 @@ object SignalParser {
             else -> null
         }
 
-        // 3. Extract & mask Stop Loss FIRST
+        // 3. Extract & mask Stop Loss FIRST (supports SL, Stop Loss, Stop-Loss, Stop Target, 'SL     @ 3670')
         var stopLoss: Double? = null
         var working = cleaned
         val mSl = Regex(
-            "\\b(?:stop\\s*sl|stoploss|stop\\s*loss|sl)[ \\t]*[:\\-]?[ \\t]*(?:\\r?\\n[ \\t]*)?([0-9,]+(?:\\.[0-9]+)?)",
+            "\\b(?:stop\\s*sl|stoploss|stop[\\s\\-]*loss|stop\\s*targets?|sl)\\b[ \\t]*[:\\-=@]{0,2}[ \\t]*(?:(?:\\r?\\n[ \\t]*)+(?:\\d{1,2}\\s*(?:\\)[ \\t]*|[.:\\-][ \\t]+))?)?[^\\d\\nA-Za-z]{0,12}([0-9,]+(?:\\.[0-9]+)?)",
             RegexOption.IGNORE_CASE
         ).find(working)
         if (mSl != null) {
@@ -448,11 +612,23 @@ object SignalParser {
         var entryPrice: Double? = null
         var additionalEntries: List<Double> = emptyList()
         var entryMode = "limit"
+        var hasExplicitEntryNow = false
 
-        val mEntryLine = Regex(
-            "\\b(?:entry\\s*zone|entry\\s*price|entries|entry|at|@)[ \\t]*[:\\-]?[ \\t]*([^\\n]+)",
+        val tpLinePrefixRe = Regex(
+            "^[^\\nA-Za-z0-9]{0,6}(?:\\d{1,2}\\s*[).:\\-_]?\\s*)?(?:take[\\s\\-]+profit|targets?|tps?)\\d*\\b",
             RegexOption.IGNORE_CASE
-        ).find(working)
+        )
+        val entryLineRe = Regex(
+            "(?:\\b(?:entry\\s*zone|entry\\s*area|entry\\s*price|entry\\s*targets?|entries|entrys|entry|at)\\b|@)[ \\t]*[:\\-=]{0,2}[ \\t]*([^\\n]+?)(?=\\s*\\b(?:tp\\d*|targets?|take[\\s\\-]+profit|sl|stoploss|stop[\\s\\-]*loss|stop\\s*targets?)\\b|\\r?\\n|$)",
+            RegexOption.IGNORE_CASE
+        )
+        val mEntryLine = entryLineRe.findAll(working).firstOrNull { m ->
+            val lineStart = working.lastIndexOf('\n', m.range.first).let { if (it < 0) 0 else it + 1 }
+            val lineEnd = working.indexOf('\n', m.range.first).let { if (it < 0) working.length else it }
+            val fullLine = working.substring(lineStart, lineEnd)
+            val isAtOnly = m.value.trimStart().startsWith("@") || m.value.trimStart().lowercase(Locale.US).startsWith("at")
+            !(isAtOnly && tpLinePrefixRe.containsMatchIn(fullLine))
+        }
         if (mEntryLine != null) {
             val seg = mEntryLine.groupValues[1].trim()
             val nums = forexExpandEntrySlice(seg)
@@ -462,6 +638,7 @@ object SignalParser {
                 working = HybridOptionsParser.maskSpan(working, mEntryLine.range.first, mEntryLine.range.last + 1)
             } else if (Regex("\\b(?:now|market|cmp)\\b", RegexOption.IGNORE_CASE).containsMatchIn(seg)) {
                 entryMode = "market_now"
+                hasExplicitEntryNow = true
                 working = HybridOptionsParser.maskSpan(working, mEntryLine.range.first, mEntryLine.range.last + 1)
             }
         }
@@ -498,18 +675,10 @@ object SignalParser {
             }
         }
 
-        if (entryPrice == null) {
-            if (Regex("\\b(?:buy|sell|long|short|entry)\\s*now\\b", RegexOption.IGNORE_CASE).containsMatchIn(working) ||
-                (symbol != null && direction != null && Regex("\\b(?:tp|target)\\b", RegexOption.IGNORE_CASE).containsMatchIn(working))
-            ) {
-                entryMode = "market_now"
-            }
-        }
-
         // 5. Targets
         val targetsMutable = mutableListOf<Double>()
         val mMultiTp = Regex(
-            "^\\s*(?:take\\s+profit\\s+targets?|take\\s+profit|targets?|tps?)\\s*[:\\-]?\\s*$\\n([\\s\\S]*?)(?=\\n\\s*(?:stop|sl\\b|follow|manage|note|published|--)|$)",
+            "^\\s*(?:take[\\s\\-]+profit\\s+targets?|take[\\s\\-]+profit|targets?|tps?)\\s*[:\\-=]{0,2}\\s*$\\n([\\s\\S]*?)(?=\\n\\s*(?:stop|sl\\b|follow|manage|note|published|--)|$)",
             setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE)
         ).find(working)
         if (mMultiTp != null) {
@@ -522,7 +691,7 @@ object SignalParser {
 
         if (targetsMutable.isEmpty()) {
             val lineTpRe = Regex(
-                "(?:^\\s*\\d{0,2}\\s*[).:\\-]?\\s*(?:take\\s+profit|targets?|tps?)\\b|\\b(?:tp|target)\\s*(?:\\d+(?:st|nd|rd|th)?|1st|2nd|3rd|4th|5th)\\b)",
+                "(?:^\\s*\\d{0,2}\\s*[).:\\-_]?\\s*(?:take[\\s\\-]+profit|targets?|tps?)\\b|\\b(?:tp|target)\\s*(?:\\d+(?:st|nd|rd|th)?|1st|2nd|3rd|4th|5th)\\b)",
                 RegexOption.IGNORE_CASE
             )
             for (ln in working.lines()) {
@@ -547,13 +716,21 @@ object SignalParser {
             }
         }
 
-        val teaserCandidate = if (stopLoss == null && targets.isEmpty() && additionalEntries.isEmpty() && entryMode != "market_now") {
-            tryParseForexTeaser(cleaned)
-        } else {
-            null
-        }
+        val isTeaserEligible = stopLoss == null &&
+            additionalEntries.isEmpty() &&
+            !hasExplicitEntryNow &&
+            (targets.isEmpty() || (entryPrice == null && targets.size == 1))
+        val teaserCandidate = if (isTeaserEligible) tryParseForexTeaser(cleaned) else null
         if (teaserCandidate != null) {
             return teaserCandidate
+        }
+
+        if (entryPrice == null && entryMode != "market_now") {
+            if (Regex("\\b(?:buy|sell|long|short|entry)\\s*now\\b", RegexOption.IGNORE_CASE).containsMatchIn(working) ||
+                (symbol != null && direction != null && Regex("\\b(?:tp|target)\\b", RegexOption.IGNORE_CASE).containsMatchIn(working))
+            ) {
+                entryMode = "market_now"
+            }
         }
 
         val issues = mutableListOf<String>()
@@ -589,9 +766,8 @@ object SignalParser {
             review = review,
             explanation = explParts.joinToString(" | ") + "."
         )
-        if (slRules != null && status == "parsed") {
-            res = DefaultRulesEngine.applyDefaultSl(res, category.ifBlank { "Forex" }, slRules)
-            res = DefaultRulesEngine.applyDefaultTargets(res, category.ifBlank { "Forex" }, slRules)
+        if (status == "parsed") {
+            res = DefaultRulesEngine.applyPostParseRules(res, category.ifBlank { "Forex" }, slRules, forexRrConfig)
         }
         return res
     }
@@ -735,9 +911,9 @@ object SignalParser {
         category: String = "Crypto",
         slRules: Map<String, DefaultSlCategoryRule>? = null
     ): List<ParsedSignal> {
-        val raw = HybridOptionsParser.normalizeText(message)
+        val raw = HybridOptionsParser.normalizeText(stripCircledBullets(message.orEmpty()))
         val headerRe = Regex(
-            "^[ \\t]*(?:(?:#[A-Z0-9]{2,15}(?:\\s*/\\s*(?:USDT|USDC|BUSD))?|[A-Z0-9]{2,15}\\s*/\\s*(?:USDT|USDC|BUSD)|[A-Z0-9]{2,15}(?:USDT|USDC|BUSD))\\b|(?:buy|sell|long|short)\\s+#?[A-Z0-9]{2,15}(?:\\s*/\\s*(?:USDT|USDC|BUSD)|USDT|USDC|BUSD)?\\b)",
+            "^[ \\t]*(?:(?:#[A-Z0-9]{2,15}(?:\\s*[/_\\-]\\s*(?:USDT|USDC|BUSD|USD))?|[A-Z0-9]{2,15}\\s*[/_\\-]\\s*(?:USDT|USDC|BUSD|USD)|[A-Z0-9]{2,15}(?:USDT|USDC|BUSD))\\b|(?:buy|sell|long|short)\\s+#?\\$?[A-Z0-9]{2,15}(?:\\s*[/_\\-]\\s*(?:USDT|USDC|BUSD|USD)|USDT|USDC|BUSD)?\\b)",
             setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE)
         )
         val blocks = splitMultiTradeBlocks(raw, headerRe)
@@ -753,9 +929,10 @@ object SignalParser {
     private fun parseForexSignals(
         message: String?,
         category: String = "Forex",
-        slRules: Map<String, DefaultSlCategoryRule>? = null
+        slRules: Map<String, DefaultSlCategoryRule>? = null,
+        forexRrConfig: DefaultRulesEngine.ForexRrConfig? = null
     ): List<ParsedSignal> {
-        val raw = HybridOptionsParser.normalizeText(message)
+        val raw = HybridOptionsParser.normalizeText(stripCircledBullets(message.orEmpty()))
         val fxTokens = (ParserConstants.FOREX_SYMBOL_ALIASES.keys + ParserConstants.FOREX_PAIRS)
             .sortedByDescending { it.length }
         val fxPattern = fxTokens.joinToString("|") { Regex.escape(it) }
@@ -765,18 +942,21 @@ object SignalParser {
         )
         val blocks = splitMultiTradeBlocks(raw, headerRe)
         if (blocks.isNotEmpty()) {
-            val parsedBlocks = blocks.map { parseSingleForexBlock(it, category = category, slRules = slRules) }
+            val parsedBlocks = blocks.map {
+                parseSingleForexBlock(it, category = category, slRules = slRules, forexRrConfig = forexRrConfig)
+            }
             if (parsedBlocks.count { !it.symbol.isNullOrBlank() && !it.direction.isNullOrBlank() } >= 2) {
                 return parsedBlocks
             }
         }
-        return listOf(parseSingleForexBlock(message.orEmpty(), category = category, slRules = slRules))
+        return listOf(parseSingleForexBlock(message.orEmpty(), category = category, slRules = slRules, forexRrConfig = forexRrConfig))
     }
 
     fun parseSignals(
         message: String?,
         category: String = "",
-        slRules: Map<String, DefaultSlCategoryRule>? = null
+        slRules: Map<String, DefaultSlCategoryRule>? = null,
+        forexRrConfig: DefaultRulesEngine.ForexRrConfig? = null
     ): List<ParsedSignal> {
         var catNorm = category.trim().lowercase(Locale.US)
         if (catNorm.isEmpty()) {
@@ -784,7 +964,12 @@ object SignalParser {
         }
         return when (catNorm) {
             "crypto" -> parseCryptoSignals(message, category = category.ifBlank { "Crypto" }, slRules = slRules)
-            "forex", "fx" -> parseForexSignals(message, category = category.ifBlank { "Forex" }, slRules = slRules)
+            "forex", "fx" -> parseForexSignals(
+                message,
+                category = category.ifBlank { "Forex" },
+                slRules = slRules,
+                forexRrConfig = forexRrConfig
+            )
             "mcx" -> parseMcxSignals(message, category = category.ifBlank { "MCX" }, slRules = slRules)
             else -> listOf(HybridOptionsParser.parseV34Hybrid(message, category = category, slRules = slRules))
         }
@@ -793,6 +978,7 @@ object SignalParser {
     fun parseSignal(
         message: String?,
         category: String = "",
-        slRules: Map<String, DefaultSlCategoryRule>? = null
-    ): ParsedSignal = parseSignals(message, category, slRules).first()
+        slRules: Map<String, DefaultSlCategoryRule>? = null,
+        forexRrConfig: DefaultRulesEngine.ForexRrConfig? = null
+    ): ParsedSignal = parseSignals(message, category, slRules, forexRrConfig).first()
 }

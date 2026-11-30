@@ -86,6 +86,9 @@ abstract class AppDatabase : RoomDatabase() {
             "dedicated_processing_enabled" to "false",
             "lan_dashboard_enabled" to "false",
             "lan_dashboard_port" to "8080",
+            "forex_rr_1to1_enabled" to "true",
+            "forex_default_sl_points" to "10",
+            "forex_default_sl_pips" to "100",
             "default_sl_rules" to DefaultRulesEngine.rulesToJson(ParserConstants.defaultSlSeed())
         )
         for ((k, v) in defaults) {

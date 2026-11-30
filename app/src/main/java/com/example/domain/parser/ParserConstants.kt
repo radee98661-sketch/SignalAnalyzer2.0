@@ -114,17 +114,17 @@ object ParserConstants {
         "FOREX" to DefaultSlCategoryRule(
             categoryDefault = null, tp1 = null, tp2 = null, tp3 = null, lots = 1.0, lotSize = 100000.0,
             symbols = linkedMapOf(
-                "XAUUSD" to DefaultSlSymbolRule(lots = 1.0, lotSize = 100.0),
-                "XAGUSD" to DefaultSlSymbolRule(lots = 1.0, lotSize = 5000.0),
-                "EURUSD" to DefaultSlSymbolRule(lots = 1.0, lotSize = 100000.0),
-                "GBPUSD" to DefaultSlSymbolRule(lots = 1.0, lotSize = 100000.0),
-                "USDJPY" to DefaultSlSymbolRule(lots = 1.0, lotSize = 100000.0),
-                "GBPJPY" to DefaultSlSymbolRule(lots = 1.0, lotSize = 100000.0),
-                "AUDUSD" to DefaultSlSymbolRule(lots = 1.0, lotSize = 100000.0),
-                "USDCAD" to DefaultSlSymbolRule(lots = 1.0, lotSize = 100000.0),
-                "USDCHF" to DefaultSlSymbolRule(lots = 1.0, lotSize = 100000.0),
-                "NZDUSD" to DefaultSlSymbolRule(lots = 1.0, lotSize = 100000.0),
-                "USOIL" to DefaultSlSymbolRule(lots = 1.0, lotSize = 100.0)
+                "XAUUSD" to DefaultSlSymbolRule(lots = null, lotSize = 100.0),
+                "XAGUSD" to DefaultSlSymbolRule(lots = null, lotSize = 5000.0),
+                "EURUSD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0),
+                "GBPUSD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0),
+                "USDJPY" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0),
+                "GBPJPY" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0),
+                "AUDUSD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0),
+                "USDCAD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0),
+                "USDCHF" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0),
+                "NZDUSD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0),
+                "USOIL" to DefaultSlSymbolRule(lots = null, lotSize = 100.0)
             )
         ),
         "CRYPTO" to DefaultSlCategoryRule(

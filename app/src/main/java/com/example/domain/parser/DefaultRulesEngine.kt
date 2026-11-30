@@ -29,12 +29,50 @@ object DefaultRulesEngine {
         val sym = (symbol ?: "").trim().uppercase(Locale.US)
         if ("STOCK OPTIONS" in c || "STOCK_OPTIONS" in c) return "STOCK_OPTIONS"
         if ("INDIAN OPTIONS" in c || c == "OPTIONS" || "INDEX OPTIONS" in c) return "OPTIONS"
-        if ("MCX" in c || sym in MCX_KNOWN) return "MCX"
-        if ("FOREX" in c || c == "FX" || sym in FOREX_KNOWN) return "FOREX"
-        if ("CRYPTO" in c || sym.endsWith("USDT") || sym.endsWith("USDC") || sym.endsWith("BUSD")) return "CRYPTO"
+        if ("MCX" in c) return "MCX"
+        if ("FOREX" in c || c == "FX") return "FOREX"
+        if ("CRYPTO" in c) return "CRYPTO"
+        if (sym in MCX_KNOWN) return "MCX"
+        if (sym in FOREX_KNOWN) return "FOREX"
+        if (sym.endsWith("USDT") || sym.endsWith("USDC") || sym.endsWith("BUSD")) return "CRYPTO"
         if (sym in OPTIONS_INDEX_KNOWN) return "OPTIONS"
         if (!optionType.isNullOrBlank()) return "STOCK_OPTIONS"
         return "OPTIONS"
+    }
+
+    private val FOREX_POINT_FALLBACK_SYMBOLS = setOf(
+        "XAUUSD", "GOLD", "US30", "NAS100", "US100", "SPX500", "US500", "GER40", "UK100"
+    )
+
+    const val DEFAULT_FOREX_SL_POINTS = 10.0
+    const val DEFAULT_FOREX_SL_PIPS = 100.0
+
+    data class ForexRrConfig(
+        val enabled: Boolean = true,
+        val defaultSlPoints: Double = DEFAULT_FOREX_SL_POINTS,
+        val defaultSlPips: Double = DEFAULT_FOREX_SL_PIPS
+    )
+
+    fun resolveForexRrConfig(settings: Map<String, String>): ForexRrConfig {
+        val enabled = (settings["forex_rr_1to1_enabled"] ?: "true").trim().equals("true", ignoreCase = true)
+        val pts = settings["forex_default_sl_points"]?.trim()?.toDoubleOrNull()
+            ?.takeIf { !it.isNaN() && !it.isInfinite() && it >= 0.5 }
+            ?.coerceAtMost(5000.0)
+            ?: DEFAULT_FOREX_SL_POINTS
+        val pips = settings["forex_default_sl_pips"]?.trim()?.toDoubleOrNull()
+            ?.takeIf { !it.isNaN() && !it.isInfinite() && it >= 1.0 }
+            ?.coerceAtMost(10000.0)
+            ?: DEFAULT_FOREX_SL_PIPS
+        return ForexRrConfig(
+            enabled = enabled,
+            defaultSlPoints = pts,
+            defaultSlPips = pips
+        )
+    }
+
+    fun isForexPointFallbackSymbol(symbol: String?): Boolean {
+        val sym = (symbol ?: "").trim().uppercase(Locale.US)
+        return sym in FOREX_POINT_FALLBACK_SYMBOLS
     }
 
     fun forexPipSize(symbol: String?): Double {
@@ -43,6 +81,128 @@ object DefaultRulesEngine {
         if ("JPY" in sym || sym in setOf("XAGUSD", "SILVER", "USOIL", "UKOIL", "XTIUSD", "XBRUSD")) return 0.01
         if (sym in setOf("US30", "NAS100", "US100", "SPX500", "US500", "GER40", "UK100")) return 1.0
         return 0.0001
+    }
+
+    fun applyForexOneToOneRule(
+        parsed: ParsedSignal,
+        categoryHint: String = "",
+        config: ForexRrConfig? = ForexRrConfig()
+    ): ParsedSignal {
+        if (config == null || !config.enabled) return parsed
+        if (parsed.status != "parsed") return parsed
+        val cat = normalizeSlCategory(categoryHint.ifBlank { parsed.category }, parsed.symbol, parsed.optionType)
+        if (cat != "FOREX") return parsed
+        val entry = parsed.entryPrice ?: return parsed
+        val direction = (parsed.direction ?: "").uppercase(Locale.US)
+        val symbol = parsed.symbol ?: return parsed
+        if (direction !in setOf("BUY", "SELL") || symbol.isBlank()) return parsed
+
+        val allEntries = buildList {
+            add(entry)
+            for (extra in parsed.additionalEntries) {
+                if (extra > 0.0 && none { kotlin.math.abs(it - extra) < 1e-8 }) {
+                    add(extra)
+                }
+            }
+        }
+        val avgEntry = allEntries.sum() / allEntries.size
+        val pip = forexPipSize(symbol)
+        val decimals = when {
+            pip <= 0.0001 -> 5
+            pip <= 0.01 -> 3
+            else -> 2
+        }
+        val minPos = if (decimals >= 5) 0.0001 else if (decimals == 3) 0.001 else 0.05
+
+        var stopLoss = parsed.stopLoss
+        var defaultSlApplied = parsed.defaultSlApplied
+        var defaultSlNote = parsed.defaultSlNote
+        var expl = parsed.explanation
+
+        if (stopLoss == null) {
+            val usePoints = isForexPointFallbackSymbol(symbol)
+            val delta = if (usePoints) config.defaultSlPoints else config.defaultSlPips * pip
+            val unitText = if (usePoints) "${formatG(config.defaultSlPoints)} pts" else "${formatG(config.defaultSlPips)} pips"
+            val rawSl = if (direction == "BUY") {
+                val cand = avgEntry - delta
+                if (cand <= 0.0) max(minPos, avgEntry * 0.5) else cand
+            } else {
+                avgEntry + delta
+            }
+            var computedSl = roundValue(rawSl, decimals)
+            if (computedSl == computedSl.toLong().toDouble() && decimals <= 2) {
+                computedSl = computedSl.toLong().toDouble()
+            }
+            stopLoss = computedSl
+            defaultSlApplied = true
+            val slDisplay = formatG(computedSl)
+            defaultSlNote = "Default Forex SL $slDisplay ($unitText)"
+            val slTag = "Default Forex SL: $slDisplay ($unitText)"
+            if (slTag !in expl) {
+                expl = (expl.trimEnd('.') + " | $slTag.").trim()
+            }
+        }
+
+        val sl = stopLoss ?: return parsed
+        val validSide = (direction == "BUY" && sl < avgEntry - 1e-9) ||
+            (direction == "SELL" && sl > avgEntry + 1e-9)
+        if (!validSide) {
+            return parsed.copy(
+                stopLoss = stopLoss,
+                defaultSlApplied = defaultSlApplied,
+                defaultSlNote = defaultSlNote,
+                explanation = expl
+            )
+        }
+
+        val risk = kotlin.math.abs(avgEntry - sl)
+        val rawRr1 = if (direction == "BUY") {
+            avgEntry + risk
+        } else {
+            val cand = avgEntry - risk
+            if (cand > 0.0) cand else max(minPos, avgEntry * 0.5)
+        }
+        var rr1Tp = roundValue(rawRr1, decimals)
+        if (rr1Tp == rr1Tp.toLong().toDouble() && decimals <= 2) {
+            rr1Tp = rr1Tp.toLong().toDouble()
+        }
+
+        val furtherTargets = if (direction == "BUY") {
+            parsed.targets.filter { it > rr1Tp + 1e-8 }.distinct().sorted()
+        } else {
+            parsed.targets.filter { it < rr1Tp - 1e-8 }.distinct().sortedDescending()
+        }
+        val finalTargets = listOf(rr1Tp) + furtherTargets
+        val defaultTpApplied = parsed.defaultTpApplied || parsed.targets.isEmpty()
+        val rrTag = "Forex 1:1 RR: TP1=${formatG(rr1Tp)} (risk ${formatG(roundValue(risk, decimals))} from avg ${formatG(roundValue(avgEntry, decimals))})"
+        if (rrTag !in expl) {
+            expl = (expl.trimEnd('.') + " | $rrTag.").trim()
+        }
+        return parsed.copy(
+            stopLoss = stopLoss,
+            targets = finalTargets,
+            defaultSlApplied = defaultSlApplied,
+            defaultTpApplied = defaultTpApplied,
+            defaultSlNote = defaultSlNote,
+            explanation = expl
+        )
+    }
+
+    fun applyPostParseRules(
+        parsed: ParsedSignal,
+        categoryHint: String = "",
+        slRules: Map<String, DefaultSlCategoryRule>? = null,
+        forexRrConfig: ForexRrConfig? = null
+    ): ParsedSignal {
+        if (parsed.status != "parsed") return parsed
+        val cat = normalizeSlCategory(categoryHint.ifBlank { parsed.category }, parsed.symbol, parsed.optionType)
+        if (cat == "FOREX" && forexRrConfig?.enabled == true) {
+            return applyForexOneToOneRule(parsed, categoryHint, forexRrConfig)
+        }
+        if (slRules == null) return parsed
+        var updated = applyDefaultSl(parsed, categoryHint, slRules)
+        updated = applyDefaultTargets(updated, categoryHint, slRules)
+        return updated
     }
 
     private fun cleanPos(v: Double?): Double? = if (v != null && v > 0.0 && !v.isNaN() && !v.isInfinite()) v else null
@@ -70,6 +230,10 @@ object DefaultRulesEngine {
                 candidates += "$sym:${if (isOpt) "OPT" else "FUT"}" to "$sym (${if (isOpt) "Options" else "Futures"})"
             }
             candidates += sym to sym
+            if (cat == "FOREX") {
+                if (sym == "GOLD") candidates += "XAUUSD" to "XAUUSD"
+                if (sym == "SILVER") candidates += "XAGUSD" to "XAGUSD"
+            }
         }
 
         var symEntry: DefaultSlSymbolRule? = null

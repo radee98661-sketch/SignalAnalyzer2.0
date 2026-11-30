@@ -555,4 +555,240 @@ class TeaserToFullSignalTest {
         cursor.close()
         helper.close()
     }
+
+    // 8. Real user Telegram signals: EUL Entry Targets + Stop Target, FIGHT Stop-Loss + Account Usage, MOONEDGE 3-entry, quick-TP teaser
+    @Test
+    fun `parses and links all real user Telegram crypto teaser and full setup pairs accurately`() = runBlocking {
+        val base = Instant.now().minus(10, ChronoUnit.MINUTES).truncatedTo(ChronoUnit.SECONDS)
+
+        // Pair 1: #1317 ("Long eul now 20X") + #1318 (multi-line Entry Targets + Take-Profit Targets + Stop Target + Trailing)
+        val eulTeaser = "Long eul now 20X"
+        val eulFull = """
+            ⚡️⚡️ #EUL/USDT️️️️⚡️️⚡️
+            SIGNAL Type: Regular (LONG) 🔼📈
+            Leverage: Cross (20X) 
+            Amount: 1% ⚠️
+
+            Entry Targets:
+
+            1) ➡️  1.3630
+
+            2) ➡️  1.3130
+
+            Take-Profit Targets:
+
+            1) 🔼 1.41
+
+            2) 🔼 1.47
+
+            3) 🔼 1.60
+
+            Stop Target:
+
+            1) ⛔️ 1.26
+
+            Trailing Configuration:
+            Stop: Breakeven -
+              Trigger: Target (1)
+
+            NO REACTS 🔥
+        """.trimIndent()
+
+        val pEulTeaser = SignalParser.parseSignal(eulTeaser, category = "Crypto")
+        assertEquals("waiting_setup", pEulTeaser.status)
+        assertEquals("EULUSDT", pEulTeaser.symbol)
+        assertEquals("BUY", pEulTeaser.direction)
+        assertNull(pEulTeaser.entryPrice)
+
+        val pEulFull = SignalParser.parseSignal(eulFull, category = "Crypto")
+        assertEquals("parsed", pEulFull.status)
+        assertEquals("EULUSDT", pEulFull.symbol)
+        assertEquals("BUY", pEulFull.direction)
+        assertEquals("limit", pEulFull.entryMode)
+        assertEquals(1.363, pEulFull.entryPrice!!, 1e-8)
+        assertEquals(listOf(1.313), pEulFull.additionalEntries)
+        assertEquals(1.26, pEulFull.stopLoss!!, 1e-8)
+        assertEquals(listOf(1.41, 1.47, 1.6), pEulFull.targets)
+
+        ingestion.ingest(makeRow("Crypto", "ChanEul", eulTeaser, base, "real-1317"))
+        ingestion.ingest(makeRow("Crypto", "ChanEul", eulFull, base.plus(2, ChronoUnit.MINUTES), "real-1318"))
+
+        val eulLinked = repo.getSignals(notificationFilter = "primary").first { it.row.symbol == "EULUSDT" }
+        assertEquals(base.toString(), eulLinked.row.referenceSignalTime)
+        assertNull(eulLinked.row.referenceEntryPrice)
+        assertEquals(1.363, eulLinked.row.entryPrice!!, 1e-8)
+        assertEquals(listOf(1.313), eulLinked.additionalEntries)
+        assertEquals(1.26, eulLinked.row.stopLoss!!, 1e-8)
+        assertEquals(listOf(1.41, 1.47, 1.6), eulLinked.targets)
+
+        // Pair 2: #1336 ("Fight long 0.01495 20x") + #1313 (Entrys + Stop-Loss + Account Usage 1-2%)
+        val fightTeaser1 = "Fight long 0.01495 20x"
+        val fightFull1 = """
+            ✨ Project Type :- SCALP 🌟
+
+            🌈PAIR:- #FIGHT/USDT
+            ⚡️ Direction : LONG
+            ⚙️ Leverage: Cross 20X TO 50X
+
+            🎯 Entrys : 0.01495
+
+            🏆 Targets:
+
+            🥇 0.01535
+            🥈 0.01600
+            🥉 0.01650
+
+            🚫 Stop-Loss: 0.01400
+
+            🛡Account Usage:- 1 - 2%
+            (According To your Risk Setting) 
+
+
+            Published By - @cryptohunter7717
+        """.trimIndent()
+
+        val pFight1 = SignalParser.parseSignal(fightFull1, category = "Crypto")
+        assertEquals("parsed", pFight1.status)
+        assertEquals("FIGHTUSDT", pFight1.symbol)
+        assertEquals("BUY", pFight1.direction)
+        assertEquals(0.01495, pFight1.entryPrice!!, 1e-8)
+        assertEquals(0.014, pFight1.stopLoss!!, 1e-8)
+        assertEquals(listOf(0.01535, 0.016, 0.0165), pFight1.targets)
+
+        ingestion.ingest(makeRow("Crypto", "ChanHunter", fightTeaser1, base, "real-1336"))
+        ingestion.ingest(makeRow("Crypto", "ChanHunter", fightFull1, base.plus(2, ChronoUnit.MINUTES), "real-1313"))
+
+        val hunterFull = repo.getSignals(notificationFilter = "primary").first { it.row.channel == "ChanHunter" }
+        assertEquals(base.toString(), hunterFull.row.referenceSignalTime)
+        assertEquals(0.01495, hunterFull.row.referenceEntryPrice!!, 1e-8)
+        assertEquals(0.01495, hunterFull.row.entryPrice!!, 1e-8)
+        assertTrue(hunterFull.additionalEntries.isEmpty())
+        assertEquals(0.014, hunterFull.row.stopLoss!!, 1e-8)
+        assertEquals(listOf(0.01535, 0.016, 0.0165), hunterFull.targets)
+
+        // Pair 3: #1309 ("Short fight 0.0146") + #1310 (MOONEDGE 2-entry range -> 3 merged entries)
+        val fightTeaser2 = "Short fight 0.0146"
+        val fightFull2 = """
+            🚀 #MOONEDGE | TRADE SETUP 🚀
+
+            ⭐ #FIGHT/USDT —SHORT
+
+            💵 ENTRY: 0.014800-0.015200
+
+            ⚙️ LEVERAGE: Cross 25x–50x
+
+            🎯 TARGETS:
+            🎯TP1 — 0.014500
+            🎯TP2 —0.013900
+            🎯TP3 —0.012800
+
+            🛑 STOP LOSS :0.015600
+
+            💼 POSITION SIZE: 3%–5% of your portfolio
+
+            📌 Follow the setup and manage your risk wisely.
+            #dyor
+        """.trimIndent()
+
+        ingestion.ingest(makeRow("Crypto", "ChanMoon", fightTeaser2, base, "real-1309"))
+        ingestion.ingest(makeRow("Crypto", "ChanMoon", fightFull2, base.plus(2, ChronoUnit.MINUTES), "real-1310"))
+
+        val moonFull = repo.getSignals(notificationFilter = "primary").first { it.row.channel == "ChanMoon" }
+        assertEquals(base.toString(), moonFull.row.referenceSignalTime)
+        assertEquals(0.0146, moonFull.row.referenceEntryPrice!!, 1e-8)
+        assertEquals(0.0146, moonFull.row.entryPrice!!, 1e-8)
+        assertEquals(listOf(0.0148, 0.0152), moonFull.additionalEntries)
+        assertEquals(0.0156, moonFull.row.stopLoss!!, 1e-8)
+        assertEquals(listOf(0.0145, 0.0139, 0.0128), moonFull.targets)
+
+        // Pair 4: #1256 ("Long #FIGHT 🤑\nTp 0.0137💎") + #1260 (Liam full setup)
+        val quickTpTeaser = "Long #FIGHT 🤑\nTp 0.0137💎"
+        val liamFull = """
+            Coin #FIGHT/USDT
+
+            Position: LONG 
+
+            Leverage:  Cross 20×
+
+            Entries:  0.0117 - 0.0107
+
+            Targets: 🎯 0.0127, 0.0140, 0.0158
+
+            Stop Loss: 0.0097
+
+            📌 Published by @Liam_Ricardo1
+        """.trimIndent()
+
+        val pQuickTp = SignalParser.parseSignal(quickTpTeaser, category = "Crypto")
+        assertEquals("waiting_setup", pQuickTp.status)
+        assertEquals("teaser_waiting", pQuickTp.entryMode)
+        assertEquals("FIGHTUSDT", pQuickTp.symbol)
+        assertEquals("BUY", pQuickTp.direction)
+        assertNull(pQuickTp.entryPrice)
+
+        ingestion.ingest(makeRow("Crypto", "ChanLiam", quickTpTeaser, base, "real-1256"))
+        ingestion.ingest(makeRow("Crypto", "ChanLiam", liamFull, base.plus(2, ChronoUnit.MINUTES), "real-1260"))
+
+        val liamPrimary = repo.getSignals(notificationFilter = "primary").filter { it.row.channel == "ChanLiam" }
+        assertEquals(1, liamPrimary.size)
+        val liamSig = liamPrimary.first()
+        assertEquals(base.toString(), liamSig.row.referenceSignalTime)
+        assertNull(liamSig.row.referenceEntryPrice)
+        assertEquals(0.0107, liamSig.row.entryPrice!!, 1e-8)
+        assertEquals(listOf(0.0117), liamSig.additionalEntries)
+        assertEquals(0.0097, liamSig.row.stopLoss!!, 1e-8)
+        assertEquals(listOf(0.0127, 0.014, 0.0158), liamSig.targets)
+
+        // All 4 teasers are cleanly archived as linked references
+        val refs = repo.getSignals(notificationFilter = "references")
+        assertEquals(4, refs.size)
+        assertTrue(refs.all { it.row.parsingStatus == "teaser_linked" })
+    }
+
+    // 9. Re-parsing existing legacy unlinked teaser + full rows links them cleanly regardless of order
+    @Test
+    fun `reparseSignal links legacy unlinked teaser and full setup and clears stale teaser schedule`() = runBlocking {
+        val base = Instant.now().minus(10, ChronoUnit.MINUTES).truncatedTo(ChronoUnit.SECONDS)
+        // Simulate legacy state where both rows exist unlinked (e.g. imported before teaser update)
+        val (rawTeaserId, _) = ingestion.ingest(makeRow("Crypto", "LegacyChan", "Short fight 0.0146", base, "leg-1"))
+        val (rawFullId, _) = ingestion.ingest(
+            makeRow(
+                "Crypto",
+                "LegacyChan",
+                "FIGHTUSDT SHORT\nEntry: 0.0148 - 0.0152\nSL: 0.0156\nTP1: 0.0145",
+                base.plus(3, ChronoUnit.MINUTES),
+                "leg-2"
+            )
+        )
+        val teaserSigId = db.coreDao().getSignalsByRawId(rawTeaserId!!).single().id
+        val fullSigId = db.coreDao().getSignalsByRawId(rawFullId!!).single().id
+
+        // Reset both rows to unlinked legacy state (teaser as needs_review, full without reference link)
+        val nowIso = TimeUtils.utcNowIso()
+        db.coreDao().clearFalseSignalUpdate(rawTeaserId)
+        db.coreDao().updateSignalParsedFields(
+            id = teaserSigId, symbol = null, direction = "SELL", entryPrice = null, additionalEntries = "[]",
+            stopLoss = null, targets = "[]", optionType = null, strikePrice = null, expiryDate = null,
+            entryMode = "limit", parsingStatus = "needs_review", parsingConfidence = 0.4,
+            manualReviewStatus = "required", parsingExplanation = "Legacy unparsed", updatedAt = nowIso
+        )
+        db.coreDao().updateSignalReferenceLink(
+            id = fullSigId, entryPrice = 0.0148, additionalEntries = "[0.0152]", entryMode = "limit",
+            referenceRawNotificationId = null, referenceSignalTime = null, referenceEntryPrice = null,
+            parsingExplanation = "Legacy full", updatedAt = nowIso
+        )
+
+        // Re-parsing ONLY the teaser links forward automatically into the already-parsed full signal!
+        val reparsed = repo.reparseSignal(teaserSigId)
+        assertNotNull(reparsed)
+        assertEquals("teaser_linked", reparsed!!.status)
+
+        val fullAfter = repo.getSignals(notificationFilter = "primary").single { it.row.id == fullSigId }
+        assertEquals(base.toString(), fullAfter.row.referenceSignalTime)
+        assertEquals(0.0146, fullAfter.row.referenceEntryPrice!!, 1e-8)
+        assertEquals(0.0146, fullAfter.row.entryPrice!!, 1e-8)
+        assertEquals(listOf(0.0148, 0.0152), fullAfter.additionalEntries)
+        assertNull(db.verificationDao().getScheduleForSignal(teaserSigId))
+    }
 }
+

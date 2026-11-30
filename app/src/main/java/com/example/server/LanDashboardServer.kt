@@ -775,7 +775,8 @@ class LanDashboardServer(
             val message = body.optString("message", "")
             val category = body.optString("category", "")
             val rules = repository.getDefaultSlRules()
-            val items = SignalParser.parseSignals(message, category, slRules = rules)
+            val forexRrConfig = DefaultRulesEngine.resolveForexRrConfig(repository.getSettings())
+            val items = SignalParser.parseSignals(message, category, slRules = rules, forexRrConfig = forexRrConfig)
             val primaryObj = JsonUtils.parsedSignalToJsonObject(items.first())
             val allSignalsJson = JSONArray(items.map { JsonUtils.parsedSignalToJsonObject(it) })
             primaryObj.put("signals", allSignalsJson)
@@ -822,8 +823,13 @@ class LanDashboardServer(
             val body = call.readJsonBody() ?: return call.respondJsonError(HttpStatusCode.BadRequest, "Invalid JSON body.")
             val rawRules = body.optJSONObject("rules") ?: body
             val parsed = DefaultRulesEngine.rulesFromJson(rawRules.toString())
-            repository.saveDefaultSlRules(parsed)
-            call.respondJson(JSONObject().put("ok", true).put("status", "saved"))
+            val recalculated = repository.saveDefaultSlRules(parsed)
+            call.respondJson(
+                JSONObject()
+                    .put("ok", true)
+                    .put("status", "saved")
+                    .put("recalculated_trades", recalculated)
+            )
         }
         put("/default-sl") { handleSaveDefaultSl(call) }
         post("/default-sl") { handleSaveDefaultSl(call) }
@@ -1296,6 +1302,8 @@ class LanDashboardServer(
                 val label = when {
                     sk.endsWith(":OPT") -> "${sk.removeSuffix(":OPT")} (Options CE/PE)"
                     sk.endsWith(":FUT") -> "${sk.removeSuffix(":FUT")} (Futures)"
+                    sk == "XAUUSD" -> "XAUUSD (Gold)"
+                    sk == "XAGUSD" -> "XAGUSD (Silver)"
                     else -> sk
                 }
                 val hint = if (m.unit == "pips") "pip=${DefaultRulesEngine.forexPipSize(sk)}" else m.unit

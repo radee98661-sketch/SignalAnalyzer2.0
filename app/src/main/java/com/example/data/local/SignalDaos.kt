@@ -398,6 +398,55 @@ interface CoreDao {
         excludeRawId: Long
     ): List<SignalJoinedRow>
 
+    @Query(
+        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, r.category, r.title, r.message, " +
+            "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
+            "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
+            "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
+            "tr.entry_hit_at, tr.target_hit_at, tr.stop_loss_hit_at, tr.events_json, tr.detail AS trade_detail, " +
+            "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
+            "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
+            "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json " +
+            "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
+            "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
+            "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
+            "WHERE COALESCE(r.channel, '') = :channel " +
+            "AND LOWER(COALESCE(r.category, '')) IN (:categoryAliases) " +
+            "AND UPPER(COALESCE(s.symbol, '')) = UPPER(:symbol) " +
+            "AND UPPER(COALESCE(s.direction, '')) = UPPER(:direction) " +
+            "AND s.parsing_status IN ('parsed', 'manually_corrected') " +
+            "AND s.reference_raw_notification_id IS NULL " +
+            "AND r.is_duplicate = 0 " +
+            "AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%') " +
+            "AND r.id <> :excludeRawId " +
+            "ORDER BY COALESCE(r.notification_time, r.received_at) ASC, s.id ASC LIMIT 10"
+    )
+    suspend fun findUnlinkedFullSignalsForChannel(
+        channel: String,
+        categoryAliases: List<String>,
+        symbol: String,
+        direction: String,
+        excludeRawId: Long
+    ): List<SignalJoinedRow>
+
+    @Query(
+        "UPDATE signals SET entry_price = :entryPrice, additional_entries = :additionalEntries, entry_mode = :entryMode, " +
+            "reference_raw_notification_id = :referenceRawNotificationId, reference_signal_time = :referenceSignalTime, " +
+            "reference_entry_price = :referenceEntryPrice, parsing_explanation = :parsingExplanation, updated_at = :updatedAt " +
+            "WHERE id = :id"
+    )
+    suspend fun updateSignalReferenceLink(
+        id: Long,
+        entryPrice: Double?,
+        additionalEntries: String,
+        entryMode: String,
+        referenceRawNotificationId: Long?,
+        referenceSignalTime: String?,
+        referenceEntryPrice: Double?,
+        parsingExplanation: String?,
+        updatedAt: String
+    )
+
     @Query("DELETE FROM signals WHERE id = :id")
     suspend fun deleteSignalById(id: Long): Int
 
@@ -913,6 +962,29 @@ interface VerificationDao {
         maxTpHit: Int,
         allTargetsHit: Int,
         closedBySlAfterTp: Int,
+        tp1PnlAmount: Double,
+        tp2PnlAmount: Double,
+        tp3PnlAmount: Double,
+        highestTpPnlAmount: Double,
+        slPnlAmount: Double,
+        tpLevelsJson: String,
+        updatedAt: String
+    )
+
+    @Query("SELECT * FROM trade_results")
+    suspend fun getAllTradeResults(): List<TradeResultEntity>
+
+    @Query(
+        "UPDATE trade_results SET pnl_amount = :pnlAmount, pnl_currency = :pnlCurrency, legs_json = :legsJson, " +
+            "tp1_pnl_amount = :tp1PnlAmount, tp2_pnl_amount = :tp2PnlAmount, tp3_pnl_amount = :tp3PnlAmount, " +
+            "highest_tp_pnl_amount = :highestTpPnlAmount, sl_pnl_amount = :slPnlAmount, tp_levels_json = :tpLevelsJson, " +
+            "updated_at = :updatedAt WHERE signal_id = :signalId"
+    )
+    suspend fun updateTradeResultSizingPnl(
+        signalId: Long,
+        pnlAmount: Double,
+        pnlCurrency: String,
+        legsJson: String,
         tp1PnlAmount: Double,
         tp2PnlAmount: Double,
         tp3PnlAmount: Double,

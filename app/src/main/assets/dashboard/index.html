@@ -537,6 +537,9 @@
         <label>Missing-candle retry (minutes)<input name="verification_retry_minutes" type="number" min="1" value="15"></label>
         <label>Default timeframe<input name="default_timeframe"></label>
         <label>Entry tolerance<input name="entry_tolerance" type="number" step="any"></label>
+        <label>Forex 1:1 RR TP rule<select name="forex_rr_1to1_enabled"><option value="true">Enabled</option><option value="false">Disabled</option></select></label>
+        <label>Forex no-SL fallback: Gold/Indices (points)<input name="forex_default_sl_points" type="number" min="0.5" max="5000" step="any" value="10"></label>
+        <label>Forex no-SL fallback: FX pairs (pips)<input name="forex_default_sl_pips" type="number" min="1" max="10000" step="any" value="100"></label>
         <button class="primary">Save settings</button>
       </form>
     </article>

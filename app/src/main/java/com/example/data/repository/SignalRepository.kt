@@ -205,6 +205,17 @@ class SignalRepository(
             normalized["verification_expiry_days"] = safeDays.toString()
             normalized["verification_expiry_hours"] = (safeDays * 24L).toString()
         }
+        values["forex_rr_1to1_enabled"]?.let { rawEnabled ->
+            normalized["forex_rr_1to1_enabled"] = rawEnabled.trim().equals("true", ignoreCase = true).toString()
+        }
+        values["forex_default_sl_points"]?.let { rawPts ->
+            val safePts = rawPts.trim().toDoubleOrNull()?.coerceIn(0.5, 5000.0) ?: DefaultRulesEngine.DEFAULT_FOREX_SL_POINTS
+            normalized["forex_default_sl_points"] = DefaultRulesEngine.formatG(safePts)
+        }
+        values["forex_default_sl_pips"]?.let { rawPips ->
+            val safePips = rawPips.trim().toDoubleOrNull()?.coerceIn(1.0, 10000.0) ?: DefaultRulesEngine.DEFAULT_FOREX_SL_PIPS
+            normalized["forex_default_sl_pips"] = DefaultRulesEngine.formatG(safePips)
+        }
         for ((k, v) in normalized) {
             core.upsertSetting(ApplicationSettingEntity(k, v, now))
         }
@@ -244,15 +255,25 @@ class SignalRepository(
         return sorted
     }
 
-    suspend fun saveDefaultSlRules(rules: Map<String, DefaultSlCategoryRule>) {
+    suspend fun saveDefaultSlRules(rules: Map<String, DefaultSlCategoryRule>): Int {
         val now = TimeUtils.utcNowIso()
         db.coreDao().upsertSetting(ApplicationSettingEntity("default_sl_rules", DefaultRulesEngine.rulesToJson(rules), now))
-        db.coreDao().insertSystemLog(SystemLogEntity(createdAt = now, severity = "INFO", source = "settings", message = "Updated Default SL, TP1-TP3, and Lot/Dollar sizing rules"))
-        eventBus.emit(AppEvent("signal.changed", null, "rules_updated", null, now))
+        val recalculated = verificationService.recalculateAllTradeResultsPnl(rules)
+        db.coreDao().insertSystemLog(
+            SystemLogEntity(
+                createdAt = now,
+                severity = "INFO",
+                source = "settings",
+                message = "Updated Default SL, TP1-TP3, and Lot/Dollar sizing rules (recalculated $recalculated verified trades)"
+            )
+        )
+        eventBus.emit(AppEvent("signal.changed", null, "rules_updated", "recalculated=$recalculated", now))
+        return recalculated
     }
 
     suspend fun applyDefaultRulesToMissing(): Pair<Int, Int> {
         val rules = getDefaultSlRules()
+        val forexRrConfig = DefaultRulesEngine.resolveForexRrConfig(getSettings())
         val candidates = db.coreDao().getSignalsMissingDefaults()
         var updated = 0
         val now = TimeUtils.utcNowIso()
@@ -270,10 +291,10 @@ class SignalRepository(
                     stopLoss = origSl,
                     targets = origTargets,
                     optionType = row.optionType,
+                    status = row.parsingStatus.ifBlank { "parsed" },
                     explanation = row.parsingExplanation.orEmpty()
                 )
-                item = DefaultRulesEngine.applyDefaultSl(item, row.category.orEmpty(), rules)
-                item = DefaultRulesEngine.applyDefaultTargets(item, row.category.orEmpty(), rules)
+                item = DefaultRulesEngine.applyPostParseRules(item, row.category.orEmpty(), rules, forexRrConfig)
                 if (item.stopLoss != origSl || item.targets != origTargets) {
                     core.updateSignalDefaults(
                         id = row.id,
@@ -1046,7 +1067,7 @@ class SignalRepository(
         val joined = db.coreDao().getSignalJoinedById(signalId) ?: return null
         val rules = getDefaultSlRules()
         val rawCat = joined.category.orEmpty()
-        var items = SignalParser.parseSignals(joined.message.orEmpty(), rawCat, slRules = rules)
+        var items = SignalParser.parseSignals(joined.message.orEmpty(), rawCat, slRules = null, forexRrConfig = null)
         val sigDt = TimeUtils.notificationInstant(joined.notificationTime, joined.receivedAt)
         val isDup = joined.isDuplicate == 1
         val now = TimeUtils.utcNowIso()
@@ -1068,22 +1089,86 @@ class SignalRepository(
                         if (it.symbol.isNullOrBlank() && !it.direction.isNullOrBlank() &&
                             (it.entryPrice != null || it.entryMode == "market_now")
                         ) {
-                            var upd = it.copy(
+                            it.copy(
                                 symbol = recentFx,
                                 status = "parsed",
                                 review = "not_required",
                                 confidence = 0.85,
                                 explanation = it.explanation.trimEnd('.') + " | Inherited symbol $recentFx from recent channel message."
                             )
-                            upd = DefaultRulesEngine.applyDefaultSl(upd, rawCat, rules)
-                            upd = DefaultRulesEngine.applyDefaultTargets(upd, rawCat, rules)
-                            upd
                         } else it
                     }
                 }
             }
 
-            val firstItem = items.first()
+            var firstItem = items.first()
+            val settings = core.getAllSettings().associate { it.key to it.value }
+            val forexRrConfig = DefaultRulesEngine.resolveForexRrConfig(settings)
+            val teaserWindowMinutes = (settings["teaser_link_window_minutes"]?.toLongOrNull()
+                ?: SignalIngestionService.DEFAULT_TEASER_LINK_WINDOW_MINUTES).coerceAtLeast(1L)
+            val teaserAliases = SignalIngestionService.teaserCategoryAliases(rawCat)
+            val isTeaserCat = SignalIngestionService.isTeaserSupportedCategory(rawCat)
+
+            // If this full signal already had a linked teaser reference, preserve and re-merge its reference entry
+            var linkedRefRawId = joined.referenceRawNotificationId
+            var linkedRefTimeIso = joined.referenceSignalTime
+            var linkedRefEntry = joined.referenceEntryPrice
+            var newlyLinkedTeaser: SignalJoinedRow? = null
+
+            if (!isDup && isTeaserCat && teaserAliases.isNotEmpty() &&
+                firstItem.status == "parsed" && !firstItem.symbol.isNullOrBlank() && firstItem.direction in setOf("BUY", "SELL")
+            ) {
+                if (linkedRefRawId != null) {
+                    val (mergedEntry, mergedAdditional) = SignalIngestionService.mergeTeaserAndFullEntries(
+                        teaserEntry = linkedRefEntry,
+                        fullPrimary = firstItem.entryPrice,
+                        fullAdditional = firstItem.additionalEntries
+                    )
+                    val resolvedMode = if (firstItem.entryPrice == null && linkedRefEntry != null) "limit" else firstItem.entryMode
+                    firstItem = firstItem.copy(
+                        entryPrice = mergedEntry ?: firstItem.entryPrice,
+                        additionalEntries = mergedAdditional,
+                        entryMode = resolvedMode
+                    )
+                } else {
+                    val teaserCandidates = core.findUnlinkedTeaserSignalsForChannel(
+                        channel = joined.channel.orEmpty(),
+                        categoryAliases = teaserAliases,
+                        symbol = firstItem.symbol!!,
+                        direction = firstItem.direction!!,
+                        excludeRawId = joined.rawNotificationId
+                    )
+                    val matched = teaserCandidates.firstOrNull { cand ->
+                        val candTime = TimeUtils.notificationInstant(cand.notificationTime, cand.receivedAt)
+                        val deltaSec = Duration.between(candTime, sigDt).seconds
+                        deltaSec in 0L..(teaserWindowMinutes * 60L)
+                    }
+                    if (matched != null) {
+                        newlyLinkedTeaser = matched
+                        linkedRefRawId = matched.rawNotificationId
+                        linkedRefTimeIso = TimeUtils.notificationInstant(matched.notificationTime, matched.receivedAt).toString()
+                        linkedRefEntry = matched.entryPrice
+                        val (mergedEntry, mergedAdditional) = SignalIngestionService.mergeTeaserAndFullEntries(
+                            teaserEntry = matched.entryPrice,
+                            fullPrimary = firstItem.entryPrice,
+                            fullAdditional = firstItem.additionalEntries
+                        )
+                        val resolvedMode = if (firstItem.entryPrice == null && matched.entryPrice != null) "limit" else firstItem.entryMode
+                        val refPriceSuffix = matched.entryPrice?.let { " @ ${DefaultRulesEngine.formatG(it)}" } ?: ""
+                        val linkNote = "Linked teaser #${matched.id} ($linkedRefTimeIso$refPriceSuffix)"
+                        firstItem = firstItem.copy(
+                            entryPrice = mergedEntry ?: firstItem.entryPrice,
+                            additionalEntries = mergedAdditional,
+                            entryMode = resolvedMode,
+                            explanation = (firstItem.explanation.trimEnd('.') + " | $linkNote.").trim()
+                        )
+                    }
+                }
+            }
+
+            // Apply default SL/TP or Forex 1:1 RR ONCE after symbol inheritance & teaser entry merge
+            firstItem = DefaultRulesEngine.applyPostParseRules(firstItem, rawCat, rules, forexRrConfig)
+
             core.updateSignalParsedFields(
                 id = signalId,
                 symbol = firstItem.symbol,
@@ -1102,6 +1187,119 @@ class SignalRepository(
                 parsingExplanation = firstItem.explanation,
                 updatedAt = now
             )
+
+            if (newlyLinkedTeaser != null) {
+                core.updateSignalReferenceLink(
+                    id = signalId,
+                    entryPrice = firstItem.entryPrice,
+                    additionalEntries = JsonUtils.doubleListToJson(firstItem.additionalEntries),
+                    entryMode = firstItem.entryMode.ifBlank { "limit" },
+                    referenceRawNotificationId = linkedRefRawId,
+                    referenceSignalTime = linkedRefTimeIso,
+                    referenceEntryPrice = linkedRefEntry,
+                    parsingExplanation = firstItem.explanation,
+                    updatedAt = now
+                )
+                if (joined.duplicateReason?.startsWith("signal_update:") == true) {
+                    core.clearFalseSignalUpdate(joined.rawNotificationId)
+                }
+                val teaserGroup = "teaser-${newlyLinkedTeaser.rawNotificationId}-${java.util.UUID.randomUUID().toString().replace("-", "").take(8)}"
+                val teaserReason = "${SignalIngestionService.TEASER_REFERENCE_PREFIX}linked to signal #$signalId"
+                core.markRawTeaserReference(newlyLinkedTeaser.rawNotificationId, teaserGroup, teaserReason)
+                val archivedExpl = (newlyLinkedTeaser.parsingExplanation.orEmpty().trimEnd('.') +
+                    " | Linked into signal #$signalId.").trim()
+                core.updateSignalTeaserLinked(newlyLinkedTeaser.id, archivedExpl, now)
+                verDao.deleteScheduleForSignal(newlyLinkedTeaser.id)
+            } else if (firstItem.status == "waiting_setup") {
+                // Waiting teasers must never remain scheduled for auto-verification
+                verDao.deleteScheduleForSignal(signalId)
+                // If an unlinked matching full setup already exists right after this teaser, link forward now
+                if (!isDup && isTeaserCat && teaserAliases.isNotEmpty() &&
+                    !firstItem.symbol.isNullOrBlank() && firstItem.direction in setOf("BUY", "SELL")
+                ) {
+                    val fullCandidates = core.findUnlinkedFullSignalsForChannel(
+                        channel = joined.channel.orEmpty(),
+                        categoryAliases = teaserAliases,
+                        symbol = firstItem.symbol!!,
+                        direction = firstItem.direction!!,
+                        excludeRawId = joined.rawNotificationId
+                    )
+                    val matchedFull = fullCandidates.firstOrNull { cand ->
+                        val candTime = TimeUtils.notificationInstant(cand.notificationTime, cand.receivedAt)
+                        val deltaSec = Duration.between(sigDt, candTime).seconds
+                        deltaSec in 0L..(teaserWindowMinutes * 60L)
+                    }
+                    if (matchedFull != null) {
+                        val refTimeIso = sigDt.toString()
+                        val fullAdditional = JsonUtils.jsonToDoubleList(matchedFull.additionalEntries)
+                        val (mergedEntry, mergedAdditional) = SignalIngestionService.mergeTeaserAndFullEntries(
+                            teaserEntry = firstItem.entryPrice,
+                            fullPrimary = matchedFull.entryPrice,
+                            fullAdditional = fullAdditional
+                        )
+                        val resolvedMode = if (matchedFull.entryPrice == null && firstItem.entryPrice != null) {
+                            "limit"
+                        } else {
+                            matchedFull.entryMode.ifBlank { "limit" }
+                        }
+                        val refPriceSuffix = firstItem.entryPrice?.let { " @ ${DefaultRulesEngine.formatG(it)}" } ?: ""
+                        var fullExpl = (matchedFull.parsingExplanation.orEmpty().trimEnd('.') +
+                            " | Linked teaser #$signalId ($refTimeIso$refPriceSuffix).").trim()
+                        // If Forex 1:1 RR is active and teaser supplied an entry price, recompute 1:1 SL/TP from raw full message + merged avg entry
+                        val fullCat = matchedFull.category.orEmpty()
+                        if (forexRrConfig.enabled &&
+                            firstItem.entryPrice != null &&
+                            DefaultRulesEngine.normalizeSlCategory(fullCat, matchedFull.symbol, matchedFull.optionType) == "FOREX"
+                        ) {
+                            val rawFullParsed = SignalParser.parseSignal(
+                                matchedFull.message.orEmpty(),
+                                fullCat,
+                                slRules = null,
+                                forexRrConfig = null
+                            ).copy(
+                                symbol = matchedFull.symbol,
+                                direction = matchedFull.direction,
+                                entryPrice = mergedEntry ?: matchedFull.entryPrice,
+                                additionalEntries = mergedAdditional,
+                                entryMode = resolvedMode,
+                                status = "parsed"
+                            )
+                            val rrUpdated = DefaultRulesEngine.applyForexOneToOneRule(rawFullParsed, fullCat, forexRrConfig)
+                            fullExpl = (rrUpdated.explanation.trimEnd('.') +
+                                " | Linked teaser #$signalId ($refTimeIso$refPriceSuffix).").trim()
+                            core.updateSignalDefaults(
+                                id = matchedFull.id,
+                                stopLoss = rrUpdated.stopLoss,
+                                targets = JsonUtils.doubleListToJson(rrUpdated.targets),
+                                explanation = fullExpl,
+                                updatedAt = now
+                            )
+                        }
+                        core.updateSignalReferenceLink(
+                            id = matchedFull.id,
+                            entryPrice = mergedEntry ?: matchedFull.entryPrice,
+                            additionalEntries = JsonUtils.doubleListToJson(mergedAdditional),
+                            entryMode = resolvedMode,
+                            referenceRawNotificationId = joined.rawNotificationId,
+                            referenceSignalTime = refTimeIso,
+                            referenceEntryPrice = firstItem.entryPrice,
+                            parsingExplanation = fullExpl,
+                            updatedAt = now
+                        )
+                        if (matchedFull.duplicateReason?.startsWith("signal_update:") == true) {
+                            core.clearFalseSignalUpdate(matchedFull.rawNotificationId)
+                        }
+                        val teaserGroup = "teaser-${joined.rawNotificationId}-${java.util.UUID.randomUUID().toString().replace("-", "").take(8)}"
+                        val teaserReason = "${SignalIngestionService.TEASER_REFERENCE_PREFIX}linked to signal #${matchedFull.id}"
+                        core.markRawTeaserReference(joined.rawNotificationId, teaserGroup, teaserReason)
+                        val archivedExpl = (firstItem.explanation.trimEnd('.') +
+                            " | Linked into signal #${matchedFull.id}.").trim()
+                        core.updateSignalTeaserLinked(signalId, archivedExpl, now)
+                        firstItem = firstItem.copy(status = "teaser_linked", explanation = archivedExpl)
+                    }
+                }
+            }
+
             core.insertParsingRun(
                 ParsingRunEntity(
                     signalId = signalId,
@@ -1113,7 +1311,9 @@ class SignalRepository(
                     snapshotJson = JsonUtils.parsedSignalToJsonObject(firstItem).toString()
                 )
             )
-            ensureScheduleForSignal(core, verDao, signalId, sigDt, firstItem, isDup, now)
+            if (firstItem.status != "waiting_setup" && firstItem.status != "teaser_linked") {
+                ensureScheduleForSignal(core, verDao, signalId, sigDt, firstItem, isDup, now)
+            }
 
             val siblings = core.getSiblingSignals(joined.rawNotificationId, signalId)
             val extraItems = items.drop(1)

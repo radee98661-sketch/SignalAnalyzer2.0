@@ -449,6 +449,9 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
     var teaserLinkWindow by remember { mutableStateOf("15") }
     var tolerance by remember { mutableStateOf("0") }
     var autoVerify by remember { mutableStateOf(true) }
+    var forexRrEnabled by remember { mutableStateOf(true) }
+    var forexDefaultSlPoints by remember { mutableStateOf("10") }
+    var forexDefaultSlPips by remember { mutableStateOf("100") }
 
     LaunchedEffect(settings) {
         initialWait = settings["verification_initial_wait_minutes"] ?: "15"
@@ -461,6 +464,9 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
         teaserLinkWindow = settings["teaser_link_window_minutes"] ?: "15"
         tolerance = settings["entry_tolerance"] ?: "0"
         autoVerify = (settings["automatic_verification_enabled"] ?: "true").equals("true", ignoreCase = true)
+        forexRrEnabled = (settings["forex_rr_1to1_enabled"] ?: "true").equals("true", ignoreCase = true)
+        forexDefaultSlPoints = settings["forex_default_sl_points"] ?: "10"
+        forexDefaultSlPips = settings["forex_default_sl_pips"] ?: "100"
     }
 
     LazyColumn(
@@ -516,10 +522,53 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
                     Text("Automatic Self-Monitoring Enabled", style = MaterialTheme.typography.bodyMedium)
                     Switch(checked = autoVerify, onCheckedChange = { autoVerify = it })
                 }
+
+                HorizontalDivider(color = NavyBorder)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Forex 1:1 RR TP Rule", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Sets 1:1 from avg entry to SL as TP1, keeps only TPs beyond 1:1, and applies fallback SL when missing.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = forexRrEnabled,
+                        onCheckedChange = { forexRrEnabled = it },
+                        modifier = Modifier.testTag("settings_forex_rr_1to1_enabled")
+                    )
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = forexDefaultSlPoints,
+                        onValueChange = { forexDefaultSlPoints = it },
+                        label = { Text("Gold/Index SL (pts)") },
+                        enabled = forexRrEnabled,
+                        modifier = Modifier.weight(1f).testTag("settings_forex_default_sl_points"),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = forexDefaultSlPips,
+                        onValueChange = { forexDefaultSlPips = it },
+                        label = { Text("FX Default SL (pips)") },
+                        enabled = forexRrEnabled,
+                        modifier = Modifier.weight(1f).testTag("settings_forex_default_sl_pips"),
+                        singleLine = true
+                    )
+                }
+
                 Button(
                     onClick = {
                         val safeDays = monitorDays.trim().toLongOrNull()?.coerceIn(1L, 30L) ?: 2L
                         val safeTeaserWindow = teaserLinkWindow.trim().toLongOrNull()?.coerceIn(1L, 180L) ?: 15L
+                        val safeFxPts = forexDefaultSlPoints.trim().toDoubleOrNull()?.coerceIn(0.5, 5000.0) ?: 10.0
+                        val safeFxPips = forexDefaultSlPips.trim().toDoubleOrNull()?.coerceIn(1.0, 10000.0) ?: 100.0
                         viewModel.saveSettings(
                             mapOf(
                                 "verification_initial_wait_minutes" to initialWait.trim(),
@@ -532,7 +581,10 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
                                 "duplicate_window_minutes" to dupWindow.trim(),
                                 "teaser_link_window_minutes" to safeTeaserWindow.toString(),
                                 "entry_tolerance" to tolerance.trim(),
-                                "automatic_verification_enabled" to autoVerify.toString()
+                                "automatic_verification_enabled" to autoVerify.toString(),
+                                "forex_rr_1to1_enabled" to forexRrEnabled.toString(),
+                                "forex_default_sl_points" to com.example.domain.parser.DefaultRulesEngine.formatG(safeFxPts),
+                                "forex_default_sl_pips" to com.example.domain.parser.DefaultRulesEngine.formatG(safeFxPips)
                             )
                         )
                     },

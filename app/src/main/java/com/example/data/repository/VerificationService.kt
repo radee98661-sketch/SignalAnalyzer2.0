@@ -17,6 +17,7 @@ import com.example.data.provider.ProviderError
 import com.example.data.provider.ProviderErrorClassifier
 import com.example.domain.model.AppEvent
 import com.example.domain.model.Candle
+import com.example.domain.model.DefaultSlCategoryRule
 import com.example.domain.model.LegResult
 import com.example.domain.model.ParsedSignal
 import com.example.domain.model.TargetLevelPnl
@@ -1154,6 +1155,9 @@ class VerificationService(
             if (note !in expl) {
                 expl = (expl.trimEnd('.') + " | $note.").trim()
             }
+            val forexRrConfig = DefaultRulesEngine.resolveForexRrConfig(
+                core.getAllSettings().associate { it.key to it.value }
+            )
             var tempParsed = ParsedSignal(
                 category = record.category.orEmpty(),
                 symbol = record.symbol,
@@ -1164,10 +1168,10 @@ class VerificationService(
                 targets = targets,
                 optionType = record.optionType,
                 entryMode = entryMode,
+                status = "parsed",
                 explanation = expl
             )
-            tempParsed = DefaultRulesEngine.applyDefaultSl(tempParsed, record.category.orEmpty(), rules)
-            tempParsed = DefaultRulesEngine.applyDefaultTargets(tempParsed, record.category.orEmpty(), rules)
+            tempParsed = DefaultRulesEngine.applyPostParseRules(tempParsed, record.category.orEmpty(), rules, forexRrConfig)
             stopLoss = tempParsed.stopLoss
             targets = tempParsed.targets
             core.updateSignalMarketEntryAndDefaults(
@@ -1238,6 +1242,9 @@ class VerificationService(
         val symUpper = (record.symbol ?: "").trim().uppercase(Locale.US)
         val symLookupKey = if (catKey == "MCX") "$symUpper:${if (!record.optionType.isNullOrBlank()) "OPT" else "FUT"}" else symUpper
         val symOverride = rules[catKey]?.symbols?.get(symLookupKey)
+            ?: if (catKey == "FOREX" && symUpper == "GOLD") rules[catKey]?.symbols?.get("XAUUSD")
+            else if (catKey == "FOREX" && symUpper == "SILVER") rules[catKey]?.symbols?.get("XAGUSD")
+            else null
         val hasExplicitSymLot = symOverride?.lotSize != null && symOverride.lotSize > 0.0
 
         val effectiveLotSize = when {
@@ -1964,6 +1971,188 @@ class VerificationService(
         }
 
         return processed
+    }
+
+    /**
+     * Recalculates stored money P&L and position sizing labels for all already-verified
+     * trade_results rows using updated Default SL / Lot / USD sizing rules. Local DB only
+     * (zero external API calls).
+     */
+    suspend fun recalculateAllTradeResultsPnl(rules: Map<String, DefaultSlCategoryRule>): Int {
+        val core = db.coreDao()
+        val market = db.marketDao()
+        val verDao = db.verificationDao()
+        val existingResults = verDao.getAllTradeResults()
+        if (existingResults.isEmpty()) return 0
+
+        val now = TimeUtils.utcNowIso()
+        var updated = 0
+
+        db.withTransaction {
+            for (tr in existingResults) {
+                val record = core.getSignalJoinedById(tr.signalId) ?: continue
+                val catKey = DefaultRulesEngine.normalizeSlCategory(record.category, record.symbol, record.optionType)
+                val prof = DefaultRulesEngine.resolveInstrumentProfile(rules, record.category, record.symbol, record.optionType)
+                val symUpper = (record.symbol ?: "").trim().uppercase(Locale.US)
+                val symLookupKey = if (catKey == "MCX") "$symUpper:${if (!record.optionType.isNullOrBlank()) "OPT" else "FUT"}" else symUpper
+                val symOverride = rules[catKey]?.symbols?.get(symLookupKey)
+                    ?: if (catKey == "FOREX" && symUpper == "GOLD") rules[catKey]?.symbols?.get("XAUUSD")
+                    else if (catKey == "FOREX" && symUpper == "SILVER") rules[catKey]?.symbols?.get("XAGUSD")
+                    else null
+                val hasExplicitSymLot = symOverride?.lotSize != null && symOverride.lotSize > 0.0
+
+                var instLotFromMaster = 0.0
+                if (!hasExplicitSymLot && catKey in setOf("OPTIONS", "STOCK_OPTIONS", "MCX")) {
+                    val (provider, resolvedSym) = resolveSignalProvider(record, allowNetworkResolution = false)
+                    if (provider == "angel_one" && ":" in resolvedSym) {
+                        val (exchPart, tokPart) = resolvedSym.split(":", limit = 2)
+                        val instRow = market.getInstrumentByTokenAndExchange(tokPart, exchPart)
+                            ?: market.getInstrumentByToken(tokPart)
+                        if (instRow != null) {
+                            instLotFromMaster = instRow.lotSize ?: 0.0
+                        }
+                    }
+                }
+
+                val effectiveLotSize = when {
+                    !hasExplicitSymLot && instLotFromMaster > 0.0 -> instLotFromMaster
+                    prof.lotSize != null && prof.lotSize > 0.0 -> prof.lotSize
+                    else -> 1.0
+                }
+                val pnlCurrency = if (catKey == "FOREX" || catKey == "CRYPTO") "USD" else "INR"
+                val dirUpper = (record.direction ?: "").trim().uppercase(Locale.US)
+                val entryPrice = record.entryPrice
+                val stopLoss = record.stopLoss
+                val targets = JsonUtils.jsonToDoubleList(record.targets)
+
+                fun calcPoints(entryVal: Double, exitVal: Double): Double =
+                    if (dirUpper == "SELL") DefaultRulesEngine.roundValue(entryVal - exitVal, 6)
+                    else DefaultRulesEngine.roundValue(exitVal - entryVal, 6)
+
+                fun calcMoney(entryVal: Double, exitVal: Double): Double {
+                    val pts = calcPoints(entryVal, exitVal)
+                    return if (catKey == "CRYPTO" && entryVal > 0.0) {
+                        DefaultRulesEngine.roundValue(pts * (prof.usdAmount / entryVal), 2)
+                    } else {
+                        DefaultRulesEngine.roundValue(pts * (prof.lots * effectiveLotSize), 2)
+                    }
+                }
+
+                fun positionLabelFor(entryVal: Double): String = if (catKey == "CRYPTO" && entryVal > 0.0) {
+                    val qty = prof.usdAmount / entryVal
+                    "$${DefaultRulesEngine.formatG(prof.usdAmount)} (${String.format(Locale.US, "%.4g", qty)} qty)"
+                } else {
+                    "${DefaultRulesEngine.formatG(prof.lots)} lot × ${DefaultRulesEngine.formatG(effectiveLotSize)}"
+                }
+
+                val storedLegs = JsonUtils.jsonToLegs(tr.legsJson)
+                var highestTpTotalPnl = 0.0
+                var tp1RealizedTotal = 0.0
+                val recalculatedLegs = mutableListOf<LegResult>()
+
+                for (lg in storedLegs) {
+                    val ep = if (lg.entryPrice > 0.0) lg.entryPrice else (entryPrice ?: 0.0)
+                    val legTp1 = targets.getOrNull(0)?.let { if (ep > 0.0) calcMoney(ep, it) else null }
+                    val legTp2 = targets.getOrNull(1)?.let { if (ep > 0.0) calcMoney(ep, it) else null }
+                    val legTp3 = targets.getOrNull(2)?.let { if (ep > 0.0) calcMoney(ep, it) else null }
+                    val legSl = stopLoss?.let { if (ep > 0.0) calcMoney(ep, it) else 0.0 } ?: 0.0
+
+                    if (!lg.entered) {
+                        recalculatedLegs += lg.copy(
+                            currency = pnlCurrency,
+                            positionLabel = if (ep > 0.0) positionLabelFor(ep) else null,
+                            tp1Pnl = legTp1,
+                            tp2Pnl = legTp2,
+                            tp3Pnl = legTp3,
+                            highestTpPnl = 0.0,
+                            slPnl = legSl
+                        )
+                        continue
+                    }
+
+                    val pts = lg.pointsPnl
+                    val legHighestPnl = if (catKey == "CRYPTO" && ep > 0.0) {
+                        DefaultRulesEngine.roundValue(pts * (prof.usdAmount / ep), 2)
+                    } else {
+                        DefaultRulesEngine.roundValue(pts * (prof.lots * effectiveLotSize), 2)
+                    }
+                    val legHeadlinePnl = when {
+                        lg.outcome == "target_hit" && 1 in lg.targetsHit && legTp1 != null -> legTp1
+                        lg.outcome == "target_hit" -> legHighestPnl
+                        lg.outcome == "stop_loss_hit" -> legHighestPnl
+                        else -> 0.0
+                    }
+                    highestTpTotalPnl = DefaultRulesEngine.roundValue(highestTpTotalPnl + legHighestPnl, 2)
+                    tp1RealizedTotal = DefaultRulesEngine.roundValue(tp1RealizedTotal + legHeadlinePnl, 2)
+                    recalculatedLegs += lg.copy(
+                        moneyPnl = legHeadlinePnl,
+                        currency = pnlCurrency,
+                        positionLabel = if (ep > 0.0) positionLabelFor(ep) else lg.positionLabel,
+                        tp1Pnl = legTp1,
+                        tp2Pnl = legTp2,
+                        tp3Pnl = legTp3,
+                        highestTpPnl = legHighestPnl,
+                        slPnl = legSl
+                    )
+                }
+
+                val activeLegsForMatrix = recalculatedLegs.filter { it.entered }.ifEmpty {
+                    val baseEntry = entryPrice ?: 0.0
+                    if (baseEntry > 0.0) listOf(
+                        LegResult(1, baseEntry, false, null, "pending", null, null, 0.0, emptyList())
+                    ) else emptyList()
+                }
+                val oldTpLevelsByIndex = JsonUtils.jsonToTpLevels(tr.tpLevelsJson).associateBy { it.index }
+                val newTpLevels = targets.mapIndexed { idx, tPrice ->
+                    val tpNum = idx + 1
+                    val prev = oldTpLevelsByIndex[tpNum]
+                    val hit = prev?.hit ?: (tr.maxTpHit >= tpNum)
+                    val avgPts = if (activeLegsForMatrix.isNotEmpty()) {
+                        DefaultRulesEngine.roundValue(activeLegsForMatrix.map { calcPoints(it.entryPrice, tPrice) }.average(), 4)
+                    } else 0.0
+                    val sumMoney = DefaultRulesEngine.roundValue(
+                        activeLegsForMatrix.sumOf { if (it.entryPrice > 0.0) calcMoney(it.entryPrice, tPrice) else 0.0 },
+                        2
+                    )
+                    TargetLevelPnl(
+                        index = tpNum,
+                        targetPrice = tPrice,
+                        pointsPnl = avgPts,
+                        moneyPnl = sumMoney,
+                        hit = hit,
+                        hitAt = prev?.hitAt
+                    )
+                }
+                val tp1PnlAmount = newTpLevels.getOrNull(0)?.moneyPnl ?: 0.0
+                val tp2PnlAmount = newTpLevels.getOrNull(1)?.moneyPnl ?: 0.0
+                val tp3PnlAmount = newTpLevels.getOrNull(2)?.moneyPnl ?: 0.0
+                val slPnlAmount = if (stopLoss != null && activeLegsForMatrix.isNotEmpty()) {
+                    DefaultRulesEngine.roundValue(
+                        activeLegsForMatrix.sumOf { if (it.entryPrice > 0.0) calcMoney(it.entryPrice, stopLoss) else 0.0 },
+                        2
+                    )
+                } else 0.0
+
+                val finalHeadlinePnl = if (storedLegs.isNotEmpty()) tp1RealizedTotal else tr.pnlAmount
+                val finalHighestTpPnl = if (storedLegs.isNotEmpty()) highestTpTotalPnl else tr.highestTpPnlAmount
+
+                verDao.updateTradeResultSizingPnl(
+                    signalId = tr.signalId,
+                    pnlAmount = finalHeadlinePnl,
+                    pnlCurrency = pnlCurrency,
+                    legsJson = JsonUtils.legsToJson(recalculatedLegs),
+                    tp1PnlAmount = tp1PnlAmount,
+                    tp2PnlAmount = tp2PnlAmount,
+                    tp3PnlAmount = tp3PnlAmount,
+                    highestTpPnlAmount = finalHighestTpPnl,
+                    slPnlAmount = slPnlAmount,
+                    tpLevelsJson = JsonUtils.tpLevelsToJson(newTpLevels),
+                    updatedAt = now
+                )
+                updated++
+            }
+        }
+        return updated
     }
 
     private fun jsonObjectToMap(raw: String): Map<String, Any?> {

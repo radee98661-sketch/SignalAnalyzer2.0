@@ -1,0 +1,577 @@
+package com.example
+
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.AppDatabase
+import com.example.data.local.InMemorySecretStore
+import com.example.data.provider.GoogleSheetsSyncClient
+import com.example.data.provider.MarketDataProviders
+import com.example.data.repository.EventBus
+import com.example.data.repository.ProviderFailoverManager
+import com.example.data.repository.ProviderRateLimiter
+import com.example.data.repository.SignalIngestionService
+import com.example.data.repository.SignalRepository
+import com.example.data.repository.VerificationService
+import com.example.domain.model.Candle
+import com.example.domain.model.SourceNotificationRow
+import com.example.domain.parser.DefaultRulesEngine
+import com.example.domain.parser.SignalParser
+import com.example.util.TimeUtils
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class CryptoForexParserAndRrTest {
+
+    private lateinit var context: Context
+    private lateinit var db: AppDatabase
+    private lateinit var secretStore: InMemorySecretStore
+    private lateinit var eventBus: EventBus
+    private lateinit var ingestion: SignalIngestionService
+    private lateinit var verificationService: VerificationService
+    private lateinit var repo: SignalRepository
+
+    private var twelveDataHandler: (String, Instant?, Instant?) -> Pair<List<Candle>, Double> =
+        { _, _, _ -> emptyList<Candle>() to 0.0 }
+
+    private val fakeProviders = object : MarketDataProviders {
+        override suspend fun fetchBinanceCandles(
+            symbol: String,
+            interval: String,
+            start: Instant,
+            end: Instant,
+            config: Map<String, Any?>
+        ): List<Candle> = emptyList()
+
+        override suspend fun fetchTwelveDataCandles(
+            symbol: String,
+            interval: String,
+            start: Instant?,
+            end: Instant?,
+            config: Map<String, Any?>,
+            apiKey: String
+        ): Pair<List<Candle>, Double> = twelveDataHandler(symbol, start, end)
+
+        override suspend fun authenticateAngelOne(secrets: Map<String, String>, forceRefresh: Boolean) =
+            "fake_jwt" to TimeUtils.utcNowIso()
+
+        override suspend fun searchAngelScrip(jwtToken: String, apiKey: String, exchange: String, searchSymbol: String) =
+            emptyList<JSONObject>()
+
+        override suspend fun fetchAngelCandles(
+            jwtToken: String,
+            apiKey: String,
+            exchange: String,
+            symbolToken: String,
+            interval: String,
+            startIstFormatted: String,
+            endIstFormatted: String
+        ): List<Candle> = emptyList()
+
+        override suspend fun downloadAngelScripMaster() = JSONArray()
+    }
+
+    @Before
+    fun setup() = runBlocking {
+        context = ApplicationProvider.getApplicationContext()
+        db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        db.initializeDefaults()
+        secretStore = InMemorySecretStore()
+        secretStore.putProviderSecrets("twelve_data", mapOf("api_key" to "test-key"))
+        eventBus = EventBus()
+        ingestion = SignalIngestionService(db, eventBus)
+        verificationService = VerificationService(
+            db = db,
+            secretStore = secretStore,
+            providers = fakeProviders,
+            eventBus = eventBus,
+            rateLimiter = ProviderRateLimiter(clockMs = { 0L }, sleeper = {}),
+            failover = ProviderFailoverManager()
+        )
+        repo = SignalRepository(
+            context = context,
+            db = db,
+            secretStore = secretStore,
+            providers = fakeProviders,
+            ingestionService = ingestion,
+            verificationService = verificationService,
+            syncClient = GoogleSheetsSyncClient(db, secretStore, ingestion, eventBus),
+            eventBus = eventBus
+        )
+    }
+
+    @After
+    fun tearDown() {
+        db.close()
+    }
+
+    @Test
+    fun `crypto 1326 USELESS captures 2nd entry, dash-row TPs, and SL`() {
+        val msg = """
+            👍THE WOLF SCALPER👍
+
+            🚀 SHORT: ${'$'}USELESS/USDT
+            LEVERAGE: 50x
+
+            ✔️ENTRY PRICE: 0.07650 
+            ✔️ 2nd ENTRY: 0.07780
+            ——————
+            ☄️TAKE- PROFIT
+
+            0.07550 - 0.07400 - 0.0700
+
+            STOP LOSS:  0.0800
+
+            CLICK TO JOIN BITUNIX
+
+            #WE_STAND_WITH_PALESTINE 🇵🇸
+
+            REACTIONS?
+        """.trimIndent()
+
+        val parsed = SignalParser.parseSignal(msg, "Crypto")
+        assertEquals("parsed", parsed.status)
+        assertEquals("USELESSUSDT", parsed.symbol)
+        assertEquals("SELL", parsed.direction)
+        assertEquals(0.0765, parsed.entryPrice!!, 1e-8)
+        assertEquals(listOf(0.0778), parsed.additionalEntries)
+        assertEquals(0.08, parsed.stopLoss!!, 1e-8)
+        assertEquals(listOf(0.0755, 0.074, 0.07), parsed.targets)
+    }
+
+    @Test
+    fun `crypto 1265 MARSCOIN strips circled bullets and parses RISK LIMIT SL and ENTRY AREA`() {
+        val msg = """
+            🪙 PAIR: #MARSCOIN/USDT
+
+            ⚔️ POSITION: LONG • 10X - 30X
+
+            📌 ENTRY AREA 0.0355 - 0.035
+
+            🎯 PROFIT TARGETS
+
+            ① 0.0365
+            ② 0.0380
+            ③ 0.0410
+            ④ 0.0470
+
+            🛡 RISK LIMIT 0.030
+            ⚡️ Precision Setup
+            📊 Trade With Proper Risk Management
+            💸💸💸💸💸💸 @BT20X_VIP✔️✔️
+        """.trimIndent()
+
+        val parsed = SignalParser.parseSignal(msg, "Crypto")
+        assertEquals("parsed", parsed.status)
+        assertEquals("MARSCOINUSDT", parsed.symbol)
+        assertEquals("BUY", parsed.direction)
+        assertEquals(0.035, parsed.entryPrice!!, 1e-8)
+        assertEquals(listOf(0.0355), parsed.additionalEntries)
+        assertEquals(0.03, parsed.stopLoss!!, 1e-8)
+        assertEquals(listOf(0.0365, 0.038, 0.041, 0.047), parsed.targets)
+    }
+
+    @Test
+    fun `crypto 1247 MARSCOIN parses colon-dash SL and masks Margin Use sizing line`() {
+        val msg = """
+            🐳 MARSCOIN/USDT #LONG🐳
+
+            ✳️ ENTRY :- 0.03550 - 0.03400
+
+            💢 LEVERAGE :- 20X
+
+            🔖 TARGET :-
+
+            1 : 0.037
+            2 : 0.040
+            3 : 0.044
+
+            ⛔️ STOP-LOSS :- 0.03020
+
+            ☝️ Margin Use 2–3% 
+
+            🟢 POWERED BY :- @WhalesCircle
+        """.trimIndent()
+
+        val parsed = SignalParser.parseSignal(msg, "Crypto")
+        assertEquals("parsed", parsed.status)
+        assertEquals("MARSCOINUSDT", parsed.symbol)
+        assertEquals("BUY", parsed.direction)
+        assertEquals(0.034, parsed.entryPrice!!, 1e-8)
+        assertEquals(listOf(0.0355), parsed.additionalEntries)
+        assertEquals(0.0302, parsed.stopLoss!!, 1e-8)
+        assertEquals(listOf(0.037, 0.04, 0.044), parsed.targets)
+    }
+
+    @Test
+    fun `crypto 1041 SKY_USDT parses underscore symbol and masks 1 percent margin line`() {
+        val msg = """
+            #SKY_USDT  SHORT🔽🔽
+
+            ⌛LEVERAGE : 20X TO 75X
+
+            📊   ENTRY  (0.05055)(0.05070)
+
+
+            🪙 TARGETS 
+
+            🥇  0.04995
+
+            🥈 0.04935
+
+
+
+              ⚠️ STOPLOSS : 0.05150
+
+            📣
+
+            💥Use only 1%margin of your total portfolio❤️😘😇
+        """.trimIndent()
+
+        val parsed = SignalParser.parseSignal(msg, "Crypto")
+        assertEquals("parsed", parsed.status)
+        assertEquals("SKYUSDT", parsed.symbol)
+        assertEquals("SELL", parsed.direction)
+        assertEquals(0.05055, parsed.entryPrice!!, 1e-8)
+        assertEquals(listOf(0.0507), parsed.additionalEntries)
+        assertEquals(0.0515, parsed.stopLoss!!, 1e-8)
+        assertEquals(listOf(0.04995, 0.04935), parsed.targets)
+
+        // Also auto-detects as Crypto when category is blank
+        val autoParsed = SignalParser.parseSignal(msg, "")
+        assertEquals("SKYUSDT", autoParsed.symbol)
+    }
+
+    @Test
+    fun `crypto 897 BTC USD normalizes to BTCUSDT and parses dollar-prefixed SL and targets`() {
+        val msg = """
+            BTC/USD SELL
+
+            Entry : ${'$'} 61665
+
+            Target1: ${'$'}  61327 
+            Target2: ${'$'}  60418 
+            Target3: ${'$'}  58560 
+
+            SL : ${'$'} 63139
+        """.trimIndent()
+
+        val parsed = SignalParser.parseSignal(msg, "Crypto")
+        assertEquals("parsed", parsed.status)
+        assertEquals("BTCUSDT", parsed.symbol)
+        assertEquals("SELL", parsed.direction)
+        assertEquals(61665.0, parsed.entryPrice!!, 1e-8)
+        assertEquals(63139.0, parsed.stopLoss!!, 1e-8)
+        assertEquals(listOf(61327.0, 60418.0, 58560.0), parsed.targets)
+    }
+
+    @Test
+    fun `forex 1306 XAUUSD Sell parses spaced SL at-sign without stealing TP at-sign and applies 1to1 RR`() {
+        val msg = """
+            XAUUSD Sell 3657/3660
+
+            TP1. @ 3654
+            TP2. @ 3651
+            TP3. @ 3647
+            TP4. @ 3644
+            TP5. @ 3640
+            TP6. @ 3633
+
+            SL     @ 3670
+        """.trimIndent()
+
+        // Pure raw parse (RR disabled)
+        val raw = SignalParser.parseSignal(msg, "Forex", forexRrConfig = null)
+        assertEquals("parsed", raw.status)
+        assertEquals("XAUUSD", raw.symbol)
+        assertEquals("SELL", raw.direction)
+        assertEquals(3657.0, raw.entryPrice!!, 1e-6)
+        assertEquals(listOf(3660.0), raw.additionalEntries)
+        assertEquals(3670.0, raw.stopLoss!!, 1e-6)
+        assertEquals(listOf(3654.0, 3651.0, 3647.0, 3644.0, 3640.0, 3633.0), raw.targets)
+
+        // With Forex 1:1 RR enabled: avg = 3658.5, SL = 3670 -> risk = 11.5 -> 1:1 TP1 = 3647.0, keep strictly < 3647.0
+        val withRr = SignalParser.parseSignal(msg, "Forex", forexRrConfig = DefaultRulesEngine.ForexRrConfig(enabled = true))
+        assertEquals(3670.0, withRr.stopLoss!!, 1e-6)
+        assertEquals(listOf(3647.0, 3644.0, 3640.0, 3633.0), withRr.targets)
+    }
+
+    @Test
+    fun `forex 1286 Gold Buy Now parses leading numbered underscore TP and applies 1to1 RR from average entry`() {
+        val msg = """
+            Gold Buy Now 3656 - 3652
+
+            1_TP 3660
+            2_TP 3663
+            3_TP 3666
+            4_TP 3671
+            5_TP 3676
+
+            Stop Loss 3643
+        """.trimIndent()
+
+        val raw = SignalParser.parseSignal(msg, "Forex", forexRrConfig = null)
+        assertEquals("parsed", raw.status)
+        assertEquals("XAUUSD", raw.symbol)
+        assertEquals("BUY", raw.direction)
+        assertEquals(3656.0, raw.entryPrice!!, 1e-6)
+        assertEquals(listOf(3652.0), raw.additionalEntries)
+        assertEquals(3643.0, raw.stopLoss!!, 1e-6)
+        assertEquals(listOf(3660.0, 3663.0, 3666.0, 3671.0, 3676.0), raw.targets)
+
+        // avgEntry = 3654, SL = 3643 -> risk = 11 -> 1:1 TP1 = 3665, keep strictly > 3665 (3666, 3671, 3676)
+        val withRr = SignalParser.parseSignal(msg, "Forex", forexRrConfig = DefaultRulesEngine.ForexRrConfig(enabled = true))
+        assertEquals(3643.0, withRr.stopLoss!!, 1e-6)
+        assertEquals(listOf(3665.0, 3666.0, 3671.0, 3676.0), withRr.targets)
+    }
+
+    @Test
+    fun `forex no-SL fallback uses 10 points on Gold and indices and 100 pips on FX pairs`() {
+        val cfg = DefaultRulesEngine.ForexRrConfig(enabled = true, defaultSlPoints = 10.0, defaultSlPips = 100.0)
+
+        // Short 3-token teaser still stays waiting_setup (teaser behavior preserved)
+        val teaserOnly = SignalParser.parseSignal("Gold buy 3500", "Forex", forexRrConfig = cfg)
+        assertEquals("waiting_setup", teaserOnly.status)
+
+        // Full setup with Entry but no SL or TPs -> Gold 10-point fallback SL=3490, TP1=3510
+        val goldBuy = SignalParser.parseSignal("XAUUSD BUY\nEntry: 3500", "Forex", forexRrConfig = cfg)
+        assertEquals("parsed", goldBuy.status)
+        assertEquals(3500.0, goldBuy.entryPrice!!, 1e-6)
+        assertEquals(3490.0, goldBuy.stopLoss!!, 1e-6)
+        assertEquals(listOf(3510.0), goldBuy.targets)
+        assertTrue(goldBuy.defaultSlApplied)
+
+        val goldSellWithFarTp = SignalParser.parseSignal("Gold SELL 3500\nTP1 3495\nTP2 3480", "Forex", forexRrConfig = cfg)
+        assertEquals(3510.0, goldSellWithFarTp.stopLoss!!, 1e-6)
+        assertEquals(listOf(3490.0, 3480.0), goldSellWithFarTp.targets)
+
+        val us30Buy = SignalParser.parseSignal("US30 BUY\nEntry: 43000", "Forex", forexRrConfig = cfg)
+        assertEquals(42990.0, us30Buy.stopLoss!!, 1e-6)
+        assertEquals(listOf(43010.0), us30Buy.targets)
+
+        val eurUsdBuy = SignalParser.parseSignal("EURUSD BUY\nEntry: 1.1000", "Forex", forexRrConfig = cfg)
+        assertEquals(1.0900, eurUsdBuy.stopLoss!!, 1e-5)
+        assertEquals(listOf(1.1100), eurUsdBuy.targets)
+
+        val usdJpySell = SignalParser.parseSignal("USDJPY SELL\nEntry: 150.00", "Forex", forexRrConfig = cfg)
+        assertEquals(151.0, usdJpySell.stopLoss!!, 1e-4)
+        assertEquals(listOf(149.0), usdJpySell.targets)
+    }
+
+    @Test
+    fun `end-to-end ingestion, settings toggle off, reparse, and market_now lock respect Forex 1to1 RR`() = runBlocking {
+        val t0 = Instant.now().truncatedTo(ChronoUnit.MINUTES).minus(20, ChronoUnit.MINUTES)
+        val goldMsg = """
+            Gold Buy Now 3656 - 3652
+
+            1_TP 3660
+            2_TP 3663
+            3_TP 3666
+
+            Stop Loss 3643
+        """.trimIndent()
+
+        // Default setting is enabled -> 1:1 RR applied on ingestion
+        ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = t0.toString(),
+                notificationTime = t0.toString(),
+                channel = "GoldVIP",
+                category = "Forex",
+                message = goldMsg,
+                notificationId = "fx-rr-1"
+            )
+        )
+        val firstSignal = repo.getSignals(category = "Forex").first()
+        assertEquals(3643.0, firstSignal.row.stopLoss!!, 1e-6)
+        assertEquals(listOf(3665.0, 3666.0), firstSignal.targets)
+
+        // Toggle OFF in Settings -> reparse reverts to original signal TPs
+        repo.saveSettings(mapOf("forex_rr_1to1_enabled" to "false"))
+        val reparsedOff = repo.reparseSignal(firstSignal.row.id)
+        assertNotNull(reparsedOff)
+        assertEquals(listOf(3660.0, 3663.0, 3666.0), reparsedOff!!.targets)
+
+        // Toggle back ON with custom 15 pt Gold fallback -> market_now signal locks candle open and applies 15-pt SL/TP
+        repo.saveSettings(
+            mapOf(
+                "forex_rr_1to1_enabled" to "true",
+                "forex_default_sl_points" to "15"
+            )
+        )
+        val tMarket = Instant.now().truncatedTo(ChronoUnit.MINUTES).minus(10, ChronoUnit.MINUTES)
+        ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = tMarket.toString(),
+                notificationTime = tMarket.toString(),
+                channel = "GoldVIP",
+                category = "Forex",
+                message = "XAUUSD BUY NOW\nTP 3508\nTP 3525",
+                notificationId = "fx-rr-market-now"
+            )
+        )
+        val marketSig = repo.getSignals(category = "Forex").first { it.row.notificationId == "fx-rr-market-now" }
+        assertEquals("market_now", marketSig.row.entryMode)
+        assertFalse(marketSig.row.entryPrice != null)
+
+        // Feed candle opening at 3500 -> should lock entry=3500, SL=3485 (15 pts), TP1=3515, TP2=3525 (dropping 3508 < 3515)
+        twelveDataHandler = { _, _, _ ->
+            listOf(
+                Candle("twelve_data", "XAUUSD", "FOREX", "1m", tMarket.toString(), 3500.0, 3504.0, 3498.0, 3502.0, 10.0),
+                Candle("twelve_data", "XAUUSD", "FOREX", "1m", tMarket.plus(1, ChronoUnit.MINUTES).toString(), 3502.0, 3516.0, 3501.0, 3515.0, 12.0)
+            ) to 1.0
+        }
+        verificationService.processSignal(marketSig.row.id, runType = "manual")
+        val afterLock = repo.getSignals(category = "Forex").first { it.row.id == marketSig.row.id }
+        assertEquals(3500.0, afterLock.row.entryPrice!!, 1e-6)
+        assertEquals(3485.0, afterLock.row.stopLoss!!, 1e-6)
+        assertEquals(listOf(3515.0, 3525.0), afterLock.targets)
+        assertEquals("target_hit", afterLock.row.verificationStatus)
+    }
+
+    @Test
+    fun `forex teaser merge computes 1to1 TP from merged average entry`() = runBlocking {
+        val tTeaser = Instant.now().truncatedTo(ChronoUnit.MINUTES).minus(15, ChronoUnit.MINUTES)
+        val tFull = tTeaser.plus(2, ChronoUnit.MINUTES)
+
+        // Teaser entry = 3658, full entry = 3654, SL = 3646 -> merged avg = 3656, risk = 10 -> 1:1 TP1 = 3666
+        // Original TPs: 3662 (dropped <= 3666), 3670 (kept > 3666)
+        ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = tTeaser.toString(),
+                notificationTime = tTeaser.toString(),
+                channel = "FxTeaserCh",
+                category = "Forex",
+                message = "Gold buy 3658",
+                notificationId = "fx-teaser-rr-1"
+            )
+        )
+        ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = tFull.toString(),
+                notificationTime = tFull.toString(),
+                channel = "FxTeaserCh",
+                category = "Forex",
+                message = "XAUUSD BUY 3654\nSL 3646\nTP1 3662\nTP2 3670",
+                notificationId = "fx-teaser-rr-2"
+            )
+        )
+
+        val full = repo.getSignals(category = "Forex", notificationFilter = "primary").first()
+        assertEquals(3658.0, full.row.entryPrice!!, 1e-6)
+        assertEquals(listOf(3654.0), full.additionalEntries)
+        assertEquals(3646.0, full.row.stopLoss!!, 1e-6)
+        assertEquals(listOf(3666.0, 3670.0), full.targets)
+    }
+
+    @Test
+    fun `gold 0_01 lot sizing applies via Forex category or XAUUSD override and recalculates verified trades immediately`() = runBlocking {
+        // 1. Category-level Forex lots = 0.01 must NOT be shadowed by seeded XAUUSD override
+        val rulesCatLevel = com.example.domain.parser.ParserConstants.defaultSlSeed()
+        rulesCatLevel["FOREX"] = rulesCatLevel["FOREX"]!!.copy(lots = 0.01)
+        val profXau = DefaultRulesEngine.resolveInstrumentProfile(rulesCatLevel, "Forex", "XAUUSD")
+        assertEquals("FOREX", profXau.category)
+        assertEquals(0.01, profXau.lots, 1e-8)
+        assertEquals(100.0, profXau.lotSize!!, 1e-8)
+
+        // 2. Forex category with symbol "GOLD" must stay FOREX (not MCX) and inherit XAUUSD lotSize
+        val profGoldAlias = DefaultRulesEngine.resolveInstrumentProfile(rulesCatLevel, "Forex", "GOLD")
+        assertEquals("FOREX", profGoldAlias.category)
+        assertEquals(0.01, profGoldAlias.lots, 1e-8)
+        assertEquals(100.0, profGoldAlias.lotSize!!, 1e-8)
+
+        // 3. Ingest & verify a Gold trade under default 1.0 lot (+10 pts -> $1000.00, "1 lot × 100")
+        val tSig = Instant.now().truncatedTo(ChronoUnit.MINUTES).minus(10, ChronoUnit.MINUTES)
+        ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = tSig.toString(),
+                notificationTime = tSig.toString(),
+                channel = "GoldDesk",
+                category = "Forex",
+                message = "XAUUSD BUY 3500\nSL 3490\nTP 3510",
+                notificationId = "gold-lot-recalc-1"
+            )
+        )
+        val sigId = repo.getSignals(category = "Forex").first().row.id
+        twelveDataHandler = { _, _, _ ->
+            listOf(
+                Candle("twelve_data", "XAUUSD", "FOREX", "1m", tSig.toString(), 3500.0, 3504.0, 3499.0, 3503.0, 10.0),
+                Candle("twelve_data", "XAUUSD", "FOREX", "1m", tSig.plus(1, ChronoUnit.MINUTES).toString(), 3503.0, 3512.0, 3502.0, 3511.0, 12.0)
+            ) to 1.0
+        }
+        val vOut = verificationService.processSignal(sigId, "manual")
+        assertEquals("target_hit", vOut.status)
+        assertEquals(1000.0, vOut.pnlAmount, 1e-2)
+
+        val beforeSave = repo.getSignalEnriched(sigId)!!
+        assertEquals("1 lot × 100", beforeSave.legs.first().positionLabel)
+        assertEquals(1000.0, beforeSave.pnlAmount, 1e-2)
+
+        // 4. Now save 0.01 lot for Gold (XAUUSD) in Settings -> existing verified trade must immediately recalculate to $10.00 & "0.01 lot × 100"
+        val updatedRules = repo.getDefaultSlRules()
+        val fx = updatedRules["FOREX"]!!
+        fx.symbols["XAUUSD"] = fx.symbols["XAUUSD"]!!.copy(lots = 0.01)
+        val recalculated = repo.saveDefaultSlRules(updatedRules)
+        assertEquals(1, recalculated)
+
+        val afterSave = repo.getSignalEnriched(sigId)!!
+        assertEquals("0.01 lot × 100", afterSave.legs.first().positionLabel)
+        assertEquals(10.0, afterSave.pnlAmount, 1e-2)
+        assertEquals(10.0, afterSave.tp1PnlAmount, 1e-2)
+        assertEquals(-10.0, afterSave.slPnlAmount, 1e-2)
+    }
+
+    @Test
+    fun `past forex signal reparse applies 1to1 RR and subsequent process updates outcome`() = runBlocking {
+        // Ingest with Forex 1:1 RR disabled (simulating a past signal before the update)
+        repo.saveSettings(mapOf("forex_rr_1to1_enabled" to "false"))
+        val tSig = Instant.now().truncatedTo(ChronoUnit.MINUTES).minus(10, ChronoUnit.MINUTES)
+        ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = tSig.toString(),
+                notificationTime = tSig.toString(),
+                channel = "GoldDesk",
+                category = "Forex",
+                message = "XAUUSD BUY 3500\nSL 3490\nTP1 3504\nTP2 3515",
+                notificationId = "gold-reparse-rr-1"
+            )
+        )
+        val sigId = repo.getSignals(category = "Forex").first().row.id
+        assertEquals(listOf(3504.0, 3515.0), repo.getSignalEnriched(sigId)!!.targets)
+
+        // Candle rises to 3506 (hits old TP1=3504, does NOT hit new 1:1 TP1=3510) then drops to 3488 (hits SL=3490)
+        twelveDataHandler = { _, _, _ ->
+            listOf(
+                Candle("twelve_data", "XAUUSD", "FOREX", "1m", tSig.toString(), 3500.0, 3506.0, 3499.0, 3505.0, 10.0),
+                Candle("twelve_data", "XAUUSD", "FOREX", "1m", tSig.plus(1, ChronoUnit.MINUTES).toString(), 3505.0, 3505.0, 3488.0, 3489.0, 12.0)
+            ) to 1.0
+        }
+        assertEquals("target_hit", verificationService.processSignal(sigId, "manual").status)
+
+        // Enable Forex 1:1 RR -> Re-parse updates targets to [3510.0, 3515.0], then Process re-evaluates to stop_loss_hit
+        repo.saveSettings(mapOf("forex_rr_1to1_enabled" to "true"))
+        val reparsed = repo.reparseSignal(sigId, "manual_reparse")
+        assertNotNull(reparsed)
+        assertEquals(listOf(3510.0, 3515.0), repo.getSignalEnriched(sigId)!!.targets)
+
+        val reVerified = verificationService.processSignal(sigId, "manual")
+        assertEquals("stop_loss_hit", reVerified.status)
+    }
+}

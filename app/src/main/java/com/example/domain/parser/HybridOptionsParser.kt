@@ -149,6 +149,9 @@ object HybridOptionsParser {
         if (Regex("(?:#|\\$|\\b)[A-Z0-9]{2,15}\\s*/\\s*(?:USDT|USDC|BUSD|USD)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) {
             return "CRYPTO"
         }
+        if (Regex("(?:#|\\$|\\b)[A-Z0-9]{2,15}\\s*[_\\-]\\s*(?:USDT|USDC|BUSD)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) {
+            return "CRYPTO"
+        }
         if (Regex("\\b[A-Z0-9]{2,15}USDT\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) {
             return "CRYPTO"
         }

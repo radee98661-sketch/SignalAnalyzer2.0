@@ -44,14 +44,11 @@ class SignalIngestionService(
         var parsedItems = if (!preParsed.isNullOrEmpty()) {
             preParsed.map { it.copy(entryMode = it.entryMode.ifBlank { "limit" }) }
         } else {
-            SignalParser.parseSignals(row.message, rawCat, slRules = slRules)
+            SignalParser.parseSignals(row.message, rawCat, slRules = null, forexRrConfig = null)
         }
 
         parsedItems = parsedItems.map { item ->
-            var updated = item.copy(entryMode = item.entryMode.ifBlank { "limit" })
-            updated = DefaultRulesEngine.applyDefaultSl(updated, rawCat, slRules)
-            updated = DefaultRulesEngine.applyDefaultTargets(updated, rawCat, slRules)
-            updated
+            item.copy(entryMode = item.entryMode.ifBlank { "limit" })
         }
 
         val result = db.withTransaction {
@@ -97,7 +94,7 @@ class SignalIngestionService(
                                 if (item.symbol.isNullOrBlank() && !item.direction.isNullOrBlank() &&
                                     (item.entryPrice != null || item.entryMode == "market_now")
                                 ) {
-                                    var inherited = item.copy(
+                                    item.copy(
                                         symbol = recentFxSymbol,
                                         status = "parsed",
                                         review = "not_required",
@@ -105,9 +102,6 @@ class SignalIngestionService(
                                         explanation = item.explanation.trimEnd('.') +
                                             " | Inherited symbol $recentFxSymbol from recent channel message."
                                     )
-                                    inherited = DefaultRulesEngine.applyDefaultSl(inherited, effCat, slRules)
-                                    inherited = DefaultRulesEngine.applyDefaultTargets(inherited, effCat, slRules)
-                                    inherited
                                 } else {
                                     item
                                 }
@@ -116,6 +110,10 @@ class SignalIngestionService(
                     }
 
                     val settings = core.getAllSettings().associate { it.key to it.value }
+                    val effForexRrConfig = DefaultRulesEngine.resolveForexRrConfig(settings)
+                    parsedItems = parsedItems.map { item ->
+                        DefaultRulesEngine.applyPostParseRules(item, effCat, slRules, effForexRrConfig)
+                    }
                     val initialWait = settings["verification_initial_wait_minutes"]?.toIntOrNull() ?: 15
                     val repeatMinutes = settings["verification_repeat_minutes"]?.toIntOrNull() ?: 15
                     val entryExpiryHours = settings["verification_entry_expiry_hours"]?.toLongOrNull()
@@ -371,7 +369,7 @@ class SignalIngestionService(
                         if (item.symbol.isNullOrBlank() && !item.direction.isNullOrBlank() &&
                             (item.entryPrice != null || item.entryMode == "market_now")
                         ) {
-                            var inherited = item.copy(
+                            item.copy(
                                 symbol = recentFxSymbol,
                                 status = "parsed",
                                 review = "not_required",
@@ -379,9 +377,6 @@ class SignalIngestionService(
                                 explanation = item.explanation.trimEnd('.') +
                                     " | Inherited symbol $recentFxSymbol from recent channel message."
                             )
-                            inherited = DefaultRulesEngine.applyDefaultSl(inherited, rawCat, slRules)
-                            inherited = DefaultRulesEngine.applyDefaultTargets(inherited, rawCat, slRules)
-                            inherited
                         } else {
                             item
                         }
@@ -390,6 +385,7 @@ class SignalIngestionService(
             }
 
             val settings = core.getAllSettings().associate { it.key to it.value }
+            val effForexRrConfig = DefaultRulesEngine.resolveForexRrConfig(settings)
             val initialWait = settings["verification_initial_wait_minutes"]?.toIntOrNull() ?: 15
             val repeatMinutes = settings["verification_repeat_minutes"]?.toIntOrNull() ?: 15
             val entryExpiryHours = settings["verification_entry_expiry_hours"]?.toLongOrNull()
@@ -444,21 +440,17 @@ class SignalIngestionService(
                         }
                         val refPriceSuffix = matched.entryPrice?.let { " @ ${DefaultRulesEngine.formatG(it)}" } ?: ""
                         val linkNote = "Linked teaser #${matched.id} ($refSignalTimeIso$refPriceSuffix)"
-                        var mergedItem = item.copy(
+                        item = item.copy(
                             entryPrice = mergedEntry ?: item.entryPrice,
                             additionalEntries = mergedAdditional,
                             entryMode = resolvedMode,
                             explanation = (item.explanation.trimEnd('.') + " | $linkNote.").trim()
                         )
-                        if (mergedItem.stopLoss == null) {
-                            mergedItem = DefaultRulesEngine.applyDefaultSl(mergedItem, rawCat, slRules)
-                        }
-                        if (mergedItem.targets.isEmpty()) {
-                            mergedItem = DefaultRulesEngine.applyDefaultTargets(mergedItem, rawCat, slRules)
-                        }
-                        item = mergedItem
                     }
                 }
+
+                // Apply default SL/TP or Forex 1:1 RR ONCE after symbol inheritance & teaser entry merge
+                item = DefaultRulesEngine.applyPostParseRules(item, rawCat, slRules, effForexRrConfig)
 
                 val signalId = core.insertSignal(
                     SignalEntity(
@@ -676,39 +668,39 @@ class SignalIngestionService(
         }
     }
 
-    private fun isTeaserSupportedCategory(rawCat: String): Boolean =
-        rawCat.trim().lowercase(Locale.US) in setOf("crypto", "forex", "fx")
-
-    private fun teaserCategoryAliases(rawCat: String): List<String> =
-        when (rawCat.trim().lowercase(Locale.US)) {
-            "crypto" -> listOf("crypto")
-            "forex", "fx" -> listOf("forex", "fx")
-            else -> emptyList()
-        }
-
-    private fun mergeTeaserAndFullEntries(
-        teaserEntry: Double?,
-        fullPrimary: Double?,
-        fullAdditional: List<Double>
-    ): Pair<Double?, List<Double>> {
-        val merged = mutableListOf<Double>()
-        fun addIfUnique(v: Double?) {
-            if (v == null || v <= 0.0 || merged.size >= 3) return
-            if (merged.none { abs(it - v) < 1e-8 }) {
-                merged += v
-            }
-        }
-        addIfUnique(teaserEntry)
-        addIfUnique(fullPrimary)
-        for (extra in fullAdditional) addIfUnique(extra)
-        return merged.firstOrNull() to merged.drop(1)
-    }
-
     companion object {
         const val DUPLICATE_REASON_EXACT = "same normalized message from same channel within configured window"
         const val DUPLICATE_REASON_UPDATE = "signal_update: richer same-channel message with entries, targets, stop loss, or leverage"
         const val TEASER_REFERENCE_PREFIX = "teaser_reference: "
         const val DEFAULT_TEASER_LINK_WINDOW_MINUTES = 15L
+
+        internal fun isTeaserSupportedCategory(rawCat: String): Boolean =
+            rawCat.trim().lowercase(Locale.US) in setOf("crypto", "forex", "fx")
+
+        internal fun teaserCategoryAliases(rawCat: String): List<String> =
+            when (rawCat.trim().lowercase(Locale.US)) {
+                "crypto" -> listOf("crypto")
+                "forex", "fx" -> listOf("forex", "fx")
+                else -> emptyList()
+            }
+
+        internal fun mergeTeaserAndFullEntries(
+            teaserEntry: Double?,
+            fullPrimary: Double?,
+            fullAdditional: List<Double>
+        ): Pair<Double?, List<Double>> {
+            val merged = mutableListOf<Double>()
+            fun addIfUnique(v: Double?) {
+                if (v == null || v <= 0.0 || merged.size >= 3) return
+                if (merged.none { abs(it - v) < 1e-8 }) {
+                    merged += v
+                }
+            }
+            addIfUnique(teaserEntry)
+            addIfUnique(fullPrimary)
+            for (extra in fullAdditional) addIfUnique(extra)
+            return merged.firstOrNull() to merged.drop(1)
+        }
 
         private val PREMIUM_PLACEHOLDER_LINE_RE = Regex(
             "(?:\\b(?:TARGETS?|TP\\d*|SL|STOP\\s*LOSS|ENTRY|ENTRIES)\\b[^\\n]*\\b(?:ONLY\\s+FOR|PREMIUM|PAID|VIP|MEMBERS?|GROUP|CHANNEL|OPEN|COMING\\s+SOON|WILL\\s+UPDATE|SOON)\\b[^\\n]*)",

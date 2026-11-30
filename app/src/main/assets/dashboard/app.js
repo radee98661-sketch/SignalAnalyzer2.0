@@ -3171,9 +3171,13 @@ $('#save-default-sl').onclick = () => busy($('#save-default-sl'), 'Saving...', a
     for (const it of cat.symbols) syms[it.key] = { sl: numOrNull(it.sl), tp1: numOrNull(it.tp1), tp2: numOrNull(it.tp2), tp3: numOrNull(it.tp3), lots: numOrNull(it.lots), lot_size: numOrNull(it.lot_size), usd_amount: numOrNull(it.usd_amount) };
     rules[cat.key] = { category_default: numOrNull(cat.category_default), tp1: numOrNull(cat.tp1), tp2: numOrNull(cat.tp2), tp3: numOrNull(cat.tp3), lots: numOrNull(cat.lots) || 1, lot_size: numOrNull(cat.lot_size), usd_amount: numOrNull(cat.usd_amount) || 100, symbols: syms };
   }
-  await api('/api/v1/settings/default-sl', { method: 'POST', body: JSON.stringify({ rules }) });
-  $('#default-sl-result').textContent = 'Default SL, TP1–TP3, and Position Sizing rules saved.';
+  const res = await api('/api/v1/settings/default-sl', { method: 'POST', body: JSON.stringify({ rules }) });
+  const recalc = Number(res?.recalculated_trades || 0);
+  $('#default-sl-result').textContent = recalc > 0
+    ? `Default SL, TP1–TP3, and Position Sizing rules saved (recalculated ${recalc} verified trade${recalc === 1 ? '' : 's'}).`
+    : 'Default SL, TP1–TP3, and Position Sizing rules saved.';
   await loadDefaultSlSettings();
+  if (typeof loadSignals === 'function') loadSignals();
 });
 
 $('#apply-default-sl-existing').onclick = () => busy($('#apply-default-sl-existing'), 'Applying...', async () => {

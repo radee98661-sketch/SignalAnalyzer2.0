@@ -139,11 +139,23 @@ fun SignalsScreen(
     val needsReviewQueue by remember(signals) {
         derivedStateOf { signals.filter { it.row.parsingStatus == "needs_review" } }
     }
+    val manualMarketCount by remember(signals) {
+        derivedStateOf { signals.count { it.monitoringPhase == "manual_required" } }
+    }
 
     val activeFilterChips = remember(filter) {
         buildList<Pair<String, () -> Unit>> {
             if (filter.channel.isNotEmpty()) add("Ch: ${filter.channel}" to { viewModel.updateSignalFilter { it.copy(channel = "") } })
-            if (filter.status.isNotEmpty()) add("Status: ${filter.status}" to { viewModel.updateSignalFilter { it.copy(status = "") } })
+            if (filter.status.isNotEmpty()) {
+                val statusLabel = when (filter.status) {
+                    "manual_needed" -> "Manual Needed"
+                    "entry_not_hit" -> "No Entry (Closed)"
+                    "needs_review" -> "Needs Review"
+                    "scheduled" -> "Monitoring"
+                    else -> filter.status
+                }
+                add("Status: $statusLabel" to { viewModel.updateSignalFilter { it.copy(status = "") } })
+            }
             if (filter.tpFilter.isNotEmpty()) add("TP: ${filter.tpFilter}" to { viewModel.updateSignalFilter { it.copy(tpFilter = "") } })
             if (filter.datePreset != "all") add("Date: ${filter.datePreset}" to { viewModel.updateSignalFilter { it.copy(datePreset = "all") } })
             if (filter.notificationFilter != "primary") add("Msg: ${filter.notificationFilter}" to { viewModel.updateSignalFilter { it.copy(notificationFilter = "primary") } })
@@ -287,6 +299,34 @@ fun SignalsScreen(
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                             color = if (filterCount > 0) SignalBlue else TextPrimary
                         )
+                    }
+                }
+
+                // Quick Manual-Needed Filter Pill (previous-day / manual market processing signals)
+                if (manualMarketCount > 0 || filter.status == "manual_needed") {
+                    val manualActive = filter.status == "manual_needed"
+                    Surface(
+                        onClick = {
+                            viewModel.updateSignalFilter {
+                                it.copy(status = if (it.status == "manual_needed") "" else "manual_needed")
+                            }
+                        },
+                        color = if (manualActive) AmberWarn else AmberContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, AmberWarn),
+                        modifier = Modifier.height(40.dp).testTag("quick_filter_manual_needed_btn")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = if (manualMarketCount > 0) "Manual ($manualMarketCount)" else "Manual",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = if (manualActive) NavyCanvas else AmberWarn
+                            )
+                        }
                     }
                 }
 
@@ -758,7 +798,8 @@ private fun SignalAccordionCard(
                         isManualNeeded = sig.isManualNeeded,
                         isAutoScheduled = sig.isAutoScheduled,
                         closedBySlAfterTp = sig.closedBySlAfterTp,
-                        maxTpHit = sig.maxTpHit
+                        maxTpHit = sig.maxTpHit,
+                        monitoringPhase = sig.monitoringPhase
                     )
                     MonitoringPhasePill(sig.monitoringPhase)
                     if (r.parsingStatus != "parsed") {

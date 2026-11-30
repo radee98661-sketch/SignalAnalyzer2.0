@@ -74,6 +74,7 @@ abstract class AppDatabase : RoomDatabase() {
             "verification_fast_phase_minutes" to "60",
             "verification_extended_interval_minutes" to "60",
             "verification_timeframe" to "1m",
+            "verification_entry_expiry_hours" to "6",
             "verification_expiry_hours" to "168",
             "automatic_verification_enabled" to "true",
             "verification_retry_minutes" to "15",

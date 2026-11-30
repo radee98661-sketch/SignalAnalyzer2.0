@@ -22,6 +22,7 @@ import com.example.domain.model.ParsedSignal
 import com.example.domain.model.TargetLevelPnl
 import com.example.domain.model.VerificationTimeline
 import com.example.domain.parser.DefaultRulesEngine
+import com.example.domain.verification.SignalLifecyclePolicy
 import com.example.domain.verification.VerifiableSignal
 import com.example.domain.verification.VerificationEngine
 import com.example.util.JsonUtils
@@ -1161,8 +1162,17 @@ class VerificationService(
         }
 
         val tolerance = core.getSetting("entry_tolerance")?.toDoubleOrNull() ?: 0.0
+        val entryExpiryHours = core.getSetting("verification_entry_expiry_hours")?.toLongOrNull()
+            ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
+        val entryValidUntil = SignalLifecyclePolicy.entryValidUntil(
+            signalStart = sigStart,
+            category = record.category,
+            symbol = record.symbol,
+            optionType = record.optionType,
+            entryExpiryHours = entryExpiryHours
+        )
         val vRes = VerificationEngine.verifyDetailed(
-            VerifiableSignal(
+            signal = VerifiableSignal(
                 direction = record.direction,
                 entryPrice = entryPrice,
                 additionalEntries = additionalEntries,
@@ -1170,13 +1180,20 @@ class VerificationService(
                 targets = targets,
                 entryMode = entryMode
             ),
-            candles,
-            tolerance
+            candles = candles,
+            tolerance = tolerance,
+            entryCutoffIso = entryValidUntil.toString()
         )
 
         var status = vRes.status
         var detail = vRes.detail
-        val candleTime = vRes.decisionTime
+        var candleTime = vRes.decisionTime
+        val evalNow = Instant.now()
+        if (status == "pending" && candles.isNotEmpty() && !evalNow.isBefore(entryValidUntil)) {
+            status = "entry_not_hit"
+            detail = "Entry not hit within ${entryExpiryHours}h / same-day window (valid until ${SignalLifecyclePolicy.formatIstCutoff(entryValidUntil)}). Trade automatically closed."
+            candleTime = candles.lastOrNull()?.candleTimestamp ?: entryValidUntil.toString()
+        }
 
         // Calculate per-level TP1/TP2/TP3 & SL money P&L and TP1-focused realized headline P&L
         val catKey = DefaultRulesEngine.normalizeSlCategory(record.category, record.symbol, record.optionType)
@@ -1358,6 +1375,51 @@ class VerificationService(
         )
         verDao.finishVerificationRun(runId, now, status, detail, candleTime)
 
+        // When verified manually (e.g. from Manual Needed filter), keep verification_schedules in sync
+        if (runType.equals("manual", ignoreCase = true)) {
+            val sched = verDao.getScheduleForSignal(signalId)
+            if (sched != null) {
+                val isDone = status in TERMINAL_STATUSES ||
+                    (status == "target_hit" && enrichedTimeline.allTargetsHit) ||
+                    (status == "target_hit" && enrichedTimeline.closedBySlAfterTp)
+                val expDt = TimeUtils.parseUtcInstant(sched.expiresAt)
+                val expired = expDt != null && !expDt.isAfter(evalNow)
+                val eligibleForAuto = SignalLifecyclePolicy.isEligibleForAutoMonitoring(
+                    signalStart = sigStart,
+                    now = evalNow,
+                    category = record.category,
+                    symbol = record.symbol,
+                    optionType = record.optionType,
+                    entryExpiryHours = entryExpiryHours
+                )
+                val statusNote = if (enrichedTimeline.closedBySlAfterTp) "target_hit_sl_closed" else status
+                when {
+                    isDone -> {
+                        verDao.completeScheduleCycle(sched.id, "completed", now, null, statusNote, now)
+                        eventBus.emit(AppEvent("schedule.changed", signalId, "completed", statusNote, now))
+                    }
+                    expired -> {
+                        verDao.completeScheduleCycle(sched.id, "expired", now, null, statusNote, now)
+                        eventBus.emit(AppEvent("schedule.changed", signalId, "expired", statusNote, now))
+                    }
+                    status == "historical_data_missing" -> {
+                        verDao.markScheduleManualRequired(sched.id, "Historical data missing — manual retry available", now)
+                        eventBus.emit(AppEvent("schedule.changed", signalId, "manual_required", statusNote, now))
+                    }
+                    status in setOf("entry_hit", "target_hit") -> {
+                        // Active open trade within expiry window — monitor hourly if not already scheduled
+                        val nextCheck = evalNow.plus(Duration.ofMinutes(60)).toString()
+                        verDao.completeScheduleCycle(sched.id, "scheduled", now, nextCheck, statusNote, now)
+                        eventBus.emit(AppEvent("schedule.changed", signalId, "scheduled", statusNote, now))
+                    }
+                    !eligibleForAuto -> {
+                        verDao.markScheduleManualRequired(sched.id, "Manual verification checked ($statusNote)", now)
+                        eventBus.emit(AppEvent("schedule.changed", signalId, "manual_required", statusNote, now))
+                    }
+                }
+            }
+        }
+
         eventBus.emit(AppEvent("signal.changed", signalId, status, detail, now))
 
         return ProcessSignalOutput(
@@ -1502,11 +1564,128 @@ class VerificationService(
         val nowIso = now.toString()
         val staleCutoff = now.minus(Duration.ofMinutes(5)).toString()
         val recovered = verDao.recoverStaleProcessingLeases(staleCutoff, nowIso)
-        // Promote any legacy manual_required schedules into zero-manual automatic monitoring
-        val promoted = verDao.promoteManualRequiredToScheduled(nowIso)
-        if (recovered > 0 || promoted > 0) {
-            eventBus.emit(AppEvent("schedule.changed", null, "reconciled", "recovered=$recovered, promoted=$promoted", nowIso))
+        val reconciled = reconcileStaleSchedules(now)
+        if (recovered > 0 || reconciled > 0) {
+            eventBus.emit(AppEvent("schedule.changed", null, "reconciled", "recovered=$recovered, reconciled=$reconciled", nowIso))
         }
+    }
+
+    /**
+     * Reconciles active `scheduled` rows across all 5 categories:
+     * 1. Already-terminal signals -> `completed`.
+     * 2. Untriggered signals past their same-day/6h entry validity window:
+     *    - If already checked with candles (`pending` + `lastVerifiedAt != null`) -> auto-close as `entry_not_hit` (`completed`).
+     *    - If from a previous day and never verified with market data -> demote to `manual_required` (zero auto API spam).
+     * 3. Any schedule past `expiresAt` -> `expired` (or `entry_not_hit` if checked without entry).
+     */
+    suspend fun reconcileStaleSchedules(now: Instant = Instant.now()): Int {
+        val core = db.coreDao()
+        val verDao = db.verificationDao()
+        val entryExpiryHours = core.getSetting("verification_entry_expiry_hours")?.toLongOrNull()
+            ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
+        val nowIso = now.toString()
+        val activeSchedules = verDao.getAllScheduled()
+        if (activeSchedules.isEmpty()) return 0
+
+        var changed = 0
+        for (sched in activeSchedules) {
+            val rec = core.getSignalJoinedById(sched.signalId)
+            if (rec == null) {
+                verDao.completeScheduleCycle(sched.id, "completed", nowIso, null, "missing", nowIso)
+                changed++
+                continue
+            }
+
+            val allTargetsHit = (rec.allTargetsHit ?: 0) == 1
+            val closedBySlAfterTp = (rec.closedBySlAfterTp ?: 0) == 1
+            val isTerminal = rec.verificationStatus in TERMINAL_STATUSES ||
+                (rec.verificationStatus == "target_hit" && (allTargetsHit || closedBySlAfterTp))
+            if (isTerminal) {
+                verDao.completeScheduleCycle(sched.id, "completed", nowIso, null, rec.verificationStatus, nowIso)
+                changed++
+                continue
+            }
+
+            val sigStart = TimeUtils.truncateToMinute(TimeUtils.notificationInstant(rec.notificationTime, rec.receivedAt))
+            val entryValidUntil = SignalLifecyclePolicy.entryValidUntil(
+                signalStart = sigStart,
+                category = rec.category,
+                symbol = rec.symbol,
+                optionType = rec.optionType,
+                entryExpiryHours = entryExpiryHours
+            )
+            val eligibleForAuto = SignalLifecyclePolicy.isEligibleForAutoMonitoring(
+                signalStart = sigStart,
+                now = now,
+                category = rec.category,
+                symbol = rec.symbol,
+                optionType = rec.optionType,
+                entryExpiryHours = entryExpiryHours
+            )
+            val expDt = TimeUtils.parseUtcInstant(sched.expiresAt)
+            val expired = expDt != null && !expDt.isAfter(now)
+            val hasEntered = !rec.entryHitAt.isNullOrBlank() || rec.verificationStatus in setOf("entry_hit", "target_hit")
+
+            if (!hasEntered && !now.isBefore(entryValidUntil)) {
+                val checkedAfterCutoff = rec.verificationStatus == "pending" && !sched.lastVerifiedAt.isNullOrBlank() &&
+                    TimeUtils.parseUtcInstant(sched.lastVerifiedAt)?.let { !it.isBefore(entryValidUntil) } == true
+                if (checkedAfterCutoff) {
+                    val closeDetail = "Entry not hit within ${entryExpiryHours}h / same-day window (valid until ${SignalLifecyclePolicy.formatIstCutoff(entryValidUntil)}). Trade automatically closed."
+                    core.updateSignalVerificationStatus(rec.id, "entry_not_hit", "entry_not_hit", nowIso)
+                    verDao.upsertTradeResult(
+                        signalId = rec.id,
+                        entryHitAt = null,
+                        targetHitAt = null,
+                        stopLossHitAt = null,
+                        eventsJson = rec.eventsJson ?: "[]",
+                        result = "entry_not_hit",
+                        detail = closeDetail,
+                        pnlAmount = 0.0,
+                        pnlCurrency = rec.pnlCurrency ?: "INR",
+                        tradesCount = 0,
+                        legsJson = rec.legsJson ?: "[]",
+                        maxTpHit = 0,
+                        allTargetsHit = 0,
+                        closedBySlAfterTp = 0,
+                        tp1PnlAmount = rec.tp1PnlAmount ?: 0.0,
+                        tp2PnlAmount = rec.tp2PnlAmount ?: 0.0,
+                        tp3PnlAmount = rec.tp3PnlAmount ?: 0.0,
+                        highestTpPnlAmount = 0.0,
+                        slPnlAmount = rec.slPnlAmount ?: 0.0,
+                        tpLevelsJson = rec.tpLevelsJson ?: "[]",
+                        updatedAt = nowIso
+                    )
+                    verDao.completeScheduleCycle(sched.id, "completed", nowIso, null, "entry_not_hit", nowIso)
+                    changed++
+                    continue
+                }
+                if (!eligibleForAuto) {
+                    verDao.markScheduleManualRequired(
+                        scheduleId = sched.id,
+                        lastResult = "Previous-day signal — manual market verification needed",
+                        updatedAt = nowIso
+                    )
+                    changed++
+                    continue
+                }
+            }
+
+            if (!hasEntered && !eligibleForAuto) {
+                verDao.markScheduleManualRequired(
+                    scheduleId = sched.id,
+                    lastResult = "Previous-day signal — manual market verification needed",
+                    updatedAt = nowIso
+                )
+                changed++
+                continue
+            }
+
+            if (expired) {
+                verDao.completeScheduleCycle(sched.id, "expired", nowIso, null, rec.verificationStatus, nowIso)
+                changed++
+            }
+        }
+        return changed
     }
 
     suspend fun runDueSchedules(): Int {
@@ -1519,14 +1698,16 @@ class VerificationService(
 
         val batchNow = Instant.now()
         val nowIso = batchNow.toString()
-        // Ensure zero manual work: promote any legacy manual_required schedules & recover stale leases
-        verDao.promoteManualRequiredToScheduled(nowIso)
+        // Recover stale crashed leases and demote/close any stale previous-day schedules before claiming jobs
         verDao.recoverStaleProcessingLeases(batchNow.minus(Duration.ofMinutes(5)).toString(), nowIso)
+        reconcileStaleSchedules(batchNow)
 
         val fastPhaseMins = settings["verification_fast_phase_minutes"]?.toLongOrNull() ?: 60L
         val extendedIntervalMins = settings["verification_extended_interval_minutes"]?.toLongOrNull() ?: 60L
         val defaultRepeatMins = settings["verification_repeat_minutes"]?.toLongOrNull() ?: 15L
         val retryMins = settings["verification_retry_minutes"]?.toLongOrNull() ?: 15L
+        val entryExpiryHours = settings["verification_entry_expiry_hours"]?.toLongOrNull()
+            ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
 
         val dueAll = verDao.getDueSchedules(nowIso)
         if (dueAll.isEmpty()) return 0
@@ -1603,6 +1784,7 @@ class VerificationService(
 
         suspend fun finalizeSchedule(
             job: com.example.data.local.VerificationScheduleEntity,
+            record: SignalJoinedRow?,
             provider: String,
             result: ProcessSignalOutput
         ) {
@@ -1614,13 +1796,34 @@ class VerificationService(
                 (result.status == "target_hit" && result.timeline?.closedBySlAfterTp == true) ||
                 expired
 
+            val startDt = TimeUtils.parseUtcInstant(job.signalStartAt) ?: current
+            val entryValidUntil = SignalLifecyclePolicy.entryValidUntil(
+                signalStart = startDt,
+                category = record?.category,
+                symbol = record?.symbol,
+                optionType = record?.optionType,
+                entryExpiryHours = entryExpiryHours
+            )
+            val eligibleForAuto = SignalLifecyclePolicy.isEligibleForAutoMonitoring(
+                signalStart = startDt,
+                now = current,
+                category = record?.category,
+                symbol = record?.symbol,
+                optionType = record?.optionType,
+                entryExpiryHours = entryExpiryHours
+            )
+            val hasEntered = result.status in setOf("entry_hit", "target_hit")
+
             val nextStatus: String
             val nextTime: String?
             if (isDone) {
                 nextStatus = if (!expired) "completed" else "expired"
                 nextTime = null
+            } else if (!hasEntered && !eligibleForAuto) {
+                // Past active day without entry/candles -> hand off cleanly to manual processing
+                nextStatus = "manual_required"
+                nextTime = null
             } else {
-                val startDt = TimeUtils.parseUtcInstant(job.signalStartAt) ?: current
                 val firstCheckDt = startDt.plus(Duration.ofMinutes(job.initialWaitMinutes.toLong()))
                 val ageMins = Duration.between(startDt, current).toMinutes()
                 val fastInterval = if (job.intervalMinutes > 0) job.intervalMinutes.toLong() else defaultRepeatMins
@@ -1630,6 +1833,11 @@ class VerificationService(
                     else -> extendedIntervalMins
                 }
                 var candidateNext = current.plus(Duration.ofMinutes(waitMins))
+                // For untriggered entries, schedule one final check right after entryValidUntil so it auto-closes promptly
+                if (!hasEntered && current.isBefore(entryValidUntil)) {
+                    val closeCheck = entryValidUntil.plusSeconds(30)
+                    if (candidateNext.isAfter(closeCheck)) candidateNext = closeCheck
+                }
                 // Align next scheduled check with active provider cooldown expiry so we never hammer early
                 val cdExpiry = activeProviderCooldown(provider).first
                 if (cdExpiry != null) {
@@ -1641,7 +1849,11 @@ class VerificationService(
                 nextTime = safeNext.toString()
             }
             val doneNow = TimeUtils.utcNowIso()
-            val statusNote = if (result.timeline?.closedBySlAfterTp == true) "target_hit_sl_closed" else result.status
+            val statusNote = when {
+                nextStatus == "manual_required" -> "Previous-day signal — manual market verification needed"
+                result.timeline?.closedBySlAfterTp == true -> "target_hit_sl_closed"
+                else -> result.status
+            }
             verDao.completeScheduleCycle(job.id, nextStatus, doneNow, nextTime, statusNote, doneNow)
             eventBus.emit(AppEvent("schedule.changed", job.signalId, nextStatus, statusNote, doneNow))
             processed++
@@ -1662,7 +1874,7 @@ class VerificationService(
             } else {
                 processSignal(info.job.signalId, "automatic", info.job.id)
             }
-            finalizeSchedule(info.job, info.provider, result)
+            finalizeSchedule(info.job, info.record, info.provider, result)
         }
 
         // 2. For providers currently in cooldown, evaluate against already-cached 1m candles only
@@ -1678,7 +1890,7 @@ class VerificationService(
                 skipNetworkFetch = true,
                 preFetchError = cdReason
             )
-            finalizeSchedule(info.job, info.provider, result)
+            finalizeSchedule(info.job, info.record, info.provider, result)
         }
 
         return processed
@@ -1731,7 +1943,7 @@ class VerificationService(
             return out
         }
 
-        val TERMINAL_STATUSES = setOf("stop_loss_hit", "ambiguous")
+        val TERMINAL_STATUSES = setOf("stop_loss_hit", "ambiguous", "entry_not_hit")
         val INDEX_BFO = setOf("SENSEX", "BANKEX")
         val INDEX_NFO = setOf("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50")
         val MCX_SYMBOLS = setOf(

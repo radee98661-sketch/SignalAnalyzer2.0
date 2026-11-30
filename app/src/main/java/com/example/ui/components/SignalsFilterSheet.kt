@@ -59,12 +59,14 @@ fun SignalsFilterSheet(
     val statusOptions = listOf(
         "" to "All Statuses",
         "needs_review" to "Needs Review",
+        "manual_needed" to "Manual Needed",
+        "scheduled" to "Monitoring",
         "entry_hit" to "Entry Hit",
         "target_hit" to "TP Hit",
         "stop_loss_hit" to "SL Hit",
+        "entry_not_hit" to "No Entry (Closed)",
         "pending" to "Pending",
-        "scheduled" to "Monitoring",
-        "manual_needed" to "Manual Needed",
+        "awaiting_market_data" to "Awaiting Data",
         "ambiguous" to "Ambiguous"
     )
     val milestoneOptions = listOf(

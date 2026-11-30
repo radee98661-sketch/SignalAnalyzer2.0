@@ -11,6 +11,7 @@ import com.example.data.provider.ProviderErrorClassifier
 import com.example.domain.model.*
 import com.example.domain.parser.DefaultRulesEngine
 import com.example.domain.parser.SignalParser
+import com.example.domain.verification.SignalLifecyclePolicy
 import com.example.util.JsonUtils
 import com.example.util.TimeUtils
 import kotlinx.coroutines.Dispatchers
@@ -497,6 +498,8 @@ class SignalRepository(
         val repeatMins = settings["verification_repeat_minutes"]?.toIntOrNull() ?: 15
         val fastPhaseMins = settings["verification_fast_phase_minutes"]?.toIntOrNull() ?: 60
         val extendedIntervalMins = settings["verification_extended_interval_minutes"]?.toIntOrNull() ?: 60
+        val entryExpiryHours = settings["verification_entry_expiry_hours"]?.toLongOrNull()
+            ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
         val rules = DefaultRulesEngine.rulesFromJson(settings["default_sl_rules"])
 
         val where = mutableListOf<String>()
@@ -532,9 +535,9 @@ class SignalRepository(
 
         when (val st = status.trim().lowercase(Locale.US)) {
             "needs_review" -> where += "(s.parsing_status = 'needs_review' OR s.manual_review_status = 'required')"
-            "manual_needed" -> where += "(s.parsing_status = 'needs_review' OR s.manual_review_status = 'required' OR vs.status = 'manual_required')"
+            "manual_needed" -> where += "(s.parsing_status = 'needs_review' OR s.manual_review_status = 'required' OR (vs.status = 'manual_required' AND s.verification_status NOT IN ('target_hit','stop_loss_hit','ambiguous','entry_not_hit')))"
             "scheduled" -> where += "(vs.status IN ('scheduled','processing') OR vs.next_scheduled_at IS NOT NULL)"
-            "pending", "awaiting_market_data", "historical_data_missing", "entry_hit", "target_hit", "stop_loss_hit", "ambiguous" -> {
+            "pending", "awaiting_market_data", "historical_data_missing", "entry_hit", "target_hit", "stop_loss_hit", "entry_not_hit", "ambiguous" -> {
                 where += "s.verification_status = ?"
                 args += st
             }
@@ -560,7 +563,7 @@ class SignalRepository(
         }
 
         val rawRows = db.coreDao().querySignalsJoined(SimpleSQLiteQuery(sql, args.toTypedArray()))
-        val enriched = rawRows.map { enrichSignal(it, initialWait, repeatMins, fastPhaseMins, extendedIntervalMins, rules) }
+        val enriched = rawRows.map { enrichSignal(it, initialWait, repeatMins, fastPhaseMins, extendedIntervalMins, rules, entryExpiryHours) }
         return when (tpFilter.trim().lowercase(Locale.US)) {
             "tp1_plus" -> enriched.filter { it.maxTpHit >= 1 }
             "tp2_plus" -> enriched.filter { it.maxTpHit >= 2 }
@@ -1094,12 +1097,21 @@ class SignalRepository(
         val settings = core.getAllSettings().associate { it.key to it.value }
         val initial = settings["verification_initial_wait_minutes"]?.toIntOrNull() ?: 15
         val interval = settings["verification_repeat_minutes"]?.toIntOrNull() ?: 15
+        val entryExpiryHours = settings["verification_entry_expiry_hours"]?.toLongOrNull()
+            ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
         val expiry = settings["verification_expiry_hours"]?.toLongOrNull() ?: 168L
         val first = sigDt.plus(Duration.ofMinutes(initial.toLong()))
         val expires = sigDt.plus(Duration.ofHours(expiry))
         val now = Instant.now()
-        // Zero-manual self-monitoring: wait 15m idle for fresh signals, immediate catch-up for older signals
-        val nextAt = if (first.isAfter(now)) first else now
+        val eligibleForAuto = SignalLifecyclePolicy.isEligibleForAutoMonitoring(
+            signalStart = sigDt,
+            now = now,
+            category = item.category,
+            symbol = item.symbol,
+            optionType = item.optionType,
+            entryExpiryHours = entryExpiryHours
+        )
+        val nextAt = if (eligibleForAuto) (if (first.isAfter(now)) first else now).toString() else null
 
         verDao.insertSchedule(
             VerificationScheduleEntity(
@@ -1109,10 +1121,10 @@ class SignalRepository(
                 intervalMinutes = interval,
                 timeframe = settings["verification_timeframe"] ?: "1m",
                 firstScheduledAt = first.toString(),
-                nextScheduledAt = nextAt.toString(),
+                nextScheduledAt = nextAt,
                 expiresAt = expires.toString(),
-                status = "scheduled",
-                lastResult = null,
+                status = if (eligibleForAuto) "scheduled" else "manual_required",
+                lastResult = if (eligibleForAuto) null else "Previous-day signal — manual market verification needed",
                 createdAt = nowIso,
                 updatedAt = nowIso
             )
@@ -1871,7 +1883,8 @@ class SignalRepository(
         repeatMins: Int,
         fastPhaseMins: Int = 60,
         extendedIntervalMins: Int = 60,
-        rules: Map<String, DefaultSlCategoryRule> = emptyMap()
+        rules: Map<String, DefaultSlCategoryRule> = emptyMap(),
+        entryExpiryHours: Long = SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
     ): EnrichedSignal {
         val nowUtc = Instant.now()
         val sigDt = TimeUtils.notificationInstant(row.notificationTime, row.receivedAt)
@@ -1880,9 +1893,12 @@ class SignalRepository(
         val closedBySlAfterTp = (row.closedBySlAfterTp ?: 0) == 1
         val allTargetsHit = (row.allTargetsHit ?: 0) == 1
         val maxTpHit = row.maxTpHit ?: 0
-        val isAutoScheduled = sStatus in setOf("scheduled", "processing") || !row.nextScheduledAt.isNullOrBlank()
+        val isTerminalStatus = row.verificationStatus in setOf("stop_loss_hit", "ambiguous", "entry_not_hit") ||
+            allTargetsHit || closedBySlAfterTp
+        val isAutoScheduled = !isTerminalStatus && (sStatus in setOf("scheduled", "processing") || !row.nextScheduledAt.isNullOrBlank())
         val isRecent = ageMins <= fastPhaseMins.toDouble()
-        val isManualNeeded = row.parsingStatus == "needs_review" || row.manualReviewStatus == "required"
+        val isManualMarket = sStatus == "manual_required" && !isTerminalStatus && row.verificationStatus != "target_hit"
+        val isManualNeeded = row.parsingStatus == "needs_review" || row.manualReviewStatus == "required" || isManualMarket
         val expl = row.parsingExplanation.orEmpty()
         val targets = JsonUtils.jsonToDoubleList(row.targets)
         val additionalEntries = JsonUtils.jsonToDoubleList(row.additionalEntries)
@@ -1892,11 +1908,9 @@ class SignalRepository(
         val firstDt = row.firstScheduledAt?.let { TimeUtils.parseUtcInstant(it) }
             ?: sigDt.plus(Duration.ofMinutes(initialWait.toLong()))
         val monitoringPhase = when {
-            sStatus == "completed" ||
-                row.verificationStatus in setOf("stop_loss_hit", "ambiguous") ||
-                allTargetsHit ||
-                closedBySlAfterTp -> "completed"
+            sStatus == "completed" || isTerminalStatus -> "completed"
             sStatus == "expired" -> "expired"
+            isManualMarket -> "manual_required"
             isAutoScheduled && nowUtc.isBefore(firstDt) -> "idle_15m"
             isAutoScheduled && ageMins < fastPhaseMins.toDouble() -> "fast_15m"
             isAutoScheduled -> "hourly_1h"
@@ -1981,7 +1995,8 @@ class SignalRepository(
                 monitoringPhase = monitoringPhase,
                 maxTpHit = maxTpHit,
                 allTargetsHit = allTargetsHit,
-                closedBySlAfterTp = closedBySlAfterTp
+                closedBySlAfterTp = closedBySlAfterTp,
+                entryExpiryHours = entryExpiryHours
             ),
             maxTpHit = maxTpHit,
             allTargetsHit = allTargetsHit,
@@ -2005,7 +2020,8 @@ class SignalRepository(
         monitoringPhase: String,
         maxTpHit: Int,
         allTargetsHit: Boolean,
-        closedBySlAfterTp: Boolean
+        closedBySlAfterTp: Boolean,
+        entryExpiryHours: Long = SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
     ): String {
         val pStatus = row.parsingStatus
         val vStatus = row.verificationStatus
@@ -2025,7 +2041,26 @@ class SignalRepository(
         if (vStatus == "stop_loss_hit") {
             return "${tradeDetail ?: "Stop loss hit."} Monitoring automatically stopped."
         }
+        if (vStatus == "entry_not_hit") {
+            return tradeDetail ?: "Entry not hit within the validity window (${entryExpiryHours}h / same-day cutoff). Trade automatically closed."
+        }
         if (vStatus == "historical_data_missing" && !tradeDetail.isNullOrBlank()) return tradeDetail
+
+        val sigDt = TimeUtils.notificationInstant(row.notificationTime, row.receivedAt)
+        val entryCutoffLabel = SignalLifecyclePolicy.formatIstCutoff(
+            SignalLifecyclePolicy.entryValidUntil(sigDt, row.category, row.symbol, row.optionType, entryExpiryHours)
+        )
+
+        if (monitoringPhase == "manual_required") {
+            val detailHint = tradeDetail?.trim()?.takeIf {
+                it.isNotEmpty() && !it.equals("Awaiting market data.", ignoreCase = true)
+            }
+            return if (detailHint != null) {
+                "Manual intervention needed (previous-day signal): $detailHint — tap Verify & Chart or bulk-select from the Manual Needed filter."
+            } else {
+                "Manual intervention needed (previous-day signal): auto-monitoring runs for active same-day signals only. Tap Verify & Chart or use the Manual Needed filter."
+            }
+        }
 
         val cadenceLabel = when (monitoringPhase) {
             "idle_15m" -> "Idle wait (${initialWait}m before first fetch)"
@@ -2047,7 +2082,7 @@ class SignalRepository(
                 specificDetail != null ->
                     specificDetail
                 monitoringPhase == "idle_15m" && !nextAt.isNullOrBlank() ->
-                    "Idle wait (${initialWait}m): no candles fetched yet. First automatic check at $nextAt, then every ${repeatMins}m for 1h and hourly after."
+                    "Idle wait (${initialWait}m): no candles fetched yet. First automatic check at $nextAt (entry valid until $entryCutoffLabel)."
                 !nextAt.isNullOrBlank() ->
                     "$cadenceLabel — awaiting market data. Next automatic fetch: $nextAt."
                 !lastRes.isNullOrBlank() ->
@@ -2055,7 +2090,7 @@ class SignalRepository(
                 else -> "Awaiting market data — self-monitored automatically."
             }
             "pending" -> if (!nextAt.isNullOrBlank()) {
-                "$cadenceLabel — entry price not touched yet. Next automatic check: $nextAt."
+                "$cadenceLabel — entry price not touched yet (valid until $entryCutoffLabel). Next automatic check: $nextAt."
             } else tradeDetail ?: "Candles checked; entry price was not touched."
             "entry_hit" -> if (!nextAt.isNullOrBlank()) {
                 "$cadenceLabel — entry hit! Monitoring for TP1/TP2/TP3/SL (next check: $nextAt)."

@@ -39,16 +39,22 @@ object VerificationEngine {
         targets: List<Double>,
         candles: List<Candle>,
         tolerance: Double,
-        forceMarketOpen: Boolean
+        forceMarketOpen: Boolean,
+        entryCutoffIso: String? = null
     ): SingleLegEvaluation {
         var entryIdx: Int? = null
         var entryTs: String? = null
 
         if (forceMarketOpen && candles.isNotEmpty()) {
-            entryIdx = 0
-            entryTs = candles[0].candleTimestamp
+            if (entryCutoffIso == null || candles[0].candleTimestamp <= entryCutoffIso) {
+                entryIdx = 0
+                entryTs = candles[0].candleTimestamp
+            }
         } else {
             for (idx in candles.indices) {
+                if (entryCutoffIso != null && candles[idx].candleTimestamp > entryCutoffIso) {
+                    break
+                }
                 if (touched(candles[idx], entryVal, tolerance)) {
                     entryIdx = idx
                     entryTs = candles[idx].candleTimestamp
@@ -225,7 +231,8 @@ object VerificationEngine {
     fun verifyDetailed(
         signal: VerifiableSignal,
         candles: List<Candle>,
-        tolerance: Double = 0.0
+        tolerance: Double = 0.0,
+        entryCutoffIso: String? = null
     ): VerificationResult {
         val direction = (signal.direction ?: "").trim().uppercase(Locale.US)
         val entryMode = signal.entryMode.trim().lowercase(Locale.US).ifEmpty { "limit" }
@@ -260,7 +267,16 @@ object VerificationEngine {
             return VerificationResult("awaiting_market_data", "Awaiting market data.", null, emptyTimeline)
         }
         if (entries.isEmpty() && entryMode == "market_now") {
-            entries += candles[0].open
+            if (entryCutoffIso == null || candles[0].candleTimestamp <= entryCutoffIso) {
+                entries += candles[0].open
+            } else {
+                return VerificationResult(
+                    status = "pending",
+                    detail = "No market candle arrived within entry validity window.",
+                    decisionTime = null,
+                    timeline = emptyTimeline
+                )
+            }
         }
 
         val legs = mutableListOf<LegResult>()
@@ -275,7 +291,8 @@ object VerificationEngine {
                 targets = targets,
                 candles = candles,
                 tolerance = tol,
-                forceMarketOpen = (entryMode == "market_now" && idx == 0)
+                forceMarketOpen = (entryMode == "market_now" && idx == 0),
+                entryCutoffIso = entryCutoffIso
             )
             allEvents.addAll(eval.events)
             legs.add(eval.legResult)

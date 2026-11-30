@@ -769,6 +769,28 @@ interface VerificationDao {
     )
     suspend fun recoverStaleProcessingLeases(staleBeforeIso: String, updatedAt: String): Int
 
+    @Query("SELECT * FROM verification_schedules WHERE status = 'scheduled'")
+    suspend fun getAllScheduled(): List<VerificationScheduleEntity>
+
+    @Query(
+        "UPDATE verification_schedules SET status = 'manual_required', next_scheduled_at = NULL, " +
+            "locked_at = NULL, last_result = :lastResult, updated_at = :updatedAt WHERE id = :scheduleId"
+    )
+    suspend fun markScheduleManualRequired(scheduleId: Long, lastResult: String, updatedAt: String)
+
+    @Query(
+        "UPDATE verification_schedules SET signal_start_at = :startAt, first_scheduled_at = :firstAt, " +
+            "next_scheduled_at = NULL, status = 'manual_required', locked_at = NULL, last_result = :lastResult, " +
+            "updated_at = :updatedAt WHERE signal_id = :signalId"
+    )
+    suspend fun markSignalManualRequired(
+        signalId: Long,
+        startAt: String,
+        firstAt: String,
+        lastResult: String,
+        updatedAt: String
+    )
+
     @Query(
         "SELECT * FROM verification_schedules WHERE status = 'scheduled' AND next_scheduled_at <= :nowIso " +
             "AND (expires_at IS NULL OR expires_at > :nowIso) ORDER BY signal_start_at ASC, next_scheduled_at ASC LIMIT 75"

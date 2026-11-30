@@ -443,6 +443,7 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
     var repeatMins by remember { mutableStateOf("15") }
     var fastPhaseMins by remember { mutableStateOf("60") }
     var extendedIntervalMins by remember { mutableStateOf("60") }
+    var entryExpiryHours by remember { mutableStateOf("6") }
     var expiryHours by remember { mutableStateOf("168") }
     var dupWindow by remember { mutableStateOf("10") }
     var tolerance by remember { mutableStateOf("0") }
@@ -453,6 +454,7 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
         repeatMins = settings["verification_repeat_minutes"] ?: "15"
         fastPhaseMins = settings["verification_fast_phase_minutes"] ?: "60"
         extendedIntervalMins = settings["verification_extended_interval_minutes"] ?: "60"
+        entryExpiryHours = settings["verification_entry_expiry_hours"] ?: "6"
         expiryHours = settings["verification_expiry_hours"] ?: "168"
         dupWindow = settings["duplicate_window_minutes"] ?: "10"
         tolerance = settings["entry_tolerance"] ?: "0"
@@ -467,7 +469,7 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
         item {
             SectionCard(
                 title = "Verification & Two-Phase Scheduler",
-                subtitle = "Zero-manual self-monitoring: idle wait first, then fast checks during the first hour, then hourly checks until closed."
+                subtitle = "Same-day auto-monitoring: idle wait first, fast checks in hour 1, hourly after. Untriggered entries auto-close after Entry Valid (hrs) or market close; previous-day signals are tagged Manual Needed."
             ) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = initialWait, onValueChange = { initialWait = it }, label = { Text("Idle Wait (m)") }, modifier = Modifier.weight(1f), singleLine = true)
@@ -478,10 +480,19 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
                     OutlinedTextField(value = extendedIntervalMins, onValueChange = { extendedIntervalMins = it }, label = { Text("Hourly Interval (m)") }, modifier = Modifier.weight(1f), singleLine = true)
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = expiryHours, onValueChange = { expiryHours = it }, label = { Text("Expiry (hrs)") }, modifier = Modifier.weight(1f), singleLine = true)
-                    OutlinedTextField(value = dupWindow, onValueChange = { dupWindow = it }, label = { Text("Dup Window (m)") }, modifier = Modifier.weight(1f), singleLine = true)
+                    OutlinedTextField(
+                        value = entryExpiryHours,
+                        onValueChange = { entryExpiryHours = it },
+                        label = { Text("Entry Valid (hrs)") },
+                        modifier = Modifier.weight(1f).testTag("settings_entry_expiry_hours"),
+                        singleLine = true
+                    )
+                    OutlinedTextField(value = expiryHours, onValueChange = { expiryHours = it }, label = { Text("Trade Expiry (hrs)") }, modifier = Modifier.weight(1f), singleLine = true)
                 }
-                OutlinedTextField(value = tolerance, onValueChange = { tolerance = it }, label = { Text("Entry Tolerance") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = dupWindow, onValueChange = { dupWindow = it }, label = { Text("Dup Window (m)") }, modifier = Modifier.weight(1f), singleLine = true)
+                    OutlinedTextField(value = tolerance, onValueChange = { tolerance = it }, label = { Text("Entry Tolerance") }, modifier = Modifier.weight(1f), singleLine = true)
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -498,6 +509,7 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
                                 "verification_repeat_minutes" to repeatMins.trim(),
                                 "verification_fast_phase_minutes" to fastPhaseMins.trim(),
                                 "verification_extended_interval_minutes" to extendedIntervalMins.trim(),
+                                "verification_entry_expiry_hours" to entryExpiryHours.trim(),
                                 "verification_expiry_hours" to expiryHours.trim(),
                                 "duplicate_window_minutes" to dupWindow.trim(),
                                 "entry_tolerance" to tolerance.trim(),

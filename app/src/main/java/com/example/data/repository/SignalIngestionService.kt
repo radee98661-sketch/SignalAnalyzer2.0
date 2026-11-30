@@ -13,6 +13,7 @@ import com.example.domain.model.ParsedSignal
 import com.example.domain.model.SourceNotificationRow
 import com.example.domain.parser.DefaultRulesEngine
 import com.example.domain.parser.SignalParser
+import com.example.domain.verification.SignalLifecyclePolicy
 import com.example.util.JsonUtils
 import com.example.util.TimeUtils
 import java.time.Duration
@@ -117,6 +118,8 @@ class SignalIngestionService(
                     val settings = core.getAllSettings().associate { it.key to it.value }
                     val initialWait = settings["verification_initial_wait_minutes"]?.toIntOrNull() ?: 15
                     val repeatMinutes = settings["verification_repeat_minutes"]?.toIntOrNull() ?: 15
+                    val entryExpiryHours = settings["verification_entry_expiry_hours"]?.toLongOrNull()
+                        ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
                     val expiryHours = settings["verification_expiry_hours"]?.toLongOrNull() ?: 168L
                     val timeframe = settings["verification_timeframe"] ?: "1m"
                     val firstSched = incomingTime.plus(Duration.ofMinutes(initialWait.toLong()))
@@ -181,38 +184,76 @@ class SignalIngestionService(
                                 item.direction in setOf("BUY", "SELL") &&
                                 (item.entryPrice != null || item.entryMode == "market_now")
                             if (canVerify) {
-                                val isIdleWait = firstSched.isAfter(nowInstant)
-                                val nextTime = if (isIdleWait) firstSched.toString() else nowInstant.toString()
+                                val eligibleForAuto = SignalLifecyclePolicy.isEligibleForAutoMonitoring(
+                                    signalStart = incomingTime,
+                                    now = nowInstant,
+                                    category = effCat,
+                                    symbol = item.symbol,
+                                    optionType = item.optionType,
+                                    entryExpiryHours = entryExpiryHours
+                                )
                                 val existingSched = verDao.getScheduleForSignal(sigId)
-                                if (existingSched == null) {
-                                    verDao.insertSchedule(
-                                        VerificationScheduleEntity(
+                                if (eligibleForAuto) {
+                                    val isIdleWait = firstSched.isAfter(nowInstant)
+                                    val nextTime = if (isIdleWait) firstSched.toString() else nowInstant.toString()
+                                    if (existingSched == null) {
+                                        verDao.insertSchedule(
+                                            VerificationScheduleEntity(
+                                                signalId = sigId,
+                                                signalStartAt = incomingTime.toString(),
+                                                initialWaitMinutes = initialWait,
+                                                intervalMinutes = repeatMinutes,
+                                                timeframe = timeframe,
+                                                firstScheduledAt = firstSched.toString(),
+                                                nextScheduledAt = nextTime,
+                                                expiresAt = expiresAt.toString(),
+                                                status = "scheduled",
+                                                lastResult = if (isIdleWait) {
+                                                    "Idle wait (${initialWait}m) after edited message"
+                                                } else {
+                                                    "Queued for catch-up verification after message edit"
+                                                },
+                                                createdAt = nowIso,
+                                                updatedAt = nowIso
+                                            )
+                                        )
+                                    } else {
+                                        verDao.rescheduleSignal(
                                             signalId = sigId,
-                                            signalStartAt = incomingTime.toString(),
-                                            initialWaitMinutes = initialWait,
-                                            intervalMinutes = repeatMinutes,
-                                            timeframe = timeframe,
-                                            firstScheduledAt = firstSched.toString(),
-                                            nextScheduledAt = nextTime,
-                                            expiresAt = expiresAt.toString(),
-                                            status = "scheduled",
-                                            lastResult = if (isIdleWait) {
-                                                "Idle wait (${initialWait}m) after edited message"
-                                            } else {
-                                                "Queued for catch-up verification after message edit"
-                                            },
-                                            createdAt = nowIso,
+                                            startAt = incomingTime.toString(),
+                                            firstAt = firstSched.toString(),
+                                            nextAt = nextTime,
                                             updatedAt = nowIso
                                         )
-                                    )
+                                    }
                                 } else {
-                                    verDao.rescheduleSignal(
-                                        signalId = sigId,
-                                        startAt = incomingTime.toString(),
-                                        firstAt = firstSched.toString(),
-                                        nextAt = nextTime,
-                                        updatedAt = nowIso
-                                    )
+                                    val manualReason = "Previous-day signal — manual market verification needed"
+                                    if (existingSched == null) {
+                                        verDao.insertSchedule(
+                                            VerificationScheduleEntity(
+                                                signalId = sigId,
+                                                signalStartAt = incomingTime.toString(),
+                                                initialWaitMinutes = initialWait,
+                                                intervalMinutes = repeatMinutes,
+                                                timeframe = timeframe,
+                                                firstScheduledAt = firstSched.toString(),
+                                                nextScheduledAt = null,
+                                                expiresAt = expiresAt.toString(),
+                                                status = "manual_required",
+                                                lastResult = manualReason,
+                                                createdAt = nowIso,
+                                                updatedAt = nowIso
+                                            )
+                                        )
+                                    } else {
+                                        verDao.markSignalManualRequired(
+                                            signalId = sigId,
+                                            startAt = incomingTime.toString(),
+                                            firstAt = firstSched.toString(),
+                                            lastResult = manualReason,
+                                            updatedAt = nowIso
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -339,6 +380,8 @@ class SignalIngestionService(
             val settings = core.getAllSettings().associate { it.key to it.value }
             val initialWait = settings["verification_initial_wait_minutes"]?.toIntOrNull() ?: 15
             val repeatMinutes = settings["verification_repeat_minutes"]?.toIntOrNull() ?: 15
+            val entryExpiryHours = settings["verification_entry_expiry_hours"]?.toLongOrNull()
+                ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
             val expiryHours = settings["verification_expiry_hours"]?.toLongOrNull() ?: 168L
             val timeframe = settings["verification_timeframe"] ?: "1m"
 
@@ -376,29 +419,56 @@ class SignalIngestionService(
                     (item.entryPrice != null || item.entryMode == "market_now")
 
                 if (canVerify) {
-                    val isIdleWait = firstSched.isAfter(nowInstant)
-                    val nextTime = if (isIdleWait) firstSched.toString() else nowInstant.toString()
-                    val lastRes = if (isIdleWait) {
-                        "Idle wait (${initialWait}m) before first candle check"
-                    } else {
-                        "Queued for immediate catch-up verification"
-                    }
-                    verDao.insertSchedule(
-                        VerificationScheduleEntity(
-                            signalId = signalId,
-                            signalStartAt = incomingTime.toString(),
-                            initialWaitMinutes = initialWait,
-                            intervalMinutes = repeatMinutes,
-                            timeframe = timeframe,
-                            firstScheduledAt = firstSched.toString(),
-                            nextScheduledAt = nextTime,
-                            expiresAt = expiresAt.toString(),
-                            status = "scheduled",
-                            lastResult = lastRes,
-                            createdAt = nowIso,
-                            updatedAt = nowIso
-                        )
+                    val eligibleForAuto = SignalLifecyclePolicy.isEligibleForAutoMonitoring(
+                        signalStart = incomingTime,
+                        now = nowInstant,
+                        category = rawCat,
+                        symbol = item.symbol,
+                        optionType = item.optionType,
+                        entryExpiryHours = entryExpiryHours
                     )
+                    if (eligibleForAuto) {
+                        val isIdleWait = firstSched.isAfter(nowInstant)
+                        val nextTime = if (isIdleWait) firstSched.toString() else nowInstant.toString()
+                        val lastRes = if (isIdleWait) {
+                            "Idle wait (${initialWait}m) before first candle check"
+                        } else {
+                            "Queued for same-day catch-up verification"
+                        }
+                        verDao.insertSchedule(
+                            VerificationScheduleEntity(
+                                signalId = signalId,
+                                signalStartAt = incomingTime.toString(),
+                                initialWaitMinutes = initialWait,
+                                intervalMinutes = repeatMinutes,
+                                timeframe = timeframe,
+                                firstScheduledAt = firstSched.toString(),
+                                nextScheduledAt = nextTime,
+                                expiresAt = expiresAt.toString(),
+                                status = "scheduled",
+                                lastResult = lastRes,
+                                createdAt = nowIso,
+                                updatedAt = nowIso
+                            )
+                        )
+                    } else {
+                        verDao.insertSchedule(
+                            VerificationScheduleEntity(
+                                signalId = signalId,
+                                signalStartAt = incomingTime.toString(),
+                                initialWaitMinutes = initialWait,
+                                intervalMinutes = repeatMinutes,
+                                timeframe = timeframe,
+                                firstScheduledAt = firstSched.toString(),
+                                nextScheduledAt = null,
+                                expiresAt = expiresAt.toString(),
+                                status = "manual_required",
+                                lastResult = "Previous-day signal — manual market verification needed",
+                                createdAt = nowIso,
+                                updatedAt = nowIso
+                            )
+                        )
+                    }
                 }
             }
 

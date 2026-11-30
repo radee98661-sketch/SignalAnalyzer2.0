@@ -209,7 +209,7 @@ class IngestionAndScheduleTest {
     }
 
     @Test
-    fun `schedules all signals automatically regardless of age recovers stale leases and promotes legacy manual_required`() = runBlocking {
+    fun `schedules same-day signals automatically tags previous-day signals manual_required and recovers stale leases`() = runBlocking {
         val now = Instant.now()
         val freshRow = SourceNotificationRow(
             receivedAt = now.toString(),
@@ -229,40 +229,46 @@ class IngestionAndScheduleTest {
         assertEquals(freshFirst, freshNext)
         assertTrue(Duration.between(now, freshNext).toMinutes() in 14..15)
 
-        // Older imported signal (2h old) also enters automatic scheduled monitoring with immediate catch-up
-        val oldTime = now.minus(Duration.ofHours(2))
-        val oldRow = freshRow.copy(
-            receivedAt = oldTime.toString(),
-            notificationTime = oldTime.toString(),
-            notificationId = "old-1"
+        // Same-day recent signal (2h old) enters automatic scheduled monitoring with immediate catch-up
+        val recentTime = now.minus(Duration.ofHours(2))
+        val recentRow = freshRow.copy(
+            receivedAt = recentTime.toString(),
+            notificationTime = recentTime.toString(),
+            notificationId = "recent-1"
         )
-        val (oldRawId, _) = ingestion.ingest(oldRow)
-        val oldSigId = db.coreDao().getSignalsByRawId(oldRawId!!).first().id
-        val oldSched = db.verificationDao().getScheduleForSignal(oldSigId)!!
-        assertEquals("scheduled", oldSched.status)
-        assertTrue(!TimeUtils.parseUtcInstant(oldSched.nextScheduledAt)!!.isAfter(Instant.now().plusSeconds(5)))
+        val (recentRawId, _) = ingestion.ingest(recentRow)
+        val recentSigId = db.coreDao().getSignalsByRawId(recentRawId!!).first().id
+        val recentSched = db.verificationDao().getScheduleForSignal(recentSigId)!!
+        assertEquals("scheduled", recentSched.status)
+        assertTrue(!TimeUtils.parseUtcInstant(recentSched.nextScheduledAt)!!.isAfter(Instant.now().plusSeconds(5)))
 
-        // Simulate a stale crashed "processing" lease AND a legacy "manual_required" schedule
+        // Previous-day historical signal (3 days old) is imported & parsed but tagged manual_required (no auto-polling)
+        val historicalTime = now.minus(Duration.ofDays(3))
+        val historicalRow = freshRow.copy(
+            receivedAt = historicalTime.toString(),
+            notificationTime = historicalTime.toString(),
+            notificationId = "hist-3d-1"
+        )
+        val (histRawId, _) = ingestion.ingest(historicalRow)
+        val histSigId = db.coreDao().getSignalsByRawId(histRawId!!).first().id
+        val histSched = db.verificationDao().getScheduleForSignal(histSigId)!!
+        assertEquals("manual_required", histSched.status)
+        assertNull(histSched.nextScheduledAt)
+
+        // Simulate a stale crashed "processing" lease on the fresh signal
         val staleLockedAt = now.minus(Duration.ofMinutes(10)).toString()
         val verService = VerificationService(db, secretStore, stubProviders, eventBus)
         assertEquals(1, db.verificationDao().claimSchedule(freshSched.id, staleLockedAt))
-        db.verificationDao().completeScheduleCycle(
-            scheduleId = oldSched.id,
-            status = "manual_required",
-            verifiedAt = now.toString(),
-            nextAt = null,
-            lastResult = null,
-            updatedAt = now.toString()
-        )
 
         verService.reconcileOnStartup()
         val recovered = db.verificationDao().getScheduleForSignal(freshSigId)!!
         assertEquals("scheduled", recovered.status)
         assertNull(recovered.lockedAt)
 
-        val promoted = db.verificationDao().getScheduleForSignal(oldSigId)!!
-        assertEquals("scheduled", promoted.status)
-        assertNotNull(promoted.nextScheduledAt)
+        // Previous-day manual_required schedule stays manual_required (never auto-promoted)
+        val stillManual = db.verificationDao().getScheduleForSignal(histSigId)!!
+        assertEquals("manual_required", stillManual.status)
+        assertNull(stillManual.nextScheduledAt)
     }
 
     @Test

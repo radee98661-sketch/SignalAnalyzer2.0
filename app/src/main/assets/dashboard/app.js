@@ -329,12 +329,13 @@ function statusBadge(status, isManualNeeded, isAutoScheduled, closedBySlAfterTp 
   const map = {
     target_hit: ['TP Hit', 'badge-green'],
     stop_loss_hit: ['SL Hit', 'badge-red'],
+    entry_not_hit: ['No Entry (Closed)', 'badge-muted'],
     entry_hit: ['Entry Hit', 'badge-blue'],
     ambiguous: ['Ambiguous', 'badge-orange'],
     awaiting_market_data: ['Awaiting Data', 'badge-orange'],
     historical_data_missing: ['No Historical Data', 'badge-muted'],
     pending: [
-      isManualNeeded ? 'Review Needed' : isAutoScheduled ? 'Monitoring' : 'Pending',
+      isManualNeeded ? 'Manual Needed' : isAutoScheduled ? 'Monitoring' : 'Pending',
       isManualNeeded ? 'badge-orange' : isAutoScheduled ? 'badge-blue' : 'badge-muted'
     ],
   };
@@ -347,6 +348,7 @@ function phaseBadge(phase) {
     idle_15m: ['Idle 15m', ''],
     fast_15m: ['15m Fast', ''],
     hourly_1h: ['1h Monitor', 'phase-hourly'],
+    manual_required: ['Manual Needed', 'phase-hourly'],
     completed: ['Auto-Stopped', 'phase-done'],
     expired: ['Expired', 'phase-done'],
   };

@@ -242,7 +242,8 @@ fun VerificationStatusPill(
     isManualNeeded: Boolean,
     isAutoScheduled: Boolean,
     closedBySlAfterTp: Boolean = false,
-    maxTpHit: Int = 0
+    maxTpHit: Int = 0,
+    monitoringPhase: String = ""
 ) {
     val (label, bg, fg) = when {
         status == "target_hit" && closedBySlAfterTp ->
@@ -251,11 +252,17 @@ fun VerificationStatusPill(
             Triple("TP$maxTpHit Hit", EmeraldContainer, EmeraldAccent)
         status == "target_hit" -> Triple("TP Hit", EmeraldContainer, EmeraldAccent)
         status == "stop_loss_hit" -> Triple("SL Hit", CoralContainer, CoralRed)
+        status == "entry_not_hit" -> Triple("No Entry (Closed)", NavyCardElevated, TextSecondary)
         status == "entry_hit" -> Triple("Entry Hit", SignalBlueContainer, SignalBlue)
         status == "ambiguous" -> Triple("Ambiguous", AmberContainer, AmberWarn)
-        status == "awaiting_market_data" -> Triple("Awaiting Data", AmberContainer, AmberWarn)
+        status == "awaiting_market_data" -> if (monitoringPhase == "manual_required") {
+            Triple("Manual Verify", AmberContainer, AmberWarn)
+        } else {
+            Triple("Awaiting Data", AmberContainer, AmberWarn)
+        }
         status == "historical_data_missing" -> Triple("No Historical Data", NavyCardElevated, TextSecondary)
         status == "pending" -> when {
+            monitoringPhase == "manual_required" -> Triple("Manual Verify", AmberContainer, AmberWarn)
             isManualNeeded -> Triple("Review Needed", AmberContainer, AmberWarn)
             isAutoScheduled -> Triple("Monitoring", SignalBlueContainer, SignalBlue)
             else -> Triple("Pending", NavyCardElevated, TextSecondary)
@@ -271,6 +278,7 @@ fun MonitoringPhasePill(phase: String) {
         "idle_15m" -> Triple("Idle 15m", NavyCardElevated, SignalBlue)
         "fast_15m" -> Triple("15m Fast", SignalBlueContainer, SignalBlue)
         "hourly_1h" -> Triple("1h Monitor", AmberContainer, AmberWarn)
+        "manual_required" -> Triple("Manual Needed", AmberContainer, AmberWarn)
         "completed" -> Triple("Auto-Stopped", NavyCardElevated, TextSecondary)
         "expired" -> Triple("Expired", NavyCardElevated, TextSecondary)
         else -> return

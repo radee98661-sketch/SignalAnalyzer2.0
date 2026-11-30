@@ -771,7 +771,7 @@ interface VerificationDao {
 
     @Query(
         "SELECT * FROM verification_schedules WHERE status = 'scheduled' AND next_scheduled_at <= :nowIso " +
-            "AND (expires_at IS NULL OR expires_at > :nowIso) ORDER BY signal_start_at ASC, next_scheduled_at ASC LIMIT 25"
+            "AND (expires_at IS NULL OR expires_at > :nowIso) ORDER BY signal_start_at ASC, next_scheduled_at ASC LIMIT 75"
     )
     suspend fun getDueSchedules(nowIso: String): List<VerificationScheduleEntity>
 

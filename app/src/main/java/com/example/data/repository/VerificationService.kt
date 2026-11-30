@@ -56,7 +56,8 @@ class VerificationService(
     private val secretStore: SecretStore,
     private val providers: MarketDataProviders,
     private val eventBus: EventBus,
-    val failover: ProviderFailoverManager = ProviderFailoverManager()
+    val failover: ProviderFailoverManager = ProviderFailoverManager(),
+    val rateLimiter: ProviderRateLimiter = ProviderRateLimiter()
 ) {
     private var lastMasterError: String? = null
     private var lastSearchScripSample: List<String> = emptyList()
@@ -65,7 +66,10 @@ class VerificationService(
     private val angelDateFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(istZone)
     private val expiryFmtUpper = DateTimeFormatter.ofPattern("ddMMMyyyy", Locale.US)
 
-    suspend fun resolveSignalProvider(item: SignalJoinedRow): Pair<String, String> {
+    suspend fun resolveSignalProvider(
+        item: SignalJoinedRow,
+        allowNetworkResolution: Boolean = true
+    ): Pair<String, String> {
         val category = (item.category ?: "").trim().lowercase(Locale.US)
         val symbol = (item.symbol ?: "").trim().uppercase(Locale.US)
         if (category == "crypto" || symbol.endsWith("USDT") || symbol.endsWith("USDC") || symbol.endsWith("BUSD")) {
@@ -95,8 +99,8 @@ class VerificationService(
             }
         }
 
-        // 2. Auto-resolve from local instruments or live searchScrip
-        val autoResolved = autoResolveAngelInstrument(item, category, symbol)
+        // 2. Auto-resolve from local instruments (and optionally live searchScrip / master refresh)
+        val autoResolved = autoResolveAngelInstrument(item, category, symbol, allowNetworkResolution)
         if (autoResolved != null) return "angel_one" to autoResolved
         return "angel_one" to symbol
     }
@@ -283,16 +287,25 @@ class VerificationService(
                 var jwt = providers.authenticateAngelOne(accSecrets).first
                 for (exch in exchanges) {
                     for (q in queries) {
+                        val reqTag = "$exch:$q [${acc.slot}]"
                         val hits = try {
-                            providers.searchAngelScrip(jwt, acc.apiKey, exch, q)
+                            rateLimiter.acquire("angel_one:search:${acc.slot}", ProviderRateLimiter.ANGEL_SEARCH_SPACING_MS)
+                            val found = providers.searchAngelScrip(jwt, acc.apiKey, exch, q)
+                            recordApiCall("angel_one", "/order/v1/searchScrip", "success", 200, "ok", 0.0, found.size, null, reqTag)
+                            found
                         } catch (e: ProviderError) {
                             val msg = e.message.orEmpty()
                             if ("Invalid Token" in msg || "401" in msg || "AG8001" in msg) {
                                 jwt = providers.authenticateAngelOne(accSecrets, forceRefresh = true).first
-                                providers.searchAngelScrip(jwt, acc.apiKey, exch, q)
+                                rateLimiter.acquire("angel_one:search:${acc.slot}", ProviderRateLimiter.ANGEL_SEARCH_SPACING_MS)
+                                val retried = providers.searchAngelScrip(jwt, acc.apiKey, exch, q)
+                                recordApiCall("angel_one", "/order/v1/searchScrip", "success", 200, "ok", 0.0, retried.size, null, reqTag)
+                                retried
                             } else if (failover.shouldFailover(e.category, e.httpCode)) {
+                                recordApiCall("angel_one", "/order/v1/searchScrip", "error", e.httpCode, e.category, 0.0, 0, "[${acc.slot}] ${e.message}", reqTag)
                                 throw e
                             } else {
+                                recordApiCall("angel_one", "/order/v1/searchScrip", "error", e.httpCode, e.category, 0.0, 0, "[${acc.slot}] ${e.message}", reqTag)
                                 emptyList()
                             }
                         }
@@ -345,13 +358,17 @@ class VerificationService(
 
             val expToken: String
             if (isOption) {
-                val m = Regex("^(${Regex.escape(prefix)}[A-Z&]*?)(\\d{1,2}[A-Z]{3}(?:\\d{2,4})?)(\\d+(?:\\.\\d+)?)${Regex.escape(optType)}$").find(tsym)
-                    ?: continue
+                val strikeStr = if (strikeNum == strikeNum.toLong().toDouble()) {
+                    strikeNum.toLong().toString()
+                } else {
+                    strikeNum.toString()
+                }
+                val m = Regex(
+                    "^(${Regex.escape(prefix)}[A-Z&]*?)(\\d{1,2}[A-Z]{3}(?:\\d{2}|\\d{4})?)(${Regex.escape(strikeStr)}(?:\\.0+)?)${Regex.escape(optType)}$"
+                ).find(tsym) ?: continue
                 expToken = m.groupValues[2]
-                val foundStrike = m.groupValues[3].toDoubleOrNull() ?: continue
-                if (abs(foundStrike - strikeNum) > 0.05) continue
             } else {
-                val m = Regex("^(${Regex.escape(prefix)}[A-Z&]*?)(\\d{1,2}[A-Z]{3}(?:\\d{2,4})?)FUT$").find(tsym)
+                val m = Regex("^(${Regex.escape(prefix)}[A-Z&]*?)(\\d{1,2}[A-Z]{3}(?:\\d{2}|\\d{4})?)FUT$").find(tsym)
                     ?: continue
                 expToken = m.groupValues[2]
             }
@@ -437,7 +454,12 @@ class VerificationService(
         else -> listOf("NFO") to listOf(if (isOption) "OPTSTK" else "FUTSTK")
     }
 
-    private suspend fun autoResolveAngelInstrument(item: SignalJoinedRow, category: String, symbol: String): String? {
+    private suspend fun autoResolveAngelInstrument(
+        item: SignalJoinedRow,
+        category: String,
+        symbol: String,
+        allowNetworkResolution: Boolean = true
+    ): String? {
         if (symbol.isBlank()) return null
         val strike = item.strikePrice
         val optType = (item.optionType ?: "").trim().uppercase(Locale.US)
@@ -454,7 +476,7 @@ class VerificationService(
             if (candidates.isNotEmpty()) break
         }
 
-        if (candidates.isEmpty()) {
+        if (candidates.isEmpty() && allowNetworkResolution) {
             try {
                 val live = liveSearchAngelContract(item, exchanges, instTypes, targetSymbols.first(), isOption, strike, optType, refDate)
                 if (live != null) return live
@@ -462,7 +484,7 @@ class VerificationService(
             }
         }
 
-        if (candidates.isEmpty() && maybeRefreshAngelMaster()) {
+        if (candidates.isEmpty() && allowNetworkResolution && maybeRefreshAngelMaster()) {
             targetSymbols = extractSymbolCandidates(symbol, exchanges, instTypes)
             for (ts in targetSymbols) {
                 candidates = queryAngelCandidates(ts, exchanges, instTypes, isOption, strike, optType)
@@ -620,6 +642,7 @@ class VerificationService(
             val acc = candidates[i]
             val reqTag = "$tdSym [${acc.slot}]"
             try {
+                rateLimiter.acquire("twelve_data:candles:${acc.slot}", ProviderRateLimiter.TWELVE_DATA_SPACING_MS)
                 val (fetched, credits) = providers.fetchTwelveDataCandles(tdSym, interval, start, end, configMap, acc.apiKey)
                 failover.recordSlotSuccess("twelve_data", acc.slot)
                 recordApiCall("twelve_data", "/time_series", "success", 200, "ok", credits, fetched.size, null, reqTag)
@@ -676,11 +699,13 @@ class VerificationService(
             try {
                 var jwt = providers.authenticateAngelOne(accSecrets).first
                 val fetched = try {
+                    rateLimiter.acquire("angel_one:historical:${acc.slot}", ProviderRateLimiter.ANGEL_HISTORICAL_SPACING_MS)
                     providers.fetchAngelCandles(jwt, acc.apiKey, exchange, token, interval, fromStr, toStr)
                 } catch (e: ProviderError) {
                     val msg = e.message.orEmpty()
                     if ("Invalid Token" in msg || "401" in msg || "AG8001" in msg) {
                         jwt = providers.authenticateAngelOne(accSecrets, forceRefresh = true).first
+                        rateLimiter.acquire("angel_one:historical:${acc.slot}", ProviderRateLimiter.ANGEL_HISTORICAL_SPACING_MS)
                         providers.fetchAngelCandles(jwt, acc.apiKey, exchange, token, interval, fromStr, toStr)
                     } else {
                         throw e
@@ -729,6 +754,7 @@ class VerificationService(
         val candles: List<Candle> = when (provider) {
             "binance" -> {
                 try {
+                    rateLimiter.acquire("binance:klines", ProviderRateLimiter.BINANCE_SPACING_MS)
                     val fetched = providers.fetchBinanceCandles(cacheSym, "1m", fetchStart, fetchEnd, configMap)
                     recordApiCall("binance", "/fapi/v1/klines", "success", 200, "ok", 0.0, fetched.size, null, cacheSym)
                     fetched
@@ -786,6 +812,7 @@ class VerificationService(
         cachedTimestamps: List<String>,
         rangeStart: Instant,
         rangeEnd: Instant,
+        exchange: String = "",
         maxWindows: Int = 4
     ): List<Pair<Instant, Instant>> {
         if (!rangeEnd.isAfter(rangeStart.plusSeconds(120))) return emptyList()
@@ -793,7 +820,7 @@ class VerificationService(
         val is24x7 = provider == "binance"
 
         if (parsed.isEmpty()) {
-            return if (is24x7 || isWithinTradingSession(provider, rangeStart) || isWithinTradingSession(provider, rangeEnd)) {
+            return if (is24x7 || isWithinTradingSession(provider, rangeStart, exchange) || isWithinTradingSession(provider, rangeEnd, exchange)) {
                 listOf(rangeStart to rangeEnd)
             } else {
                 emptyList()
@@ -803,7 +830,7 @@ class VerificationService(
         val rawGaps = mutableListOf<Pair<Instant, Instant>>()
         val first = parsed.first()
         if (Duration.between(rangeStart, first).toMinutes() > 2) {
-            if (is24x7 || isSameSessionInteriorGap(provider, rangeStart, first)) {
+            if (is24x7 || isSameSessionInteriorGap(provider, rangeStart, first, exchange)) {
                 rawGaps += rangeStart to first
             }
         }
@@ -815,14 +842,14 @@ class VerificationService(
             if (gapMins <= 2) continue
             if (is24x7) {
                 rawGaps += prev.plusSeconds(60) to next
-            } else if (isSameSessionInteriorGap(provider, prev, next)) {
+            } else if (isSameSessionInteriorGap(provider, prev, next, exchange)) {
                 rawGaps += prev.plusSeconds(60) to next
             }
         }
 
         val last = parsed.last()
         if (Duration.between(last, rangeEnd).toMinutes() > 2) {
-            if (is24x7 || isSameSessionInteriorGap(provider, last, rangeEnd)) {
+            if (is24x7 || isSameSessionInteriorGap(provider, last, rangeEnd, exchange)) {
                 rawGaps += last.plusSeconds(60) to rangeEnd
             }
         }
@@ -842,14 +869,18 @@ class VerificationService(
         return merged.take(maxWindows)
     }
 
-    private fun isWithinTradingSession(provider: String, dt: Instant): Boolean {
+    internal fun isWithinTradingSession(provider: String, dt: Instant, exchange: String = ""): Boolean {
         return when (provider) {
             "angel_one" -> {
                 val zdt = dt.atZone(istZone)
                 val dow = zdt.dayOfWeek
                 if (dow == DayOfWeek.SATURDAY || dow == DayOfWeek.SUNDAY) return false
                 val t = zdt.toLocalTime()
-                !t.isBefore(LocalTime.of(9, 15)) && !t.isAfter(LocalTime.of(23, 30))
+                if (exchange.equals("MCX", ignoreCase = true)) {
+                    !t.isBefore(LocalTime.of(9, 0)) && !t.isAfter(LocalTime.of(23, 55))
+                } else {
+                    !t.isBefore(LocalTime.of(9, 15)) && !t.isAfter(LocalTime.of(15, 30))
+                }
             }
             "twelve_data" -> {
                 val zdt = dt.atZone(ZoneOffset.UTC)
@@ -860,7 +891,7 @@ class VerificationService(
         }
     }
 
-    private fun isSameSessionInteriorGap(provider: String, start: Instant, end: Instant): Boolean {
+    private fun isSameSessionInteriorGap(provider: String, start: Instant, end: Instant, exchange: String = ""): Boolean {
         val gapMins = Duration.between(start, end).toMinutes()
         // Ignore overnight/holiday/weekend spans (> 4 hours) for session-based exchanges
         if (gapMins <= 2 || gapMins > 240) return false
@@ -869,17 +900,54 @@ class VerificationService(
                 val sIst = start.atZone(istZone)
                 val eIst = end.atZone(istZone)
                 sIst.toLocalDate() == eIst.toLocalDate() &&
-                    isWithinTradingSession(provider, start) &&
-                    isWithinTradingSession(provider, end)
+                    isWithinTradingSession(provider, start, exchange) &&
+                    isWithinTradingSession(provider, end, exchange)
             }
             "twelve_data" -> {
                 val sUtc = start.atZone(ZoneOffset.UTC)
                 val eUtc = end.atZone(ZoneOffset.UTC)
                 sUtc.toLocalDate() == eUtc.toLocalDate() &&
-                    isWithinTradingSession(provider, start) &&
-                    isWithinTradingSession(provider, end)
+                    isWithinTradingSession(provider, start, exchange) &&
+                    isWithinTradingSession(provider, end, exchange)
             }
             else -> true
+        }
+    }
+
+    /**
+     * Returns true when [now] is outside trading hours for a session-based market AND [maxDt]
+     * already reaches the end of the most recent trading session, avoiding redundant closed-market fetches.
+     */
+    internal fun isClosedMarketAlreadyCovered(provider: String, exchange: String, maxDt: Instant, now: Instant): Boolean {
+        return when (provider) {
+            "angel_one" -> {
+                val nowIst = now.atZone(istZone)
+                val isMcx = exchange.equals("MCX", ignoreCase = true)
+                val closeTime = if (isMcx) LocalTime.of(23, 50) else LocalTime.of(15, 25)
+                val openTime = if (isMcx) LocalTime.of(9, 0) else LocalTime.of(9, 15)
+                val dow = nowIst.dayOfWeek
+                val lastSessionDate = when {
+                    dow == DayOfWeek.SATURDAY -> nowIst.toLocalDate().minusDays(1)
+                    dow == DayOfWeek.SUNDAY -> nowIst.toLocalDate().minusDays(2)
+                    nowIst.toLocalTime().isBefore(openTime) -> {
+                        val prev = nowIst.toLocalDate().minusDays(1)
+                        if (prev.dayOfWeek == DayOfWeek.SUNDAY) prev.minusDays(2) else prev
+                    }
+                    nowIst.toLocalTime().isAfter(closeTime.plusMinutes(5)) -> nowIst.toLocalDate()
+                    else -> return false // currently inside active trading session
+                }
+                val lastSessionEnd = lastSessionDate.atTime(closeTime).atZone(istZone).toInstant()
+                !maxDt.isBefore(lastSessionEnd)
+            }
+            "twelve_data" -> {
+                val nowUtc = now.atZone(ZoneOffset.UTC)
+                val dow = nowUtc.dayOfWeek
+                if (dow != DayOfWeek.SATURDAY && dow != DayOfWeek.SUNDAY) return false
+                val friday = if (dow == DayOfWeek.SATURDAY) nowUtc.toLocalDate().minusDays(1) else nowUtc.toLocalDate().minusDays(2)
+                val fridayClose = friday.atTime(20, 55).atZone(ZoneOffset.UTC).toInstant()
+                !maxDt.isBefore(fridayClose)
+            }
+            else -> false
         }
     }
 
@@ -890,11 +958,30 @@ class VerificationService(
         bypassEmptyCooldown: Boolean = false
     ): Int {
         val (provider, resolvedSym) = resolveSignalProvider(item)
+        return fetchCandlesForResolvedContract(
+            provider = provider,
+            resolvedSym = resolvedSym,
+            start = start,
+            end = end,
+            sampleItem = item,
+            bypassEmptyCooldown = bypassEmptyCooldown
+        )
+    }
+
+    internal suspend fun fetchCandlesForResolvedContract(
+        provider: String,
+        resolvedSym: String,
+        start: Instant,
+        end: Instant,
+        sampleItem: SignalJoinedRow?,
+        bypassEmptyCooldown: Boolean = false
+    ): Int {
         if (resolvedSym.isBlank()) throw ProviderError("Signal has no resolved symbol.")
 
         val desiredStart = TimeUtils.truncateToMinute(start)
         if (!end.isAfter(desiredStart.plusSeconds(30))) return 0
 
+        val exchangeHint = if (":" in resolvedSym) resolvedSym.substringBefore(":") else ""
         val cacheSym = normalizeCacheSymbol(
             provider,
             if (":" in resolvedSym) resolvedSym.substringAfter(":") else resolvedSym
@@ -905,14 +992,14 @@ class VerificationService(
         val maxDt = TimeUtils.parseUtcInstant(bounds?.maxTs)
 
         if (minDt == null || maxDt == null) {
-            val fetched = fetchProviderRange(provider, resolvedSym, cacheSym, desiredStart, end, item)
+            val fetched = fetchProviderRange(provider, resolvedSym, cacheSym, desiredStart, end, sampleItem)
             if (fetched > 0) failover.clearEmptyForwardFetch(provider, cacheSym)
             return fetched
         }
 
         var fetchedTotal = 0
         if (desiredStart.isBefore(minDt)) {
-            fetchedTotal += fetchProviderRange(provider, resolvedSym, cacheSym, desiredStart, minDt, item)
+            fetchedTotal += fetchProviderRange(provider, resolvedSym, cacheSym, desiredStart, minDt, sampleItem)
         }
 
         // Inspect and backfill any interior 1m gaps inside the already-bounded overlap window
@@ -926,20 +1013,21 @@ class VerificationService(
                 overlapEnd.toString(),
                 MarketDao.ONE_MINUTE_INTERVALS
             )
-            val gapWindows = findInteriorGapWindows(provider, existingTs, overlapStart, overlapEnd)
+            val gapWindows = findInteriorGapWindows(provider, existingTs, overlapStart, overlapEnd, exchangeHint)
             for ((gStart, gEnd) in gapWindows) {
-                fetchedTotal += fetchProviderRange(provider, resolvedSym, cacheSym, gStart, gEnd, item)
+                fetchedTotal += fetchProviderRange(provider, resolvedSym, cacheSym, gStart, gEnd, sampleItem)
             }
         }
 
-        val needsForward = end.isAfter(maxDt.plusSeconds(30))
-        val recentFormingRefresh = bypassEmptyCooldown &&
-            !maxDt.isBefore(end.minus(Duration.ofMinutes(FORMING_BAR_WINDOW_MINUTES)))
+        val isMaxRecentForming = !maxDt.isBefore(end.minus(Duration.ofMinutes(FORMING_BAR_WINDOW_MINUTES)))
+        val needsForward = end.isAfter(maxDt.plusSeconds(30)) &&
+            (bypassEmptyCooldown || !isClosedMarketAlreadyCovered(provider, exchangeHint, maxDt, end))
+        val recentFormingRefresh = bypassEmptyCooldown && isMaxRecentForming
         if ((needsForward || recentFormingRefresh) && (bypassEmptyCooldown || !failover.isForwardFetchCooledDown(provider, cacheSym))) {
-            // Re-include the last 2 minutes when extending the live tail so an in-progress bar gets finalized
-            val liveTailStart = maxDt.minusSeconds(120)
-            val forwardStart = if (desiredStart.isAfter(liveTailStart)) desiredStart else liveTailStart
-            val forwardFetched = fetchProviderRange(provider, resolvedSym, cacheSym, forwardStart, end, item)
+            // Only re-include the last 2 minutes when maxDt is actually a recent/forming bar
+            val tailAnchor = if (isMaxRecentForming) maxDt.minusSeconds(120) else maxDt
+            val forwardStart = if (desiredStart.isAfter(tailAnchor)) desiredStart else tailAnchor
+            val forwardFetched = fetchProviderRange(provider, resolvedSym, cacheSym, forwardStart, end, sampleItem)
             fetchedTotal += forwardFetched
             if (forwardFetched == 0 && !bypassEmptyCooldown) {
                 // Market likely closed / no new candle formed yet — avoid burning credits every automatic tick
@@ -954,7 +1042,10 @@ class VerificationService(
     suspend fun processSignal(
         signalId: Long,
         runType: String = "manual",
-        scheduleId: Long? = null
+        scheduleId: Long? = null,
+        preResolved: Pair<String, String>? = null,
+        skipNetworkFetch: Boolean = false,
+        preFetchError: String? = null
     ): ProcessSignalOutput {
         val core = db.coreDao()
         val market = db.marketDao()
@@ -983,7 +1074,7 @@ class VerificationService(
         var targets = JsonUtils.jsonToDoubleList(record.targets)
         val entryMode = record.entryMode.trim().lowercase(Locale.US).ifEmpty { "limit" }
 
-        val (provider, resolvedSym) = resolveSignalProvider(record)
+        val (provider, resolvedSym) = preResolved ?: resolveSignalProvider(record, allowNetworkResolution = !skipNetworkFetch)
         val cacheSym = normalizeCacheSymbol(
             provider,
             if (":" in resolvedSym) resolvedSym.substringAfter(":") else resolvedSym
@@ -1004,15 +1095,18 @@ class VerificationService(
             }
         }
 
-        var fetchError: String? = null
-        if (!record.symbol.isNullOrBlank() && !record.direction.isNullOrBlank() &&
+        var fetchError: String? = preFetchError
+        if (!skipNetworkFetch &&
+            !record.symbol.isNullOrBlank() && !record.direction.isNullOrBlank() &&
             (entryPrice != null || entryMode == "market_now")
         ) {
             try {
-                fetchCandlesForSignal(
-                    item = record,
+                fetchCandlesForResolvedContract(
+                    provider = provider,
+                    resolvedSym = resolvedSym,
                     start = sigStart,
                     end = Instant.now(),
+                    sampleItem = record,
                     bypassEmptyCooldown = runType.equals("manual", ignoreCase = true)
                 )
             } catch (e: Exception) {
@@ -1278,6 +1372,79 @@ class VerificationService(
         )
     }
 
+    private data class CoalescedBatchItem(
+        val signalId: Long,
+        val record: SignalJoinedRow,
+        val provider: String,
+        val resolvedSym: String,
+        val sigStart: Instant
+    ) {
+        val groupKey: String get() = "$provider|$resolvedSym"
+    }
+
+    private fun contractSignature(record: SignalJoinedRow): String {
+        val cat = (record.category ?: "").trim().lowercase(Locale.US)
+        val sym = (record.symbol ?: "").trim().uppercase(Locale.US)
+        val exp = (record.expiryDate ?: "").trim().uppercase(Locale.US)
+        val strike = record.strikePrice?.let { DefaultRulesEngine.formatG(it) } ?: ""
+        val opt = (record.optionType ?: "").trim().uppercase(Locale.US)
+        return "$cat|$sym|$exp|$strike|$opt"
+    }
+
+    private fun isVerifiableRecord(record: SignalJoinedRow): Boolean {
+        if (record.isDuplicate == 1) return false
+        val entryMode = record.entryMode.trim().lowercase(Locale.US).ifEmpty { "limit" }
+        return !record.symbol.isNullOrBlank() &&
+            !record.direction.isNullOrBlank() &&
+            (record.entryPrice != null || entryMode == "market_now")
+    }
+
+    private fun activeProviderCooldown(provider: String): Pair<Instant?, String?> {
+        if (provider != "angel_one" && provider != "twelve_data") return null to null
+        val secrets = secretStore.getProviderSecrets(provider)
+        val expiry = failover.getProviderCooldownExpiry(provider, secrets) ?: return null to null
+        val reason = failover.getProviderCooldownReason(provider, secrets)
+        return expiry to reason
+    }
+
+    /**
+     * Coalesces signals sharing the same (provider, resolvedSym) into a single merged
+     * [earliestStart, batchNow] fetch per contract, respecting active provider cooldowns so
+     * unaffected providers/contracts continue uninterrupted.
+     */
+    private suspend fun coalesceAndPrefetchBatch(
+        items: List<CoalescedBatchItem>,
+        batchNow: Instant,
+        bypassEmptyCooldown: Boolean
+    ): Map<String, String?> {
+        val groupErrors = mutableMapOf<String, String?>()
+        val groups = items.groupBy { it.groupKey }
+        for ((groupKey, members) in groups) {
+            val sample = members.first()
+            val (cooldownExpiry, cooldownReason) = activeProviderCooldown(sample.provider)
+            if (cooldownExpiry != null) {
+                // Provider is actively in cooldown across all slots — skip network hammering,
+                // keep error reason so signals with cached data still evaluate locally.
+                groupErrors[groupKey] = cooldownReason ?: "${sample.provider} temporarily in cooldown."
+                continue
+            }
+            val earliestStart = members.minOf { it.sigStart }
+            try {
+                fetchCandlesForResolvedContract(
+                    provider = sample.provider,
+                    resolvedSym = sample.resolvedSym,
+                    start = earliestStart,
+                    end = batchNow,
+                    sampleItem = sample.record,
+                    bypassEmptyCooldown = bypassEmptyCooldown
+                )
+            } catch (e: Exception) {
+                groupErrors[groupKey] = e.message?.take(400) ?: "provider fetch error"
+            }
+        }
+        return groupErrors
+    }
+
     suspend fun processSignalsBatch(signalIds: List<Long>, runType: String = "manual"): List<ProcessSignalOutput> {
         val cleanIds = signalIds.distinct()
         if (cleanIds.isEmpty()) return emptyList()
@@ -1286,7 +1453,47 @@ class VerificationService(
         for (id in cleanIds) {
             if (id !in found) ordered += id
         }
-        return ordered.map { sid -> processSignal(sid, runType) }
+
+        val core = db.coreDao()
+        val batchNow = Instant.now()
+        val resolvedBySig = mutableMapOf<String, Pair<String, String>>()
+        val resolvedBySignalId = mutableMapOf<Long, Pair<String, String>>()
+        val coalescedItems = mutableListOf<CoalescedBatchItem>()
+
+        for (sid in ordered) {
+            val rec = core.getSignalJoinedById(sid) ?: continue
+            if (!isVerifiableRecord(rec)) continue
+            val sigKey = contractSignature(rec)
+            val resolved = resolvedBySig.getOrPut(sigKey) {
+                resolveSignalProvider(rec, allowNetworkResolution = true)
+            }
+            resolvedBySignalId[sid] = resolved
+            val sigStart = TimeUtils.truncateToMinute(TimeUtils.notificationInstant(rec.notificationTime, rec.receivedAt))
+            coalescedItems += CoalescedBatchItem(sid, rec, resolved.first, resolved.second, sigStart)
+        }
+
+        val groupErrors = coalesceAndPrefetchBatch(
+            items = coalescedItems,
+            batchNow = batchNow,
+            bypassEmptyCooldown = runType.equals("manual", ignoreCase = true)
+        )
+        val groupKeyBySignalId = coalescedItems.associate { it.signalId to it.groupKey }
+
+        return ordered.map { sid ->
+            val preResolved = resolvedBySignalId[sid]
+            val gKey = groupKeyBySignalId[sid]
+            if (preResolved != null && gKey != null) {
+                processSignal(
+                    signalId = sid,
+                    runType = runType,
+                    preResolved = preResolved,
+                    skipNetworkFetch = true,
+                    preFetchError = groupErrors[gKey]
+                )
+            } else {
+                processSignal(sid, runType)
+            }
+        }
     }
 
     suspend fun reconcileOnStartup() {
@@ -1310,24 +1517,95 @@ class VerificationService(
             return 0
         }
 
-        val now = Instant.now()
-        val nowIso = now.toString()
+        val batchNow = Instant.now()
+        val nowIso = batchNow.toString()
         // Ensure zero manual work: promote any legacy manual_required schedules & recover stale leases
         verDao.promoteManualRequiredToScheduled(nowIso)
-        verDao.recoverStaleProcessingLeases(now.minus(Duration.ofMinutes(5)).toString(), nowIso)
+        verDao.recoverStaleProcessingLeases(batchNow.minus(Duration.ofMinutes(5)).toString(), nowIso)
 
         val fastPhaseMins = settings["verification_fast_phase_minutes"]?.toLongOrNull() ?: 60L
         val extendedIntervalMins = settings["verification_extended_interval_minutes"]?.toLongOrNull() ?: 60L
         val defaultRepeatMins = settings["verification_repeat_minutes"]?.toLongOrNull() ?: 15L
         val retryMins = settings["verification_retry_minutes"]?.toLongOrNull() ?: 15L
 
-        val due = verDao.getDueSchedules(nowIso)
-        var processed = 0
-        for (job in due) {
-            val claimed = verDao.claimSchedule(job.id, TimeUtils.utcNowIso())
-            if (claimed == 0) continue
+        val dueAll = verDao.getDueSchedules(nowIso)
+        if (dueAll.isEmpty()) return 0
 
-            val result = processSignal(job.signalId, "automatic", job.id)
+        data class DueJobInfo(
+            val job: com.example.data.local.VerificationScheduleEntity,
+            val record: SignalJoinedRow?,
+            val provider: String,
+            val initialResolvedSym: String
+        )
+
+        val readyJobs = mutableListOf<DueJobInfo>()
+        val cooledJobs = mutableListOf<DueJobInfo>()
+        val cooldownByProvider = mutableMapOf<String, Pair<Instant?, String?>>()
+
+        // Partition due schedules using offline local provider detection so a cooled-down provider
+        // (e.g. Angel One 403 backoff) never starves healthy providers (e.g. Crypto/Forex).
+        for (job in dueAll) {
+            val rec = core.getSignalJoinedById(job.signalId)
+            val (prov, sym) = if (rec != null) {
+                resolveSignalProvider(rec, allowNetworkResolution = false)
+            } else {
+                "" to ""
+            }
+            val cdInfo = cooldownByProvider.getOrPut(prov) { activeProviderCooldown(prov) }
+            if (cdInfo.first != null) {
+                if (cooledJobs.size < 25) cooledJobs += DueJobInfo(job, rec, prov, sym)
+            } else {
+                if (readyJobs.size < 25) readyJobs += DueJobInfo(job, rec, prov, sym)
+            }
+        }
+
+        var processed = 0
+
+        // 1. Claim, resolve, coalesce-fetch (1 call per contract), and evaluate ready-provider jobs oldest-first
+        val claimedReady = mutableListOf<DueJobInfo>()
+        for (info in readyJobs) {
+            if (verDao.claimSchedule(info.job.id, TimeUtils.utcNowIso()) > 0) {
+                claimedReady += info
+            }
+        }
+
+        val resolvedBySig = mutableMapOf<String, Pair<String, String>>()
+        val resolvedBySignalId = mutableMapOf<Long, Pair<String, String>>()
+        val readyCoalesced = mutableListOf<CoalescedBatchItem>()
+
+        for (info in claimedReady) {
+            val rec = info.record ?: continue
+            if (!isVerifiableRecord(rec)) continue
+            val sigKey = contractSignature(rec)
+            val resolved = resolvedBySig.getOrPut(sigKey) {
+                if (info.provider == "angel_one" && ":" !in info.initialResolvedSym) {
+                    // Only attempt network resolution if Angel One is not currently in cooldown
+                    if (activeProviderCooldown("angel_one").first == null) {
+                        resolveSignalProvider(rec, allowNetworkResolution = true)
+                    } else {
+                        info.provider to info.initialResolvedSym
+                    }
+                } else {
+                    info.provider to info.initialResolvedSym
+                }
+            }
+            resolvedBySignalId[rec.id] = resolved
+            val sigStart = TimeUtils.truncateToMinute(TimeUtils.notificationInstant(rec.notificationTime, rec.receivedAt))
+            readyCoalesced += CoalescedBatchItem(rec.id, rec, resolved.first, resolved.second, sigStart)
+        }
+
+        val readyGroupErrors = coalesceAndPrefetchBatch(
+            items = readyCoalesced,
+            batchNow = batchNow,
+            bypassEmptyCooldown = false
+        )
+        val groupKeyBySignalId = readyCoalesced.associate { it.signalId to it.groupKey }
+
+        suspend fun finalizeSchedule(
+            job: com.example.data.local.VerificationScheduleEntity,
+            provider: String,
+            result: ProcessSignalOutput
+        ) {
             val current = Instant.now()
             val expDt = TimeUtils.parseUtcInstant(job.expiresAt)
             val expired = expDt != null && !expDt.isAfter(current)
@@ -1351,7 +1629,13 @@ class VerificationService(
                     ageMins < fastPhaseMins -> fastInterval
                     else -> extendedIntervalMins
                 }
-                val candidateNext = current.plus(Duration.ofMinutes(waitMins))
+                var candidateNext = current.plus(Duration.ofMinutes(waitMins))
+                // Align next scheduled check with active provider cooldown expiry so we never hammer early
+                val cdExpiry = activeProviderCooldown(provider).first
+                if (cdExpiry != null) {
+                    val afterCooldown = cdExpiry.plusSeconds(10)
+                    if (afterCooldown.isAfter(candidateNext)) candidateNext = afterCooldown
+                }
                 val safeNext = if (candidateNext.isBefore(firstCheckDt)) firstCheckDt else candidateNext
                 nextStatus = "scheduled"
                 nextTime = safeNext.toString()
@@ -1362,6 +1646,41 @@ class VerificationService(
             eventBus.emit(AppEvent("schedule.changed", job.signalId, nextStatus, statusNote, doneNow))
             processed++
         }
+
+        for (info in claimedReady) {
+            val preRes = resolvedBySignalId[info.job.signalId]
+            val gKey = groupKeyBySignalId[info.job.signalId]
+            val result = if (preRes != null && gKey != null) {
+                processSignal(
+                    signalId = info.job.signalId,
+                    runType = "automatic",
+                    scheduleId = info.job.id,
+                    preResolved = preRes,
+                    skipNetworkFetch = true,
+                    preFetchError = readyGroupErrors[gKey]
+                )
+            } else {
+                processSignal(info.job.signalId, "automatic", info.job.id)
+            }
+            finalizeSchedule(info.job, info.provider, result)
+        }
+
+        // 2. For providers currently in cooldown, evaluate against already-cached 1m candles only
+        // (zero network calls) so signals with cached bars can still progress/complete cleanly.
+        for (info in cooledJobs) {
+            if (verDao.claimSchedule(info.job.id, TimeUtils.utcNowIso()) == 0) continue
+            val (_, cdReason) = cooldownByProvider[info.provider] ?: activeProviderCooldown(info.provider)
+            val result = processSignal(
+                signalId = info.job.signalId,
+                runType = "automatic",
+                scheduleId = info.job.id,
+                preResolved = if (info.provider.isNotEmpty()) info.provider to info.initialResolvedSym else null,
+                skipNetworkFetch = true,
+                preFetchError = cdReason
+            )
+            finalizeSchedule(info.job, info.provider, result)
+        }
+
         return processed
     }
 

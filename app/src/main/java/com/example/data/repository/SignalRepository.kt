@@ -1121,7 +1121,7 @@ class SignalRepository(
 
     suspend fun getSignalChart(signalId: Long): SignalChartData? {
         val record = db.coreDao().getSignalJoinedById(signalId) ?: return null
-        val (provider, resolvedSym) = verificationService.resolveSignalProvider(record)
+        val (provider, resolvedSym) = verificationService.resolveSignalProvider(record, allowNetworkResolution = false)
         val rawCacheSym = if (":" in resolvedSym) resolvedSym.substringAfter(":") else resolvedSym
         val cacheSym = VerificationService.normalizeCacheSymbol(provider, rawCacheSym)
         val instRow = if (provider == "angel_one") {
@@ -2034,8 +2034,18 @@ class SignalRepository(
             else -> "Auto-monitoring"
         }
 
+        val specificDetail = tradeDetail?.trim()?.takeIf {
+            it.isNotEmpty() &&
+                !it.equals("Awaiting market data.", ignoreCase = true) &&
+                !it.equals("Awaiting market data", ignoreCase = true)
+        }
+
         return when (vStatus) {
             "awaiting_market_data" -> when {
+                specificDetail != null && !nextAt.isNullOrBlank() ->
+                    "$specificDetail • Next automatic retry: $nextAt."
+                specificDetail != null ->
+                    specificDetail
                 monitoringPhase == "idle_15m" && !nextAt.isNullOrBlank() ->
                     "Idle wait (${initialWait}m): no candles fetched yet. First automatic check at $nextAt, then every ${repeatMins}m for 1h and hourly after."
                 !nextAt.isNullOrBlank() ->

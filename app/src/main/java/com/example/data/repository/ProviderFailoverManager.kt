@@ -1,11 +1,58 @@
 package com.example.data.repository
 
 import com.example.data.provider.ProviderError
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.Duration
 import java.time.Instant
 import java.time.ZoneOffset
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Coroutine-safe per-provider/per-slot request pacer to prevent bursting past broker rate limits
+ * (Angel One 3 req/s historical & 1 req/s searchScrip, Twelve Data 8 credits/min/key, Binance light pacing).
+ */
+class ProviderRateLimiter(
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val sleeper: suspend (Long) -> Unit = { ms -> delay(ms) }
+) {
+    private val mutex = Mutex()
+    private val lastRequestMs = mutableMapOf<String, Long>()
+
+    suspend fun acquire(bucketKey: String, minSpacingMs: Long) {
+        if (minSpacingMs <= 0L) return
+        var waitMs = 0L
+        mutex.withLock {
+            val now = clockMs()
+            val last = lastRequestMs[bucketKey]
+            if (last != null) {
+                val elapsed = now - last
+                if (elapsed < minSpacingMs) {
+                    waitMs = minSpacingMs - elapsed
+                }
+            }
+            lastRequestMs[bucketKey] = now + waitMs
+        }
+        if (waitMs > 0L) {
+            sleeper(waitMs)
+        }
+    }
+
+    suspend fun reset() {
+        mutex.withLock {
+            lastRequestMs.clear()
+        }
+    }
+
+    companion object {
+        const val ANGEL_HISTORICAL_SPACING_MS = 400L
+        const val ANGEL_SEARCH_SPACING_MS = 1100L
+        const val TWELVE_DATA_SPACING_MS = 8000L
+        const val BINANCE_SPACING_MS = 120L
+    }
+}
 
 data class TwelveDataAccount(
     val slot: String, // "primary" or "backup"
@@ -48,6 +95,7 @@ class ProviderFailoverManager(
     )
 
     private val slotCooldowns = ConcurrentHashMap<String, SlotCooldown>()
+    private val rateLimitStrikes = ConcurrentHashMap<String, Int>()
     private val emptyForwardCooldowns = ConcurrentHashMap<String, Instant>()
 
     private fun slotKey(provider: String, slot: String): String =
@@ -122,11 +170,15 @@ class ProviderFailoverManager(
     }
 
     fun recordSlotSuccess(provider: String, slot: String) {
-        slotCooldowns.remove(slotKey(provider, slot))
+        val key = slotKey(provider, slot)
+        slotCooldowns.remove(key)
+        rateLimitStrikes.remove(key)
     }
 
     fun recordSlotFailure(provider: String, slot: String, category: String, httpCode: Int?, message: String?) {
         val now = clock()
+        val key = slotKey(provider, slot)
+        val normProvider = provider.lowercase(Locale.US)
         val until: Instant? = when {
             category == "quota_exceeded" -> {
                 // Daily credit limits (e.g. Twelve Data 800/day) reset at UTC midnight
@@ -139,8 +191,23 @@ class ProviderFailoverManager(
                 if (nextUtcMidnight.isAfter(minWait)) nextUtcMidnight else minWait
             }
             category == "rate_limited" || httpCode == 429 -> {
-                // Minute window / burst limit
-                now.plus(Duration.ofSeconds(65))
+                val strikes = (rateLimitStrikes[key] ?: 0) + 1
+                rateLimitStrikes[key] = strikes
+                val backoff = if (normProvider == "angel_one") {
+                    when (strikes) {
+                        1 -> Duration.ofSeconds(60)
+                        2 -> Duration.ofMinutes(3)
+                        3 -> Duration.ofMinutes(10)
+                        else -> Duration.ofMinutes(15)
+                    }
+                } else {
+                    when (strikes) {
+                        1 -> Duration.ofSeconds(65)
+                        2 -> Duration.ofMinutes(2)
+                        else -> Duration.ofMinutes(5)
+                    }
+                }
+                now.plus(backoff)
             }
             category == "auth_error" || httpCode == 401 || httpCode == 403 -> {
                 // Broken API key/login — pause this slot for 15m so backup takes traffic cleanly
@@ -149,7 +216,7 @@ class ProviderFailoverManager(
             else -> null
         }
         if (until != null) {
-            slotCooldowns[slotKey(provider, slot)] = SlotCooldown(
+            slotCooldowns[key] = SlotCooldown(
                 until = until,
                 category = category,
                 message = message?.take(220) ?: category
@@ -158,10 +225,48 @@ class ProviderFailoverManager(
     }
 
     fun resetProvider(provider: String) {
-        slotCooldowns.remove(slotKey(provider, SLOT_PRIMARY))
-        slotCooldowns.remove(slotKey(provider, SLOT_BACKUP))
+        val pKey = slotKey(provider, SLOT_PRIMARY)
+        val bKey = slotKey(provider, SLOT_BACKUP)
+        slotCooldowns.remove(pKey)
+        slotCooldowns.remove(bKey)
+        rateLimitStrikes.remove(pKey)
+        rateLimitStrikes.remove(bKey)
         val prefix = "${provider.lowercase(Locale.US)}:"
         emptyForwardCooldowns.keys.filter { it.startsWith(prefix) }.forEach { emptyForwardCooldowns.remove(it) }
+    }
+
+    /**
+     * Returns the earliest cooldown expiry [Instant] if ALL configured accounts for [provider]
+     * are currently in cooldown, or null if at least one account is ready (or none are configured).
+     */
+    fun getProviderCooldownExpiry(provider: String, secrets: Map<String, String>): Instant? {
+        val slots: List<String> = when (provider.lowercase(Locale.US)) {
+            "twelve_data" -> twelveDataAccounts(secrets).map { it.slot }
+            "angel_one" -> angelOneAccounts(secrets).map { it.slot }
+            else -> return null
+        }
+        if (slots.isEmpty()) return null
+        if (slots.any { !isSlotCooledDown(provider, it) }) return null
+        val now = clock()
+        return slots.mapNotNull { slot ->
+            slotCooldowns[slotKey(provider, slot)]?.until?.takeIf { now.isBefore(it) }
+        }.minOrNull()
+    }
+
+    fun getProviderCooldownReason(provider: String, secrets: Map<String, String>): String? {
+        val slots: List<String> = when (provider.lowercase(Locale.US)) {
+            "twelve_data" -> twelveDataAccounts(secrets).map { it.slot }
+            "angel_one" -> angelOneAccounts(secrets).map { it.slot }
+            else -> return null
+        }
+        if (slots.isEmpty() || slots.any { !isSlotCooledDown(provider, it) }) return null
+        val now = clock()
+        val earliest = slots.mapNotNull { slot ->
+            slotCooldowns[slotKey(provider, slot)]?.takeIf { now.isBefore(it.until) }
+        }.minByOrNull { it.until } ?: return null
+        val minsLeft = Duration.between(now, earliest.until).toMinutes().coerceAtLeast(1)
+        val slotLabel = if (slots.size > 1) "All ${slots.size} configured $provider accounts" else "$provider primary account"
+        return "$slotLabel paused (~${minsLeft}m ${earliest.category} cooldown — ${earliest.message})"
     }
 
     fun <T> selectOrderedAccounts(

@@ -140,7 +140,12 @@ object ProviderErrorClassifier {
             .take(350)
     }
 
-    fun classify(httpCode: Int?, bodyOrMessage: String?, isNetwork: Boolean = false): String {
+    fun classify(
+        httpCode: Int?,
+        bodyOrMessage: String?,
+        isNetwork: Boolean = false,
+        isAuthEndpoint: Boolean = false
+    ): String {
         val lower = (bodyOrMessage ?: "").lowercase(Locale.US)
         if ("daily" in lower && ("credit" in lower || "limit" in lower || "quota" in lower) ||
             "quota" in lower || "out of api credits" in lower || ("api credits" in lower && "exceed" in lower) ||
@@ -148,17 +153,20 @@ object ProviderErrorClassifier {
         ) {
             return "quota_exceeded"
         }
+        val explicitAuth = "invalid token" in lower || "ag8001" in lower || "unauthorized" in lower ||
+            "forbidden" in lower || "invalid api" in lower ||
+            ("api key" in lower && ("invalid" in lower || "not configured" in lower || "missing" in lower)) ||
+            "not configured" in lower || "rejected authentication" in lower || "totp" in lower
         if (httpCode == 429 || httpCode == 418 ||
             "-1003" in lower || "too many requests" in lower || "rate limit" in lower ||
-            "per minute" in lower || "current minute" in lower || ("exceeded the limit" in lower && "minute" in lower)
+            "exceeding access rate" in lower || "access rate" in lower || "rate exceeded" in lower ||
+            "ab1004" in lower || "ab1019" in lower ||
+            "per minute" in lower || "current minute" in lower || ("exceeded the limit" in lower && "minute" in lower) ||
+            (httpCode == 403 && !isAuthEndpoint && !explicitAuth)
         ) {
             return "rate_limited"
         }
-        if (httpCode == 401 || httpCode == 403 ||
-            "invalid token" in lower || "ag8001" in lower || "unauthorized" in lower ||
-            "invalid api" in lower || "api key" in lower && ("invalid" in lower || "not configured" in lower || "missing" in lower) ||
-            "not configured" in lower || "rejected authentication" in lower || "totp" in lower
-        ) {
+        if (httpCode == 401 || httpCode == 403 || explicitAuth) {
             return "auth_error"
         }
         if (isNetwork || "timeout" in lower || "unable to resolve host" in lower ||
@@ -536,7 +544,7 @@ class OkHttpMarketDataProviders(
             client.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    val cat = ProviderErrorClassifier.classify(resp.code, body)
+                    val cat = ProviderErrorClassifier.classify(resp.code, body, isAuthEndpoint = true)
                     throw ProviderError("Angel One authentication HTTP ${resp.code}: ${ProviderErrorClassifier.sanitize(body)}", resp.code, cat)
                 }
                 payload = JSONObject(body)
@@ -553,7 +561,7 @@ class OkHttpMarketDataProviders(
         val jwt = data?.optString("jwtToken").orEmpty()
         if (!payload.optBoolean("status", false) || jwt.isBlank()) {
             val msg = ProviderErrorClassifier.sanitize(payload.optString("message").ifBlank { "Angel One rejected authentication." })
-            throw ProviderError(msg, 401, ProviderErrorClassifier.classify(401, msg))
+            throw ProviderError(msg, 401, ProviderErrorClassifier.classify(401, msg, isAuthEndpoint = true))
         }
 
         angelSessions[cacheKey] = CachedAngelSession(

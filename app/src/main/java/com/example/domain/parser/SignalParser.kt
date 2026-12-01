@@ -835,10 +835,39 @@ object SignalParser {
                 }
             }
         }
+        if (entryPrice == null) {
+            val mDirLevel = Regex(
+                "\\b(?:(?:buy|sell|long|short)[ \\t]+(?:level|zone|range|price|area|above|below|near|at|around)|(?:buy|sell|long|short)[ \\t]*:)[ \\t]*[:\\-=]?[ \\t]*([^\\n]+)",
+                RegexOption.IGNORE_CASE
+            ).find(block)
+            if (mDirLevel != null) {
+                val nums = extractCleanNumbers(mDirLevel.groupValues[1])
+                if (nums.isNotEmpty()) {
+                    entryPrice = nums[0]
+                    additionalEntries = nums.drop(1)
+                }
+            }
+        }
 
         if (entryPrice == null && Regex("\\b(?:buy|sell)\\s*now\\b", RegexOption.IGNORE_CASE).containsMatchIn(block)) {
             entryMode = "market_now"
         }
+
+        // Extract optional MCX contract month hint (e.g. "GOLD (FEBRUARY)", "SILVER (MARCH)", "GOLD DECEMBER FUT")
+        val mExpiryParen = Regex(
+            "\\(\\s*(\\d{1,2}\\s*)?(${ParserConstants.MONTHS_PATTERN})(?:\\s*20\\d{2})?\\s*\\)",
+            RegexOption.IGNORE_CASE
+        ).find(block)
+        val mExpiryInline = if (mExpiryParen == null && mComm != null) {
+            Regex(
+                "\\b(?:$commPattern)\\s+(?:\\d{1,2}\\s*)?(${ParserConstants.MONTHS_PATTERN})(?:\\s*(?:20\\d{2}|FUT(?:URES?)?))?\\b",
+                RegexOption.IGNORE_CASE
+            ).find(block)
+        } else null
+        val expiryDate = (mExpiryParen?.groupValues?.get(2) ?: mExpiryInline?.groupValues?.get(1))
+            ?.trim()
+            ?.uppercase(Locale.US)
+            ?.take(3)
 
         val mSl = Regex(
             "\\b(?:stoploss|stop\\s*loss|sl)[ \\t]*[:\\-]?[ \\t]*(?:\\r?\\n[ \\t]*)?([0-9,]+(?:\\.[0-9]+)?)",
@@ -848,7 +877,7 @@ object SignalParser {
 
         val targetsMutable = mutableListOf<Double>()
         val tpRe = Regex(
-            "^\\s*(?:targets?|tps?)\\s*(?:\\d+(?:st|nd|rd|th)?)?\\s*[:\\-]?\\s*([^\\n]+)$",
+            "^[^\\nA-Za-z0-9]{0,8}(?:targets?|tgt|tps?)\\s*(?:\\d+(?:st|nd|rd|th)?)?\\s*[:\\-=]?\\s*([^\\n]+)$",
             setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE)
         )
         for (mTp in tpRe.findAll(block)) {
@@ -856,7 +885,12 @@ object SignalParser {
                 if (num !in targetsMutable) targetsMutable += num
             }
         }
-        val targets = HybridOptionsParser.cleanTargets(targetsMutable)
+        val cleanedTargets = HybridOptionsParser.cleanTargets(targetsMutable)
+        val targets = when (direction) {
+            "SELL" -> cleanedTargets.sortedDescending()
+            "BUY" -> cleanedTargets.sorted()
+            else -> cleanedTargets
+        }
 
         val issues = mutableListOf<String>()
         if (symbol == null) issues += "missing MCX commodity"
@@ -882,6 +916,7 @@ object SignalParser {
             additionalEntries = additionalEntries,
             stopLoss = stopLoss,
             targets = targets,
+            expiryDate = expiryDate,
             entryMode = entryMode,
             status = status,
             confidence = confidence,

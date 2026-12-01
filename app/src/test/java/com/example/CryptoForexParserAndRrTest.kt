@@ -658,4 +658,71 @@ class CryptoForexParserAndRrTest {
         assertEquals(tTeaser.toString(), verified.legs[0].entryHitAt)
         assertEquals(tTeaser.toString(), verified.legs[1].entryHitAt)
     }
+
+    @Test
+    fun `mcx gold and silver sell level and emoji-prefixed target calls parse cleanly with descending sell targets and expiry month`() {
+        val m1406 = """
+            ◾GOLD (FEBRUARY)
+            ◾SELL LEVEL  :125550 - 125650
+            ◾STOPLOSS   :PAID
+            ◾TARGET        :125300 - 125000
+        """.trimIndent()
+        val p1406 = SignalParser.parseSignal(m1406, category = "MCX")
+        assertEquals("parsed", p1406.status)
+        assertEquals("GOLD", p1406.symbol)
+        assertEquals("SELL", p1406.direction)
+        assertEquals("FEB", p1406.expiryDate)
+        assertEquals(125550.0, p1406.entryPrice!!, 1e-6)
+        assertEquals(listOf(125650.0), p1406.additionalEntries)
+        assertEquals(null, p1406.stopLoss)
+        assertEquals(listOf(125300.0, 125000.0), p1406.targets)
+
+        val m1405 = """
+            ◾SILVER (MARCH)
+            ◾SELL LEVEL   :154000 - 154500
+            ◾STOPLOSS   : PAID
+            ◾TARGET        :153000 - 151000
+        """.trimIndent()
+        val p1405 = SignalParser.parseSignal(m1405, category = "MCX")
+        assertEquals("parsed", p1405.status)
+        assertEquals("SILVER", p1405.symbol)
+        assertEquals("SELL", p1405.direction)
+        assertEquals("MAR", p1405.expiryDate)
+        assertEquals(154000.0, p1405.entryPrice!!, 1e-6)
+        assertEquals(listOf(154500.0), p1405.additionalEntries)
+        assertEquals(null, p1405.stopLoss)
+        assertEquals(listOf(153000.0, 151000.0), p1405.targets)
+
+        val m1351 = """
+            SILVER (DECEMBER) 
+            👉 Entry SELL : 151200 -  151300
+            👉 Stoploss   : PAID
+            👉 Target       : 150000
+        """.trimIndent()
+        val p1351 = SignalParser.parseSignal(m1351, category = "MCX")
+        assertEquals("parsed", p1351.status)
+        assertEquals("SILVER", p1351.symbol)
+        assertEquals("SELL", p1351.direction)
+        assertEquals("DEC", p1351.expiryDate)
+        assertEquals(151200.0, p1351.entryPrice!!, 1e-6)
+        assertEquals(listOf(151300.0), p1351.additionalEntries)
+        assertEquals(null, p1351.stopLoss)
+        assertEquals(listOf(150000.0), p1351.targets)
+
+        val m1352 = """
+            GOLD  (DECEMBER) 
+            👉 Entry SELL : 124550 - 124600
+            👉 Stoploss   : PAID
+            👉 Target       : 124100
+        """.trimIndent()
+        val p1352 = SignalParser.parseSignal(m1352, category = "MCX")
+        assertEquals("parsed", p1352.status)
+        assertEquals("GOLD", p1352.symbol)
+        assertEquals("SELL", p1352.direction)
+        assertEquals("DEC", p1352.expiryDate)
+        assertEquals(124550.0, p1352.entryPrice!!, 1e-6)
+        assertEquals(listOf(124600.0), p1352.additionalEntries)
+        assertEquals(null, p1352.stopLoss)
+        assertEquals(listOf(124100.0), p1352.targets)
+    }
 }

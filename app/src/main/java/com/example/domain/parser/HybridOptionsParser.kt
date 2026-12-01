@@ -13,7 +13,7 @@ object HybridOptionsParser {
 
     private val KEYCAP_RE = Regex("[0-9#*]\uFE0F?\u20E3")
     private val PINNED_RE = Regex("\\bpinned\\s+\"([\\s\\S]+)\"\\s*$", RegexOption.IGNORE_CASE)
-    private val EMOJI_NOISE_RE = Regex("[🥇🥈🥉🏅🎯🛑⛔🚫✅✔🚀📈📉💎🔥✨🌟⚡💢✳🟢🔴🔺🔻🔸🔹•●▪▫►▶📊📙📌💛⭕❗👆💚🐎🏮👀🔼👇❤🖼🛒🏆⚠👨🎓🟡📲☎🌁🌉☑♻❌🌈⚙🛡👍☄\uFE0F\u200D]+")
+    private val EMOJI_NOISE_RE = Regex("[🥇🥈🥉🏅🎯🛑⛔🚫✅✔🚀📈📉💎🔥✨🌟⚡💢✳🟢🔴🔺🔻🔸🔹•●▪▫►▶📊📙📌💛⭕❗👆💚🐎🏮👀🔼👇👉👈➡➔➤➜❤🖼🛒🏆⚠👨🎓🟡📲☎🌁🌉☑♻❌🌈⚙🛡👍☄\uFE0F\u200D]+")
     private val BOX_NOISE_RE = Regex("[╭╮╯╰━─═│┃✦★☆©®™◾]+")
     private val DASH_RE = Regex("[\u2010\u2011\u2012\u2013\u2014\u2015\u2212]")
     private val DOUBLE_DOT_RE = Regex("(\\d)\\.\\.(\\d)")

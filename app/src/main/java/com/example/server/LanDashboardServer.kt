@@ -29,6 +29,7 @@ import io.ktor.server.request.httpMethod
 import io.ktor.server.request.receiveText
 import io.ktor.server.response.header
 import io.ktor.server.response.respondBytes
+import io.ktor.server.response.respondOutputStream
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.delete
@@ -874,6 +875,7 @@ class LanDashboardServer(
                 when (provider) {
                     "twelve_data" -> com.example.data.repository.ProviderFailoverManager.TWELVE_DATA_BACKUP_KEYS
                     "angel_one" -> com.example.data.repository.ProviderFailoverManager.ANGEL_ONE_BACKUP_KEYS
+                    "fyers" -> com.example.data.repository.ProviderFailoverManager.FYERS_BACKUP_KEYS
                     else -> emptyList()
                 }
             } else emptyList()
@@ -886,8 +888,8 @@ class LanDashboardServer(
         delete("/integrations/{provider}/backup") {
             if (!call.requireAuth()) return@delete
             val provider = call.parameters["provider"].orEmpty().trim()
-            if (provider !in setOf("twelve_data", "angel_one")) {
-                return@delete call.respondJsonError(HttpStatusCode.BadRequest, "Backup credentials are only supported for twelve_data and angel_one.")
+            if (provider !in setOf("twelve_data", "angel_one", "fyers")) {
+                return@delete call.respondJsonError(HttpStatusCode.BadRequest, "Backup credentials are only supported for twelve_data, angel_one, and fyers.")
             }
             repository.clearBackupCredentials(provider)
             call.respondJson(JSONObject().put("ok", true).put("status", "backup_cleared").put("provider", provider))
@@ -1122,6 +1124,76 @@ class LanDashboardServer(
             }
         }
 
+        post("/fyers/token") {
+            if (!call.requireAuth()) return@post
+            val body = call.readJsonBody() ?: JSONObject()
+            val slot = body.optString("slot", "primary").trim()
+            try {
+                val (usedSlot, generatedAt) = repository.generateFyersToken(slot)
+                call.respondJson(JSONObject().apply {
+                    put("ok", true)
+                    put("status", "token_generated")
+                    put("slot", usedSlot)
+                    put("generated_at", generatedAt)
+                })
+            } catch (e: ProviderError) {
+                call.respondJsonError(HttpStatusCode.BadGateway, e.message ?: "FYERS token generation failed")
+            }
+        }
+
+        post("/fyers/test") {
+            if (!call.requireAuth()) return@post
+            val body = call.readJsonBody() ?: JSONObject()
+            val slot = body.optString("slot", "primary").trim()
+            try {
+                val (candles, testedAt, usedSlot) = repository.testFyers(slot)
+                call.respondJson(JSONObject().apply {
+                    put("ok", true)
+                    put("status", "connected")
+                    put("slot", usedSlot)
+                    put("candles", candles)
+                    put("tested_at", testedAt)
+                })
+            } catch (e: ProviderError) {
+                call.respondJsonError(HttpStatusCode.BadGateway, e.message ?: "FYERS error")
+            }
+        }
+
+        post("/fyers/candles") {
+            if (!call.requireAuth()) return@post
+            val body = call.readJsonBody() ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid JSON body.")
+            val symbol = body.optString("symbol", "NSE:NIFTY50-INDEX").trim()
+            val interval = body.optString("interval", "1").trim()
+            val start = body.optString("start", "")
+            val end = body.optString("end", "")
+            try {
+                val (fetched, stored) = repository.fetchManualFyersCandles(symbol, interval, start, end)
+                call.respondJson(JSONObject().put("fetched", fetched).put("downloaded", fetched).put("stored", stored))
+            } catch (e: IllegalArgumentException) {
+                call.respondJsonError(HttpStatusCode.BadRequest, e.message ?: "Invalid request")
+            } catch (e: ProviderError) {
+                call.respondJsonError(HttpStatusCode.BadGateway, e.message ?: "FYERS error")
+            }
+        }
+
+        post("/fyers/instruments/refresh") {
+            if (!call.requireAuth()) return@post
+            try {
+                val count = repository.refreshFyersSymbolMaster()
+                call.respondJson(JSONObject().put("ok", true).put("status", "refreshed").put("count", count).put("instruments", count))
+            } catch (e: ProviderError) {
+                call.respondJsonError(HttpStatusCode.BadGateway, e.message ?: "FYERS symbol master download failed")
+            }
+        }
+
+        get("/fyers/usage") {
+            if (!call.requireAuth()) return@get
+            val usage = repository.getFyersUsage()
+            val obj = JSONObject()
+            for ((k, v) in usage) obj.put(k, v)
+            call.respondJson(obj)
+        }
+
         get("/market/coverage") {
             if (!call.requireAuth()) return@get
             val rows = repository.db.marketDao().getMarketCoverage()
@@ -1195,6 +1267,8 @@ class LanDashboardServer(
             val health = repository.getApiHealthSummary()
             val usageObj = JSONObject()
             for ((k, v) in health.twelveDataUsage) usageObj.put(k, v)
+            val fyersUsageObj = JSONObject()
+            for ((k, v) in health.fyersUsage) fyersUsageObj.put(k, v)
             call.respondJson(
                 JSONObject().apply {
                     put("overall_status", health.overallStatus)
@@ -1227,6 +1301,7 @@ class LanDashboardServer(
                         }
                     }))
                     put("twelve_data_usage", usageObj)
+                    put("fyers_usage", fyersUsageObj)
                     put("recent_incidents", JSONArray(health.recentIncidents.map { inc ->
                         JSONObject().apply {
                             put("id", inc.id)
@@ -1260,8 +1335,16 @@ class LanDashboardServer(
         get("/export/{kind}") {
             if (!call.requireAuth()) return@get
             val rawKind = call.parameters["kind"].orEmpty().removeSuffix(".csv")
+            val qp = call.request.queryParameters
             try {
-                val (filename, csv) = repository.exportCsv(rawKind)
+                val (filename, csv) = repository.exportCsv(
+                    kind = rawKind,
+                    provider = qp["provider"].orEmpty(),
+                    symbol = qp["symbol"].orEmpty(),
+                    interval = qp["interval"].orEmpty(),
+                    startIso = qp["start"].orEmpty(),
+                    endIso = qp["end"].orEmpty()
+                )
                 call.addSecurityHeaders(isApi = true)
                 call.response.header(HttpHeaders.ContentDisposition, "attachment; filename=\"$filename\"")
                 call.respondText(csv, ContentType.Text.CSV)
@@ -1281,6 +1364,26 @@ class LanDashboardServer(
                 })
             } catch (e: Exception) {
                 call.respondJsonError(HttpStatusCode.InternalServerError, e.message ?: "Backup failed")
+            }
+        }
+
+        get("/backup/download") {
+            if (!call.requireAuth()) return@get
+            val requestedFile = call.request.queryParameters["file"]?.trim().orEmpty()
+            try {
+                val file = if (requestedFile.isNotEmpty()) {
+                    repository.resolveExistingBackupFile(requestedFile)
+                        ?: return@get call.respondJsonError(HttpStatusCode.NotFound, "Backup file not found.")
+                } else {
+                    repository.createLocalBackupFile().first
+                }
+                call.addSecurityHeaders(isApi = true)
+                call.response.header(HttpHeaders.ContentDisposition, "attachment; filename=\"${file.name}\"")
+                call.respondOutputStream(ContentType.Application.OctetStream) {
+                    file.inputStream().use { it.copyTo(this) }
+                }
+            } catch (e: Exception) {
+                call.respondJsonError(HttpStatusCode.InternalServerError, e.message ?: "Backup download failed")
             }
         }
     }
@@ -1416,14 +1519,22 @@ class LanDashboardServer(
     private fun integrationToJson(entity: IntegrationEntity): JSONObject {
         val secretFields = repository.secretStore.getProviderSecretFieldNames(entity.provider)
         val fieldSet = secretFields.toSet()
+        val fyersPrimaryAuto = "app_id" in fieldSet &&
+            listOf("secret_id", "totp_secret", "pin", "redirect_uri").all { it in fieldSet } &&
+            ("user_id" in fieldSet || "fy_id" in fieldSet)
+        val fyersBackupAuto = "backup_app_id" in fieldSet &&
+            listOf("backup_secret_id", "backup_totp_secret", "backup_pin", "backup_redirect_uri").all { it in fieldSet } &&
+            ("backup_user_id" in fieldSet || "backup_fy_id" in fieldSet)
         val hasPrimary = when (entity.provider) {
             "twelve_data" -> "api_key" in fieldSet
             "angel_one" -> listOf("api_key", "client_id", "password", "totp_secret").all { it in fieldSet }
+            "fyers" -> ("app_id" in fieldSet && "access_token" in fieldSet) || fyersPrimaryAuto
             else -> fieldSet.isNotEmpty()
         }
         val hasBackup = when (entity.provider) {
             "twelve_data" -> "backup_api_key" in fieldSet
             "angel_one" -> listOf("backup_api_key", "backup_client_id", "backup_password", "backup_totp_secret").all { it in fieldSet }
+            "fyers" -> ("backup_app_id" in fieldSet && "backup_access_token" in fieldSet) || fyersBackupAuto
             else -> false
         }
         val cfgObj = try {
@@ -1441,6 +1552,10 @@ class LanDashboardServer(
             put("has_primary_secrets", hasPrimary)
             put("has_backup_secrets", hasBackup)
             put("backup_configured", hasBackup)
+            if (entity.provider == "fyers") {
+                put("has_auto_login", fyersPrimaryAuto)
+                put("has_backup_auto_login", fyersBackupAuto)
+            }
         }
     }
 

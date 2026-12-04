@@ -45,15 +45,21 @@ abstract class AppDatabase : RoomDatabase() {
         val now = TimeUtils.utcNowIso()
         val currentVersion = dao.getSchemaVersion()
         if (currentVersion == null) {
-            dao.insertSchemaVersion(SchemaVersionEntity(3))
-        } else if (currentVersion < 3) {
-            if (dao.getSetting("verification_initial_wait_minutes") == "60") {
-                dao.upsertSetting(ApplicationSettingEntity("verification_initial_wait_minutes", "15", now))
+            dao.insertSchemaVersion(SchemaVersionEntity(4))
+        } else {
+            if (currentVersion < 3) {
+                if (dao.getSetting("verification_initial_wait_minutes") == "60") {
+                    dao.upsertSetting(ApplicationSettingEntity("verification_initial_wait_minutes", "15", now))
+                }
+                if (dao.getSetting("verification_repeat_minutes") == "30") {
+                    dao.upsertSetting(ApplicationSettingEntity("verification_repeat_minutes", "15", now))
+                }
             }
-            if (dao.getSetting("verification_repeat_minutes") == "30") {
-                dao.upsertSetting(ApplicationSettingEntity("verification_repeat_minutes", "15", now))
+            if (currentVersion < 4) {
+                dao.upsertSetting(ApplicationSettingEntity("dedicated_processing_enabled", "true", now))
+                dao.upsertSetting(ApplicationSettingEntity("lan_dashboard_enabled", "true", now))
+                dao.insertSchemaVersion(SchemaVersionEntity(4))
             }
-            dao.insertSchemaVersion(SchemaVersionEntity(3))
         }
 
         dao.deleteCategoryByName("Indian Options")
@@ -83,9 +89,10 @@ abstract class AppDatabase : RoomDatabase() {
             "market_provider" to "provider_routing",
             "demo_mode" to "false",
             "google_sheets_auto_sync" to "true",
-            "dedicated_processing_enabled" to "false",
-            "lan_dashboard_enabled" to "false",
-            "lan_dashboard_port" to "8080",
+            "dedicated_processing_enabled" to "true",
+            "lan_dashboard_enabled" to "true",
+            "lan_port" to "8765",
+            "lan_dashboard_port" to "8765",
             "forex_rr_1to1_enabled" to "true",
             "forex_default_sl_points" to "10",
             "forex_default_sl_pips" to "100",

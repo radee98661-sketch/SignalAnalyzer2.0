@@ -4,8 +4,10 @@ import android.content.Context
 import androidx.room.withTransaction
 import androidx.sqlite.db.SimpleSQLiteQuery
 import com.example.data.local.*
+import com.example.data.provider.FyersSymbolMapper
 import com.example.data.provider.GoogleSheetsSyncClient
 import com.example.data.provider.MarketDataProviders
+import com.example.data.provider.OkHttpMarketDataProviders
 import com.example.data.provider.ProviderError
 import com.example.data.provider.ProviderErrorClassifier
 import com.example.domain.model.*
@@ -852,12 +854,14 @@ class SignalRepository(
         val alertCutoff = now.minus(Duration.ofMinutes(30))
         val logs24h = db.marketDao().getApiLogsSince(since24h, 500)
         val twelveUsage = getTwelveDataUsage()
+        val fyersUsage = getFyersUsage()
         val integrations = db.coreDao().getAllIntegrations().associateBy { it.provider }
 
         val providersOrder = listOf(
             "binance" to "Binance Futures",
             "twelve_data" to "Twelve Data",
             "angel_one" to "Angel One SmartAPI",
+            "fyers" to "FYERS API v3",
             "google_sheets" to "Google Sheets Sync"
         )
 
@@ -878,7 +882,7 @@ class SignalRepository(
             val latestIsRecentError = latest != null && latest.status != "success" &&
                 (lastErrorDt == null || !lastErrorDt.isBefore(alertCutoff))
 
-            val pSecrets = if (id in setOf("twelve_data", "angel_one")) secretStore.getProviderSecrets(id) else emptyMap()
+            val pSecrets = if (id in setOf("twelve_data", "angel_one", "fyers")) secretStore.getProviderSecrets(id) else emptyMap()
             val failoverStatus = verificationService.failover.getFailoverStatus(id, pSecrets)
 
             var status = when {
@@ -892,6 +896,27 @@ class SignalRepository(
                 latestIsRecentError -> "degraded"
                 calls24h == 0 && id != "binance" && integrations[id] == null -> "unconfigured"
                 else -> "healthy"
+            }
+
+            if (id == "fyers") {
+                val dailyRem = fyersUsage["daily_remaining"] ?: 10_000.0
+                val dailyAllow = fyersUsage["daily_allowance"] ?: 10_000.0
+                val minRem = fyersUsage["minute_remaining"] ?: 45.0
+                if (dailyRem <= 0.0 || minRem <= 0.0) {
+                    status = "rate_limited"
+                    alerts += ApiHealthAlert(
+                        provider = id,
+                        severity = "error",
+                        category = if (dailyRem <= 0.0) "quota_exceeded" else "rate_limited",
+                        httpCode = lastError?.httpCode ?: 429,
+                        message = if (dailyRem <= 0.0) {
+                            "FYERS daily request guard reached (${fyersUsage["daily_used"]?.toInt() ?: 0}/${dailyAllow.toInt()}). Paused until IST midnight."
+                        } else {
+                            "FYERS per-minute request guard reached (${fyersUsage["minute_used"]?.toInt() ?: 0}/${fyersUsage["minute_allowance"]?.toInt() ?: 45}). Cooldown active to prevent API block."
+                        },
+                        occurredAt = lastError?.requestedAt ?: now.toString()
+                    )
+                }
             }
 
             if (id == "twelve_data") {
@@ -972,6 +997,7 @@ class SignalRepository(
             activeAlerts = alerts,
             providers = providerCards,
             twelveDataUsage = twelveUsage,
+            fyersUsage = fyersUsage,
             recentIncidents = recentIncidents
         )
     }
@@ -1721,11 +1747,20 @@ class SignalRepository(
     ) {
         if (provider !in SUPPORTED_PROVIDERS) throw IllegalArgumentException("Unsupported provider")
         val now = TimeUtils.utcNowIso()
+        val effectiveSecrets = secrets.toMutableMap()
+        if (provider == "fyers") {
+            if (!effectiveSecrets["access_token"].isNullOrBlank() && effectiveSecrets["access_token_generated_at"].isNullOrBlank()) {
+                effectiveSecrets["access_token_generated_at"] = now
+            }
+            if (!effectiveSecrets["backup_access_token"].isNullOrBlank() && effectiveSecrets["backup_access_token_generated_at"].isNullOrBlank()) {
+                effectiveSecrets["backup_access_token_generated_at"] = now
+            }
+        }
         if (removeSecretKeys.isNotEmpty()) {
             secretStore.removeProviderSecretKeys(provider, removeSecretKeys)
         }
-        if (secrets.isNotEmpty()) {
-            secretStore.putProviderSecrets(provider, secrets)
+        if (effectiveSecrets.isNotEmpty()) {
+            secretStore.putProviderSecrets(provider, effectiveSecrets)
         }
         // Reset failover cooldowns immediately whenever credentials are updated
         verificationService.failover.resetProvider(provider)
@@ -1738,6 +1773,7 @@ class SignalRepository(
         val keysToRemove = when (provider) {
             "twelve_data" -> ProviderFailoverManager.TWELVE_DATA_BACKUP_KEYS
             "angel_one" -> ProviderFailoverManager.ANGEL_ONE_BACKUP_KEYS
+            "fyers" -> ProviderFailoverManager.FYERS_BACKUP_KEYS
             else -> throw IllegalArgumentException("Backup credentials not supported for $provider")
         }
         val now = TimeUtils.utcNowIso()
@@ -1837,6 +1873,10 @@ class SignalRepository(
             )
         }
         return try {
+            verificationService.rateLimiter.acquire(
+                ProviderRateLimiter.angelSlotBucket(normSlot),
+                ProviderRateLimiter.ANGEL_HISTORICAL_SPACING_MS
+            )
             val (_, authAt) = providers.authenticateAngelOne(accountSecrets, forceRefresh = true)
             verificationService.failover.recordSlotSuccess("angel_one", normSlot)
             val now = TimeUtils.utcNowIso()
@@ -1988,6 +2028,180 @@ class SignalRepository(
         }
         val stored = verificationService.storeCandles(collected)
         return collected.size to stored
+    }
+
+    suspend fun generateFyersToken(slot: String = ProviderFailoverManager.SLOT_PRIMARY): Pair<String, String> {
+        val normSlot = if (slot.equals(ProviderFailoverManager.SLOT_BACKUP, ignoreCase = true)) {
+            ProviderFailoverManager.SLOT_BACKUP
+        } else {
+            ProviderFailoverManager.SLOT_PRIMARY
+        }
+        val integration = db.coreDao().getIntegration("fyers")
+        val cfg = integration?.let { jsonToMap(it.configJson) } ?: emptyMap()
+        val secrets = secretStore.getProviderSecrets("fyers")
+        val acc = verificationService.failover.fyersAccounts(secrets).firstOrNull { it.slot == normSlot }
+        if (acc == null || !acc.hasAutoLoginConfig) {
+            val label = if (normSlot == ProviderFailoverManager.SLOT_BACKUP) "Backup" else "Primary"
+            throw ProviderError(
+                "FYERS $label auto-login requires App ID, Secret ID, TOTP Secret, PIN, User ID, and Redirect URL.",
+                null,
+                "auth_error"
+            )
+        }
+        val (_, generatedAt) = verificationService.ensureFyersAccessToken(acc, cfg, forceRefresh = true)
+        val now = TimeUtils.utcNowIso()
+        if (integration == null) {
+            db.coreDao().upsertIntegration("fyers", JSONObject(cfg).toString(), "connected", now)
+        } else {
+            db.coreDao().updateIntegrationStatus("fyers", "connected", now)
+        }
+        db.coreDao().insertSystemLog(
+            SystemLogEntity(createdAt = now, severity = "INFO", source = "fyers", message = "FYERS ($normSlot) daily access token generated.")
+        )
+        eventBus.emit(AppEvent("server.status", null, "integration_updated", "fyers", now))
+        return normSlot to generatedAt
+    }
+
+    suspend fun testFyers(slot: String = ProviderFailoverManager.SLOT_PRIMARY): Triple<Int, String, String> {
+        val normSlot = if (slot.equals(ProviderFailoverManager.SLOT_BACKUP, ignoreCase = true)) {
+            ProviderFailoverManager.SLOT_BACKUP
+        } else {
+            ProviderFailoverManager.SLOT_PRIMARY
+        }
+        val integration = db.coreDao().getIntegration("fyers")
+        val cfg = integration?.let { jsonToMap(it.configJson) } ?: emptyMap()
+        val secrets = secretStore.getProviderSecrets("fyers")
+        val acc = verificationService.failover.fyersAccounts(secrets).firstOrNull { it.slot == normSlot }
+        if (acc == null || !acc.isUsable) {
+            val label = if (normSlot == ProviderFailoverManager.SLOT_BACKUP) "Backup" else "Primary"
+            throw ProviderError("FYERS $label App ID and Access Token (or auto-login credentials) are required.", null, "auth_error")
+        }
+        val end = Instant.now()
+        val start = end.minus(Duration.ofDays(5))
+        return try {
+            var token = verificationService.ensureFyersAccessToken(acc, cfg, forceRefresh = false).first
+            verificationService.rateLimiter.acquire(
+                ProviderRateLimiter.fyersSlotBucket(normSlot),
+                ProviderRateLimiter.FYERS_HISTORICAL_SPACING_MS
+            )
+            verificationService.failover.checkAndRecordFyersRequest(normSlot)?.let { throw it }
+            val candles = try {
+                providers.fetchFyersCandles("NSE:NIFTY50-INDEX", "1D", start, end, cfg, acc.appId, token)
+            } catch (e: ProviderError) {
+                if (e.category == "auth_error" && acc.hasAutoLoginConfig) {
+                    token = verificationService.ensureFyersAccessToken(acc, cfg, forceRefresh = true).first
+                    verificationService.rateLimiter.acquire(
+                        ProviderRateLimiter.fyersSlotBucket(normSlot),
+                        ProviderRateLimiter.FYERS_HISTORICAL_SPACING_MS
+                    )
+                    verificationService.failover.checkAndRecordFyersRequest(normSlot)?.let { throw it }
+                    providers.fetchFyersCandles("NSE:NIFTY50-INDEX", "1D", start, end, cfg, acc.appId, token)
+                } else {
+                    throw e
+                }
+            }
+            verificationService.failover.recordSlotSuccess("fyers", normSlot)
+            val now = TimeUtils.utcNowIso()
+            db.coreDao().updateIntegrationStatus("fyers", "connected", now)
+            db.coreDao().insertSystemLog(SystemLogEntity(createdAt = now, severity = "INFO", source = "fyers", message = "FYERS ($normSlot) test succeeded (${candles.size} candles)."))
+            verificationService.recordApiCall("fyers", "/data/history", "success", 200, "ok", 1.0, candles.size, null, "NSE:NIFTY50-INDEX [$normSlot]")
+            Triple(candles.size, now, normSlot)
+        } catch (e: ProviderError) {
+            verificationService.failover.recordSlotFailure("fyers", normSlot, e.category, e.httpCode, e.message)
+            verificationService.recordApiCall("fyers", "/data/history", "error", e.httpCode, e.category, 0.0, 0, "[$normSlot] ${e.message}", "NSE:NIFTY50-INDEX [$normSlot]")
+            throw e
+        } catch (e: Exception) {
+            val cat = ProviderErrorClassifier.classify(null, e.message)
+            verificationService.failover.recordSlotFailure("fyers", normSlot, cat, null, e.message)
+            verificationService.recordApiCall("fyers", "/data/history", "error", null, cat, 0.0, 0, "[$normSlot] ${e.message}", "NSE:NIFTY50-INDEX [$normSlot]")
+            throw e
+        }
+    }
+
+    suspend fun fetchManualFyersCandles(
+        symbol: String,
+        rawInterval: String,
+        startIso: String,
+        endIso: String
+    ): Pair<Int, Int> {
+        val start = TimeUtils.parseUtcInstant(startIso) ?: throw IllegalArgumentException("Invalid start time")
+        val end = TimeUtils.parseUtcInstant(endIso) ?: throw IllegalArgumentException("Invalid end time")
+        if (!end.isAfter(start)) throw IllegalArgumentException("End time must be later than start time.")
+        val rawSym = symbol.trim().uppercase(Locale.US)
+        if (rawSym.isEmpty()) throw IllegalArgumentException("Enter a valid FYERS symbol (e.g. NSE:NIFTY50-INDEX).")
+        val fyersSym = if (":" in rawSym) rawSym else FyersSymbolMapper.toFyersSpotSymbol(rawSym)
+        val resolution = OkHttpMarketDataProviders.FYERS_INTERVAL_MAP[rawInterval.trim()] ?: rawInterval.trim()
+        val integration = db.coreDao().getIntegration("fyers")
+        val cfg = integration?.let { jsonToMap(it.configJson) } ?: emptyMap()
+
+        val maxDays = if (resolution in OkHttpMarketDataProviders.FYERS_DAILY_INTERVALS) {
+            OkHttpMarketDataProviders.FYERS_DAILY_CHUNK_DAYS
+        } else {
+            VerificationService.FYERS_1M_CHUNK_DAYS
+        }
+        val windows = VerificationService.sliceTimeWindow(start, end, Duration.ofDays(maxDays))
+        val collected = mutableListOf<Candle>()
+        for (w in windows) {
+            val (batch, _) = verificationService.fetchFyersCandlesWithFailover(
+                fyersSymbol = fyersSym,
+                resolution = resolution,
+                start = w.first,
+                end = w.second,
+                configMap = cfg,
+                requestKey = fyersSym
+            )
+            collected += batch
+        }
+        val stored = verificationService.storeCandles(collected)
+        return collected.size to stored
+    }
+
+    suspend fun refreshFyersSymbolMaster(
+        segments: List<String> = listOf("NSE_FO", "NSE_CM", "BSE_FO", "MCX_COM")
+    ): Int {
+        val market = db.marketDao()
+        val now = TimeUtils.utcNowIso()
+        var total = 0
+        for (seg in segments) {
+            val csv = try {
+                val body = providers.downloadFyersSymbolMaster(seg)
+                verificationService.recordApiCall("fyers", "/sym_details/$seg.csv", "success", 200, "ok", 0.0, 0)
+                body
+            } catch (e: ProviderError) {
+                verificationService.recordApiCall("fyers", "/sym_details/$seg.csv", "error", e.httpCode, e.category, 0.0, 0, e.message)
+                throw e
+            }
+            val parsed = FyersSymbolMapper.parseSymbolMasterCsv(csv, seg)
+            if (parsed.isNotEmpty()) {
+                db.withTransaction {
+                    for (r in parsed) {
+                        market.upsertInstrument(
+                            symbol = r.underlying,
+                            tradingSymbol = r.symTicker,
+                            token = r.symTicker,
+                            exchange = r.exchangeSegment,
+                            instType = r.instrumentType,
+                            expiry = r.expiry,
+                            strike = r.strike,
+                            lotSize = r.lotSize,
+                            tickSize = r.tickSize,
+                            rawJson = FyersSymbolMapper.masterRowToRawJson(r),
+                            updatedAt = now
+                        )
+                    }
+                }
+                total += parsed.size
+            }
+        }
+        db.coreDao().upsertSetting(ApplicationSettingEntity("fyers_master_auto_refreshed_at", now, now))
+        db.coreDao().insertSystemLog(SystemLogEntity(createdAt = now, severity = "INFO", source = "fyers", message = "FYERS symbol master refreshed: $total contracts."))
+        eventBus.emit(AppEvent("market.cache.changed", null, "fyers_master_refreshed", "count=$total", now))
+        return total
+    }
+
+    fun getFyersUsage(): Map<String, Double> {
+        val secrets = secretStore.getProviderSecrets("fyers")
+        return verificationService.failover.getFyersUsage(secrets)
     }
 
     suspend fun getTwelveDataUsage(): Map<String, Double> {
@@ -2145,7 +2359,14 @@ class SignalRepository(
     suspend fun getChannelAnalytics(): List<ChannelAnalyticsRow> =
         db.coreDao().getChannelAnalytics(LocalDate.now().toString())
 
-    suspend fun exportCsv(kind: String): Pair<String, String> {
+    suspend fun exportCsv(
+        kind: String,
+        provider: String = "",
+        symbol: String = "",
+        interval: String = "",
+        startIso: String = "",
+        endIso: String = ""
+    ): Pair<String, String> {
         return when (kind) {
             "raw" -> {
                 val rows = db.coreDao().getAllRawNotifications()
@@ -2171,22 +2392,85 @@ class SignalRepository(
                 }
                 "channel_report.csv" to buildCsv(header, lines)
             }
+            "candles" -> {
+                val cleanProvider = provider.trim()
+                val cleanSymbol = normalizeCandleExportSymbol(cleanProvider, symbol)
+                val cleanInterval = interval.trim()
+                val rows = db.marketDao().getCandlesForExport(
+                    provider = cleanProvider,
+                    symbol = cleanSymbol,
+                    interval = cleanInterval,
+                    startIso = startIso.trim(),
+                    endIso = endIso.trim()
+                )
+                val header = listOf("provider", "symbol", "trading_symbol", "exchange", "interval", "candle_timestamp", "open", "high", "low", "close", "volume", "retrieved_at")
+                val lines = rows.map { c ->
+                    listOf(c.provider, c.symbol, c.tradingSymbol.orEmpty(), c.exchange, c.interval, c.candleTimestamp, c.open, c.high, c.low, c.close, c.volume ?: 0.0, c.retrievedAt.orEmpty())
+                }
+                val filename = buildCandlesExportFilename(cleanProvider, cleanSymbol, cleanInterval)
+                filename to buildCsv(header, lines)
+            }
             else -> throw IllegalArgumentException("Unknown export kind")
         }
     }
 
-    suspend fun createLocalBackup(): Pair<String, String> = withContext(Dispatchers.IO) {
+    private fun normalizeCandleExportSymbol(provider: String, symbol: String): String {
+        val trimmed = symbol.trim()
+        if (trimmed.isEmpty()) return ""
+        if (provider.equals("angel_one", ignoreCase = true)) {
+            val parenMatch = Regex("\\(([^()]+)\\)\\s*$").find(trimmed)
+            val extracted = parenMatch?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            if (extracted.isNotEmpty()) return extracted
+        }
+        return if (provider.isNotBlank()) {
+            VerificationService.normalizeCacheSymbol(provider, trimmed)
+        } else {
+            trimmed
+        }
+    }
+
+    private fun buildCandlesExportFilename(provider: String, symbol: String, interval: String): String {
+        val parts = listOf(provider, symbol, interval)
+            .map { Regex("[^A-Za-z0-9._-]+").replace(it.trim(), "_").trim('_') }
+            .filter { it.isNotEmpty() }
+        return if (parts.isEmpty()) "market_candles.csv" else "candles_${parts.joinToString("_")}.csv"
+    }
+
+    suspend fun createLocalBackup(): Pair<String, String> {
+        val (_, name, detail) = createLocalBackupFile()
+        return name to detail
+    }
+
+    suspend fun createLocalBackupFile(): Triple<File, String, String> = withContext(Dispatchers.IO) {
         val ctx = context ?: throw IllegalStateException("Context required for backup")
         // Checkpoint WAL so the copied file is self-contained
         db.openHelper.writableDatabase.query("PRAGMA wal_checkpoint(FULL)").close()
         val src = ctx.getDatabasePath(AppDatabase.DB_NAME)
+        if (!src.exists()) throw IllegalStateException("Database file not found on disk.")
         val backupDir = File(ctx.filesDir, "backups").apply { mkdirs() }
         val stamp = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").withZone(ZoneOffset.UTC).format(Instant.now())
         val dest = File(backupDir, "signals-backup-$stamp.sqlite3")
         src.copyTo(dest, overwrite = true)
         val now = TimeUtils.utcNowIso()
         db.coreDao().insertSystemLog(SystemLogEntity(createdAt = now, severity = "INFO", source = "backup", message = "Created local SQLite backup: ${dest.name}"))
-        dest.name to "Backup saved to app-private storage (${dest.name}). API keys & TOTP secrets remain encrypted in Android Keystore and are NOT included in SQLite backups."
+        val detail = "Backup saved to app-private storage (${dest.name}). API keys & TOTP secrets remain encrypted in Android Keystore and are NOT included in SQLite backups."
+        Triple(dest, dest.name, detail)
+    }
+
+    fun resolveExistingBackupFile(fileName: String? = null): File? {
+        val ctx = context ?: return null
+        val backupDir = File(ctx.filesDir, "backups")
+        if (!backupDir.exists()) return null
+        if (fileName.isNullOrBlank()) {
+            return backupDir.listFiles { f -> f.isFile && f.name.endsWith(".sqlite3") }
+                ?.maxByOrNull { it.lastModified() }
+        }
+        if ('/' in fileName || '\\' in fileName || ".." in fileName) return null
+        val candidate = File(backupDir, fileName)
+        val canonicalDir = backupDir.canonicalFile
+        val canonicalFile = candidate.canonicalFile
+        if (canonicalFile.parentFile != canonicalDir || !canonicalFile.isFile) return null
+        return canonicalFile
     }
 
     private fun buildCsv(headers: List<String>, rows: List<List<Any?>>): String {
@@ -2483,7 +2767,7 @@ class SignalRepository(
     }
 
     companion object {
-        val SUPPORTED_PROVIDERS = setOf("google_sheets", "binance", "angel_one", "twelve_data")
+        val SUPPORTED_PROVIDERS = setOf("google_sheets", "binance", "angel_one", "twelve_data", "fyers")
 
         val CATEGORY_ALIASES = linkedMapOf(
             "Index Options" to listOf("index options", "indian options", "options"),

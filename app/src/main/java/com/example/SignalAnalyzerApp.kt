@@ -83,6 +83,7 @@ class SignalAnalyzerApp : Application() {
                 container.backgroundHealthTracker.ensureLoaded()
                 container.ingestionService.repairFalseSignalUpdates()
                 container.verificationService.reconcileOnStartup()
+                SignalProcessingService.ensureRunningIfConfigured(this@SignalAnalyzerApp, container.db)
             } catch (_: Exception) {
             }
         }

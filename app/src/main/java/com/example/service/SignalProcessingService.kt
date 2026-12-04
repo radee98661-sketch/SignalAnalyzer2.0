@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.SignalAnalyzerApp
+import com.example.data.local.AppDatabase
 import com.example.domain.model.AppEvent
 import com.example.util.TimeUtils
 import kotlinx.coroutines.CancellationException
@@ -298,6 +299,14 @@ class SignalProcessingService : Service() {
         if (container != null) {
             runBlocking(Dispatchers.IO) {
                 runCatching { container.backgroundHealthTracker.onServiceStoppedByUser() }
+                runCatching {
+                    container.repository.saveSettings(
+                        mapOf(
+                            "dedicated_processing_enabled" to "false",
+                            "lan_dashboard_enabled" to "false"
+                        )
+                    )
+                }
             }
         }
         _status.value = _status.value.copy(
@@ -413,6 +422,36 @@ class SignalProcessingService : Service() {
                 action = ACTION_STOP
             }
             context.startService(intent)
+        }
+
+        suspend fun resolveDesiredConfig(db: AppDatabase): Triple<Boolean, Boolean, Int> {
+            val core = db.coreDao()
+            val dedicated = (core.getSetting("dedicated_processing_enabled") ?: "true").equals("true", ignoreCase = true)
+            val lanEnabled = (core.getSetting("lan_dashboard_enabled") ?: "true").equals("true", ignoreCase = true)
+            val port = (core.getSetting("lan_port")?.toIntOrNull()
+                ?: core.getSetting("lan_dashboard_port")?.toIntOrNull()?.takeIf { it != 8080 }
+                ?: 8765).coerceIn(1024, 65535)
+            return Triple(dedicated, lanEnabled, port)
+        }
+
+        suspend fun ensureRunningIfConfigured(context: Context, db: AppDatabase): Boolean {
+            val (dedicated, lanEnabled, port) = resolveDesiredConfig(db)
+            if (!dedicated && !lanEnabled) return false
+            val cur = _status.value
+            if (cur.running &&
+                cur.dedicatedProcessingEnabled == dedicated &&
+                cur.lanDashboardEnabled == lanEnabled &&
+                cur.port == port
+            ) {
+                return true
+            }
+            return try {
+                startOrUpdate(context, dedicated, lanEnabled, port)
+                true
+            } catch (_: Exception) {
+                // Background FGS start may be restricted on Android 12+/15+ until UI opens.
+                false
+            }
         }
     }
 }

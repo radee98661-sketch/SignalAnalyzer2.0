@@ -191,9 +191,11 @@ class SignalIngestionService(
                                     entryExpiryHours = entryExpiryHours
                                 )
                                 val existingSched = verDao.getScheduleForSignal(sigId)
+                                val jitterSecs = SignalLifecyclePolicy.deterministicJitterSeconds(sigId)
+                                val sigFirstSched = firstSched.plusSeconds(jitterSecs)
                                 if (eligibleForAuto) {
-                                    val isIdleWait = firstSched.isAfter(nowInstant)
-                                    val nextTime = if (isIdleWait) firstSched.toString() else nowInstant.toString()
+                                    val isIdleWait = sigFirstSched.isAfter(nowInstant)
+                                    val nextTime = if (isIdleWait) sigFirstSched.toString() else nowInstant.toString()
                                     if (existingSched == null) {
                                         verDao.insertSchedule(
                                             VerificationScheduleEntity(
@@ -202,7 +204,7 @@ class SignalIngestionService(
                                                 initialWaitMinutes = initialWait,
                                                 intervalMinutes = repeatMinutes,
                                                 timeframe = timeframe,
-                                                firstScheduledAt = firstSched.toString(),
+                                                firstScheduledAt = sigFirstSched.toString(),
                                                 nextScheduledAt = nextTime,
                                                 expiresAt = expiresAt.toString(),
                                                 status = "scheduled",
@@ -219,7 +221,7 @@ class SignalIngestionService(
                                         verDao.rescheduleSignal(
                                             signalId = sigId,
                                             startAt = incomingTime.toString(),
-                                            firstAt = firstSched.toString(),
+                                            firstAt = sigFirstSched.toString(),
                                             nextAt = nextTime,
                                             updatedAt = nowIso
                                         )
@@ -234,7 +236,7 @@ class SignalIngestionService(
                                                 initialWaitMinutes = initialWait,
                                                 intervalMinutes = repeatMinutes,
                                                 timeframe = timeframe,
-                                                firstScheduledAt = firstSched.toString(),
+                                                firstScheduledAt = sigFirstSched.toString(),
                                                 nextScheduledAt = null,
                                                 expiresAt = expiresAt.toString(),
                                                 status = "manual_required",
@@ -247,7 +249,7 @@ class SignalIngestionService(
                                         verDao.markSignalManualRequired(
                                             signalId = sigId,
                                             startAt = incomingTime.toString(),
-                                            firstAt = firstSched.toString(),
+                                            firstAt = sigFirstSched.toString(),
                                             lastResult = manualReason,
                                             updatedAt = nowIso
                                         )
@@ -499,6 +501,8 @@ class SignalIngestionService(
                     (item.entryPrice != null || item.entryMode == "market_now")
 
                 if (canVerify) {
+                    val jitterSecs = SignalLifecyclePolicy.deterministicJitterSeconds(signalId)
+                    val sigFirstSched = firstSched.plusSeconds(jitterSecs)
                     val eligibleForAuto = SignalLifecyclePolicy.isEligibleForAutoMonitoring(
                         signalStart = incomingTime,
                         now = nowInstant,
@@ -508,8 +512,8 @@ class SignalIngestionService(
                         entryExpiryHours = entryExpiryHours
                     )
                     if (eligibleForAuto) {
-                        val isIdleWait = firstSched.isAfter(nowInstant)
-                        val nextTime = if (isIdleWait) firstSched.toString() else nowInstant.toString()
+                        val isIdleWait = sigFirstSched.isAfter(nowInstant)
+                        val nextTime = if (isIdleWait) sigFirstSched.toString() else nowInstant.toString()
                         val lastRes = if (isIdleWait) {
                             "Idle wait (${initialWait}m) before first candle check"
                         } else {
@@ -522,7 +526,7 @@ class SignalIngestionService(
                                 initialWaitMinutes = initialWait,
                                 intervalMinutes = repeatMinutes,
                                 timeframe = timeframe,
-                                firstScheduledAt = firstSched.toString(),
+                                firstScheduledAt = sigFirstSched.toString(),
                                 nextScheduledAt = nextTime,
                                 expiresAt = expiresAt.toString(),
                                 status = "scheduled",
@@ -539,7 +543,7 @@ class SignalIngestionService(
                                 initialWaitMinutes = initialWait,
                                 intervalMinutes = repeatMinutes,
                                 timeframe = timeframe,
-                                firstScheduledAt = firstSched.toString(),
+                                firstScheduledAt = sigFirstSched.toString(),
                                 nextScheduledAt = null,
                                 expiresAt = expiresAt.toString(),
                                 status = "manual_required",

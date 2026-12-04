@@ -107,6 +107,10 @@ fun SignalAnalyzerRoot(viewModel: MainViewModel = viewModel()) {
         }
     }
 
+    LaunchedEffect(Unit) {
+        viewModel.ensureServiceAutoStarted()
+    }
+
     LaunchedEffect(statusMsg) {
         val msg = statusMsg ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)

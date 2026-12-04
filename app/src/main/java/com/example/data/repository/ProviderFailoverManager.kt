@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import com.example.data.provider.ProviderError
+import com.example.util.TimeUtils
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -47,16 +48,64 @@ class ProviderRateLimiter(
     }
 
     companion object {
-        const val ANGEL_HISTORICAL_SPACING_MS = 400L
+        const val ANGEL_HISTORICAL_SPACING_MS = 550L
         const val ANGEL_SEARCH_SPACING_MS = 1100L
         const val TWELVE_DATA_SPACING_MS = 8000L
         const val BINANCE_SPACING_MS = 120L
+        const val FYERS_HISTORICAL_SPACING_MS = 1250L
+
+        const val DEFAULT_RATE_LIMIT_RETRIES = 1
+        const val DEFAULT_RATE_LIMIT_BACKOFF_MS = 1200L
+
+        fun angelSlotBucket(slot: String): String = "angel_one:slot:${slot.lowercase(Locale.US)}"
+        fun fyersSlotBucket(slot: String): String = "fyers:candles:${slot.lowercase(Locale.US)}"
     }
 }
 
 data class TwelveDataAccount(
     val slot: String, // "primary" or "backup"
     val apiKey: String
+)
+
+data class FyersAccount(
+    val slot: String, // "primary" or "backup"
+    val appId: String,
+    val accessToken: String,
+    val accessTokenGeneratedAt: String = "",
+    val secretId: String = "",
+    val totpSecret: String = "",
+    val pin: String = "",
+    val userId: String = "",
+    val redirectUri: String = ""
+) {
+    val hasManualToken: Boolean get() = appId.isNotBlank() && accessToken.isNotBlank()
+    val hasAutoLoginConfig: Boolean
+        get() = appId.isNotBlank() &&
+            secretId.isNotBlank() &&
+            totpSecret.isNotBlank() &&
+            pin.isNotBlank() &&
+            userId.isNotBlank() &&
+            redirectUri.isNotBlank()
+    val isUsable: Boolean get() = hasManualToken || hasAutoLoginConfig
+
+    fun toSecretsMap(): Map<String, String> = buildMap {
+        if (appId.isNotBlank()) put("app_id", appId)
+        if (accessToken.isNotBlank()) put("access_token", accessToken)
+        if (accessTokenGeneratedAt.isNotBlank()) put("access_token_generated_at", accessTokenGeneratedAt)
+        if (secretId.isNotBlank()) put("secret_id", secretId)
+        if (totpSecret.isNotBlank()) put("totp_secret", totpSecret)
+        if (pin.isNotBlank()) put("pin", pin)
+        if (userId.isNotBlank()) put("user_id", userId)
+        if (redirectUri.isNotBlank()) put("redirect_uri", redirectUri)
+    }
+}
+
+data class FyersSlotUsage(
+    val slot: String,
+    val minuteUsed: Int,
+    val minuteLimit: Int,
+    val dailyUsed: Int,
+    val dailyLimit: Int
 )
 
 data class AngelOneAccount(
@@ -86,7 +135,9 @@ data class ProviderFailoverStatus(
  * and empty-forward-range cooldowns (preventing repeated weekend/closed-market API calls).
  */
 class ProviderFailoverManager(
-    private val clock: () -> Instant = { Instant.now() }
+    private val clock: () -> Instant = { Instant.now() },
+    private val fyersMinuteLimit: Int = DEFAULT_FYERS_MINUTE_LIMIT,
+    private val fyersDailyLimit: Int = DEFAULT_FYERS_DAILY_LIMIT
 ) {
     private data class SlotCooldown(
         val until: Instant,
@@ -97,6 +148,12 @@ class ProviderFailoverManager(
     private val slotCooldowns = ConcurrentHashMap<String, SlotCooldown>()
     private val rateLimitStrikes = ConcurrentHashMap<String, Int>()
     private val emptyForwardCooldowns = ConcurrentHashMap<String, Instant>()
+
+    private val fyersLock = Any()
+    private val fyersMinuteTimestamps = mutableMapOf<String, ArrayDeque<Instant>>()
+    private val fyersDailyCounts = mutableMapOf<String, Pair<java.time.LocalDate, Int>>()
+    private val fyersAuthCooldowns = ConcurrentHashMap<String, SlotCooldown>()
+    private val fyersAuthFailures = ConcurrentHashMap<String, Int>()
 
     private fun slotKey(provider: String, slot: String): String =
         "${provider.lowercase(Locale.US)}:${slot.lowercase(Locale.US)}"
@@ -135,10 +192,187 @@ class ProviderFailoverManager(
         return list
     }
 
+    fun fyersAccounts(secrets: Map<String, String>): List<FyersAccount> {
+        val list = mutableListOf<FyersAccount>()
+        val primary = FyersAccount(
+            slot = SLOT_PRIMARY,
+            appId = secrets["app_id"]?.trim().orEmpty(),
+            accessToken = secrets["access_token"]?.trim().orEmpty(),
+            accessTokenGeneratedAt = secrets["access_token_generated_at"]?.trim().orEmpty(),
+            secretId = secrets["secret_id"]?.trim().orEmpty(),
+            totpSecret = secrets["totp_secret"]?.trim().orEmpty(),
+            pin = secrets["pin"]?.trim().orEmpty(),
+            userId = (secrets["user_id"] ?: secrets["fy_id"])?.trim().orEmpty(),
+            redirectUri = secrets["redirect_uri"]?.trim().orEmpty()
+        )
+        if (primary.isUsable) list += primary
+
+        val backup = FyersAccount(
+            slot = SLOT_BACKUP,
+            appId = secrets["backup_app_id"]?.trim().orEmpty(),
+            accessToken = secrets["backup_access_token"]?.trim().orEmpty(),
+            accessTokenGeneratedAt = secrets["backup_access_token_generated_at"]?.trim().orEmpty(),
+            secretId = secrets["backup_secret_id"]?.trim().orEmpty(),
+            totpSecret = secrets["backup_totp_secret"]?.trim().orEmpty(),
+            pin = secrets["backup_pin"]?.trim().orEmpty(),
+            userId = (secrets["backup_user_id"] ?: secrets["backup_fy_id"])?.trim().orEmpty(),
+            redirectUri = secrets["backup_redirect_uri"]?.trim().orEmpty()
+        )
+        if (backup.isUsable) list += backup
+        return list
+    }
+
+    /**
+     * FYERS daily access tokens expire at 06:30 AM IST. Returns true if [generatedAtIso]
+     * is present and strictly earlier than the most recent 06:30 AM IST reset boundary.
+     */
+    fun isFyersTokenStale(generatedAtIso: String?, now: Instant = clock()): Boolean {
+        if (generatedAtIso.isNullOrBlank()) return false
+        val genAt = TimeUtils.parseUtcInstant(generatedAtIso) ?: return false
+        val nowIst = now.atZone(IST_OFFSET)
+        val todayResetIst = nowIst.toLocalDate().atTime(6, 30).atZone(IST_OFFSET).toInstant()
+        val latestReset = if (!now.isBefore(todayResetIst)) {
+            todayResetIst
+        } else {
+            nowIst.toLocalDate().minusDays(1).atTime(6, 30).atZone(IST_OFFSET).toInstant()
+        }
+        return genAt.isBefore(latestReset)
+    }
+
+    fun canAttemptFyersAuth(slot: String): ProviderError? {
+        val normSlot = slot.lowercase(Locale.US)
+        val cd = fyersAuthCooldowns[normSlot] ?: return null
+        val now = clock()
+        if (!now.isBefore(cd.until)) {
+            fyersAuthCooldowns.remove(normSlot)
+            return null
+        }
+        val secsLeft = Duration.between(now, cd.until).seconds.coerceAtLeast(1)
+        return ProviderError(
+            "FYERS ($normSlot) auto-login paused (${secsLeft}s auth backoff — ${cd.message})",
+            httpCode = if (cd.category == "rate_limited") 429 else 401,
+            category = cd.category
+        )
+    }
+
+    fun recordFyersAuthSuccess(slot: String) {
+        val normSlot = slot.lowercase(Locale.US)
+        fyersAuthCooldowns.remove(normSlot)
+        fyersAuthFailures.remove(normSlot)
+        recordSlotSuccess("fyers", normSlot)
+    }
+
+    fun recordFyersAuthFailure(slot: String, category: String, message: String?) {
+        val normSlot = slot.lowercase(Locale.US)
+        val now = clock()
+        val strikes = (fyersAuthFailures[normSlot] ?: 0) + 1
+        fyersAuthFailures[normSlot] = strikes
+        val backoff = when (strikes) {
+            1 -> Duration.ofMinutes(2)
+            2 -> Duration.ofMinutes(10)
+            else -> Duration.ofMinutes(30)
+        }
+        fyersAuthCooldowns[normSlot] = SlotCooldown(
+            until = now.plus(backoff),
+            category = category,
+            message = message?.take(220) ?: category
+        )
+    }
+
     fun hasBackupCredentials(provider: String, secrets: Map<String, String>): Boolean = when (provider) {
         "twelve_data" -> !secrets["backup_api_key"].isNullOrBlank()
         "angel_one" -> angelOneAccounts(secrets).any { it.slot == SLOT_BACKUP }
+        "fyers" -> fyersAccounts(secrets).any { it.slot == SLOT_BACKUP }
         else -> false
+    }
+
+    /**
+     * Enforces per-minute and per-day FYERS request budgets before sending an HTTP request.
+     * Returns null when the request is permitted and recorded, or a [ProviderError] if the
+     * local guard tripped (moving the slot into a safe cooldown without hitting FYERS's block).
+     */
+    fun checkAndRecordFyersRequest(slot: String): ProviderError? {
+        val normSlot = slot.lowercase(Locale.US)
+        val now = clock()
+        synchronized(fyersLock) {
+            if (isSlotCooledDown("fyers", normSlot)) {
+                val msg = getSlotCooldownMessage("fyers", normSlot) ?: "FYERS ($normSlot) is in cooldown."
+                return ProviderError(msg, 429, "rate_limited")
+            }
+
+            val istToday = now.atOffset(IST_OFFSET).toLocalDate()
+            val (prevDate, prevDayCount) = fyersDailyCounts[normSlot] ?: (istToday to 0)
+            val dailyUsed = if (prevDate == istToday) prevDayCount else 0
+            if (dailyUsed >= fyersDailyLimit) {
+                val until = nextIstMidnightCooldown(now)
+                val msg = "FYERS ($normSlot) daily request cap ($dailyUsed/$fyersDailyLimit) reached; paused until IST midnight."
+                slotCooldowns[slotKey("fyers", normSlot)] = SlotCooldown(until, "quota_exceeded", msg)
+                return ProviderError(msg, 429, "quota_exceeded")
+            }
+
+            val q = fyersMinuteTimestamps.getOrPut(normSlot) { ArrayDeque() }
+            val minuteFloor = now.minusSeconds(60)
+            while (q.isNotEmpty() && q.first().isBefore(minuteFloor)) {
+                q.removeFirst()
+            }
+            if (q.size >= fyersMinuteLimit) {
+                val msg = "FYERS ($normSlot) per-minute guard (${q.size}/$fyersMinuteLimit req/min) triggered; pausing 65s to prevent API block."
+                slotCooldowns[slotKey("fyers", normSlot)] = SlotCooldown(now.plusSeconds(65), "rate_limited", msg)
+                return ProviderError(msg, 429, "rate_limited")
+            }
+
+            q.addLast(now)
+            fyersDailyCounts[normSlot] = istToday to (dailyUsed + 1)
+            return null
+        }
+    }
+
+    fun getFyersSlotUsage(slot: String): FyersSlotUsage {
+        val normSlot = slot.lowercase(Locale.US)
+        val now = clock()
+        synchronized(fyersLock) {
+            val istToday = now.atOffset(IST_OFFSET).toLocalDate()
+            val (prevDate, prevDayCount) = fyersDailyCounts[normSlot] ?: (istToday to 0)
+            val dailyUsed = if (prevDate == istToday) prevDayCount else 0
+            val q = fyersMinuteTimestamps[normSlot]
+            val minuteUsed = if (q != null) {
+                val minuteFloor = now.minusSeconds(60)
+                while (q.isNotEmpty() && q.first().isBefore(minuteFloor)) {
+                    q.removeFirst()
+                }
+                q.size
+            } else 0
+            return FyersSlotUsage(normSlot, minuteUsed, fyersMinuteLimit, dailyUsed, fyersDailyLimit)
+        }
+    }
+
+    fun getFyersUsage(secrets: Map<String, String>): Map<String, Double> {
+        val accounts = fyersAccounts(secrets)
+        val slots = accounts.map { it.slot }.ifEmpty { listOf(SLOT_PRIMARY) }
+        val usages = slots.map { getFyersSlotUsage(it) }
+        val minuteUsed = usages.sumOf { it.minuteUsed }.toDouble()
+        val minuteAllow = (fyersMinuteLimit * slots.size).toDouble()
+        val dailyUsed = usages.sumOf { it.dailyUsed }.toDouble()
+        val dailyAllow = (fyersDailyLimit * slots.size).toDouble()
+        return mapOf(
+            "daily_allowance" to dailyAllow,
+            "daily_used" to dailyUsed,
+            "daily_remaining" to maxOf(0.0, dailyAllow - dailyUsed),
+            "minute_allowance" to minuteAllow,
+            "minute_used" to minuteUsed,
+            "minute_remaining" to maxOf(0.0, minuteAllow - minuteUsed),
+            "configured_keys" to accounts.size.toDouble()
+        )
+    }
+
+    private fun nextIstMidnightCooldown(now: Instant): Instant {
+        val nextIstMidnight = now.atOffset(IST_OFFSET)
+            .toLocalDate()
+            .plusDays(1)
+            .atStartOfDay()
+            .toInstant(IST_OFFSET)
+        val minWait = now.plus(Duration.ofMinutes(30))
+        return if (nextIstMidnight.isAfter(minWait)) nextIstMidnight else minWait
     }
 
     fun isSlotCooledDown(provider: String, slot: String): Boolean {
@@ -181,33 +415,50 @@ class ProviderFailoverManager(
         val normProvider = provider.lowercase(Locale.US)
         val until: Instant? = when {
             category == "quota_exceeded" -> {
-                // Daily credit limits (e.g. Twelve Data 800/day) reset at UTC midnight
-                val nextUtcMidnight = now.atOffset(ZoneOffset.UTC)
-                    .toLocalDate()
-                    .plusDays(1)
-                    .atStartOfDay()
-                    .toInstant(ZoneOffset.UTC)
-                val minWait = now.plus(Duration.ofMinutes(15))
-                if (nextUtcMidnight.isAfter(minWait)) nextUtcMidnight else minWait
+                if (normProvider == "fyers") {
+                    nextIstMidnightCooldown(now)
+                } else {
+                    // Daily credit limits (e.g. Twelve Data 800/day) reset at UTC midnight
+                    val nextUtcMidnight = now.atOffset(ZoneOffset.UTC)
+                        .toLocalDate()
+                        .plusDays(1)
+                        .atStartOfDay()
+                        .toInstant(ZoneOffset.UTC)
+                    val minWait = now.plus(Duration.ofMinutes(15))
+                    if (nextUtcMidnight.isAfter(minWait)) nextUtcMidnight else minWait
+                }
             }
             category == "rate_limited" || httpCode == 429 -> {
                 val strikes = (rateLimitStrikes[key] ?: 0) + 1
                 rateLimitStrikes[key] = strikes
-                val backoff = if (normProvider == "angel_one") {
-                    when (strikes) {
-                        1 -> Duration.ofSeconds(60)
-                        2 -> Duration.ofMinutes(3)
-                        3 -> Duration.ofMinutes(10)
-                        else -> Duration.ofMinutes(15)
+                when (normProvider) {
+                    "fyers" -> {
+                        // FYERS blocks accounts for the rest of the day on repeated per-minute breaches:
+                        // escalate rapidly 2m -> 10m -> next IST midnight.
+                        when (strikes) {
+                            1 -> now.plus(Duration.ofMinutes(2))
+                            2 -> now.plus(Duration.ofMinutes(10))
+                            else -> nextIstMidnightCooldown(now)
+                        }
                     }
-                } else {
-                    when (strikes) {
-                        1 -> Duration.ofSeconds(65)
-                        2 -> Duration.ofMinutes(2)
-                        else -> Duration.ofMinutes(5)
+                    "angel_one" -> {
+                        val backoff = when (strikes) {
+                            1 -> Duration.ofSeconds(60)
+                            2 -> Duration.ofMinutes(3)
+                            3 -> Duration.ofMinutes(10)
+                            else -> Duration.ofMinutes(15)
+                        }
+                        now.plus(backoff)
+                    }
+                    else -> {
+                        val backoff = when (strikes) {
+                            1 -> Duration.ofSeconds(65)
+                            2 -> Duration.ofMinutes(2)
+                            else -> Duration.ofMinutes(5)
+                        }
+                        now.plus(backoff)
                     }
                 }
-                now.plus(backoff)
             }
             category == "auth_error" || httpCode == 401 || httpCode == 403 -> {
                 // Broken API key/login — pause this slot for 15m so backup takes traffic cleanly
@@ -231,6 +482,14 @@ class ProviderFailoverManager(
         slotCooldowns.remove(bKey)
         rateLimitStrikes.remove(pKey)
         rateLimitStrikes.remove(bKey)
+        if (provider.equals("fyers", ignoreCase = true)) {
+            synchronized(fyersLock) {
+                fyersMinuteTimestamps.clear()
+                fyersDailyCounts.clear()
+            }
+            fyersAuthCooldowns.clear()
+            fyersAuthFailures.clear()
+        }
         val prefix = "${provider.lowercase(Locale.US)}:"
         emptyForwardCooldowns.keys.filter { it.startsWith(prefix) }.forEach { emptyForwardCooldowns.remove(it) }
     }
@@ -243,6 +502,7 @@ class ProviderFailoverManager(
         val slots: List<String> = when (provider.lowercase(Locale.US)) {
             "twelve_data" -> twelveDataAccounts(secrets).map { it.slot }
             "angel_one" -> angelOneAccounts(secrets).map { it.slot }
+            "fyers" -> fyersAccounts(secrets).map { it.slot }
             else -> return null
         }
         if (slots.isEmpty()) return null
@@ -257,6 +517,7 @@ class ProviderFailoverManager(
         val slots: List<String> = when (provider.lowercase(Locale.US)) {
             "twelve_data" -> twelveDataAccounts(secrets).map { it.slot }
             "angel_one" -> angelOneAccounts(secrets).map { it.slot }
+            "fyers" -> fyersAccounts(secrets).map { it.slot }
             else -> return null
         }
         if (slots.isEmpty() || slots.any { !isSlotCooledDown(provider, it) }) return null
@@ -319,6 +580,7 @@ class ProviderFailoverManager(
         val slots: List<String> = when (provider) {
             "twelve_data" -> twelveDataAccounts(secrets).map { it.slot }
             "angel_one" -> angelOneAccounts(secrets).map { it.slot }
+            "fyers" -> fyersAccounts(secrets).map { it.slot }
             else -> return ProviderFailoverStatus(false, SLOT_PRIMARY, if (secrets.isNotEmpty()) 1 else 0, null)
         }
         val hasBackup = SLOT_BACKUP in slots
@@ -360,8 +622,22 @@ class ProviderFailoverManager(
         const val SLOT_PRIMARY = "primary"
         const val SLOT_BACKUP = "backup"
         val EMPTY_FORWARD_COOLDOWN: Duration = Duration.ofMinutes(5)
+        private val IST_OFFSET: ZoneOffset = ZoneOffset.ofHoursMinutes(5, 30)
+        const val DEFAULT_FYERS_MINUTE_LIMIT = 45
+        const val DEFAULT_FYERS_DAILY_LIMIT = 10_000
 
         val TWELVE_DATA_BACKUP_KEYS = listOf("backup_api_key")
         val ANGEL_ONE_BACKUP_KEYS = listOf("backup_api_key", "backup_client_id", "backup_password", "backup_totp_secret")
+        val FYERS_BACKUP_KEYS = listOf(
+            "backup_app_id",
+            "backup_access_token",
+            "backup_access_token_generated_at",
+            "backup_secret_id",
+            "backup_totp_secret",
+            "backup_pin",
+            "backup_user_id",
+            "backup_fy_id",
+            "backup_redirect_uri"
+        )
     }
 }

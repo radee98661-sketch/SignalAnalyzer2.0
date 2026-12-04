@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -40,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -48,6 +50,7 @@ import com.example.ui.components.SectionCard
 import com.example.ui.components.StatusPill
 import com.example.ui.components.formatPnl
 import com.example.ui.components.formatShortTimestamp
+import com.example.ui.components.shareLocalFile
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.CoralContainer
@@ -246,6 +249,7 @@ private fun AnalyticsTab(viewModel: MainViewModel) {
 
 @Composable
 private fun MarketDataTab(viewModel: MainViewModel) {
+    val ctx = LocalContext.current
     val coverage by viewModel.marketCoverage.collectAsStateWithLifecycle()
     val usage by viewModel.twelveUsage.collectAsStateWithLifecycle()
     val apiHealth by viewModel.apiHealth.collectAsStateWithLifecycle()
@@ -335,7 +339,7 @@ private fun MarketDataTab(viewModel: MainViewModel) {
                     }
                 }
 
-                // Twelve Data quota bars
+                // Twelve Data & FYERS quota bars
                 if (usage.isNotEmpty()) {
                     HorizontalDivider(color = NavyBorder)
                     val minUsed = usage["minute_used"] ?: 0.0
@@ -364,6 +368,38 @@ private fun MarketDataTab(viewModel: MainViewModel) {
                             progress = { dayPct },
                             modifier = Modifier.fillMaxWidth(),
                             color = if (dayPct >= 0.9f) CoralRed else if (dayPct >= 0.75f) AmberWarn else SignalBlue
+                        )
+                    }
+                }
+                val fUsage = apiHealth.fyersUsage
+                if ((fUsage["configured_keys"] ?: 0.0) > 0.0 || (fUsage["daily_used"] ?: 0.0) > 0.0) {
+                    HorizontalDivider(color = NavyBorder)
+                    val fMinUsed = fUsage["minute_used"] ?: 0.0
+                    val fMinAllow = (fUsage["minute_allowance"] ?: 45.0).coerceAtLeast(1.0)
+                    val fDayUsed = fUsage["daily_used"] ?: 0.0
+                    val fDayAllow = (fUsage["daily_allowance"] ?: 10_000.0).coerceAtLeast(1.0)
+                    val fMinPct = (fMinUsed / fMinAllow).toFloat().coerceIn(0f, 1f)
+                    val fDayPct = (fDayUsed / fDayAllow).toFloat().coerceIn(0f, 1f)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            "FYERS Minute Guard: ${fMinUsed.toInt()} / ${fMinAllow.toInt()} req/min",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (fMinPct >= 0.9f) CoralRed else TextSecondary
+                        )
+                        LinearProgressIndicator(
+                            progress = { fMinPct },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = if (fMinPct >= 0.9f) CoralRed else if (fMinPct >= 0.7f) AmberWarn else EmeraldAccent
+                        )
+                        Text(
+                            "FYERS Daily Requests: ${fDayUsed.toInt()} / ${fDayAllow.toInt()} req",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (fDayPct >= 0.9f) CoralRed else TextSecondary
+                        )
+                        LinearProgressIndicator(
+                            progress = { fDayPct },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = if (fDayPct >= 0.9f) CoralRed else if (fDayPct >= 0.75f) AmberWarn else SignalBlue
                         )
                     }
                 }
@@ -405,8 +441,11 @@ private fun MarketDataTab(viewModel: MainViewModel) {
                 title = "Download Historical Candles",
                 subtitle = "Fetch OHLC bars directly into the local Room cache."
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("binance" to "Binance", "twelve_data" to "Twelve Data", "angel_one" to "Angel One").forEach { (id, lbl) ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("binance" to "Binance", "twelve_data" to "Twelve Data", "angel_one" to "Angel One", "fyers" to "FYERS").forEach { (id, lbl) ->
                         FilterChip(
                             selected = provider == id,
                             onClick = {
@@ -415,6 +454,7 @@ private fun MarketDataTab(viewModel: MainViewModel) {
                                     "binance" -> { symbol = "BTCUSDT"; interval = "1m" }
                                     "twelve_data" -> { symbol = "XAU/USD"; interval = "1min" }
                                     "angel_one" -> { symbol = ""; interval = "ONE_MINUTE"; exchange = "NFO" }
+                                    "fyers" -> { symbol = "NSE:NIFTY50-INDEX"; interval = "1" }
                                 }
                             },
                             label = { Text(lbl) },
@@ -426,7 +466,15 @@ private fun MarketDataTab(viewModel: MainViewModel) {
                 OutlinedTextField(
                     value = symbol,
                     onValueChange = { symbol = it },
-                    label = { Text(if (provider == "angel_one") "Contract Token (from search below)" else "Symbol (e.g. BTCUSDT or XAU/USD)") },
+                    label = {
+                        Text(
+                            when (provider) {
+                                "angel_one" -> "Contract Token (from search below)"
+                                "fyers" -> "FYERS Symbol (e.g. NSE:NIFTY50-INDEX)"
+                                else -> "Symbol (e.g. BTCUSDT or XAU/USD)"
+                            }
+                        )
+                    },
                     modifier = Modifier.fillMaxWidth().testTag("market_symbol_input"),
                     singleLine = true
                 )
@@ -483,8 +531,23 @@ private fun MarketDataTab(viewModel: MainViewModel) {
             SectionCard(
                 title = "Local Candle Cache Coverage (${coverage.size})",
                 action = {
-                    FilledTonalButton(onClick = { viewModel.refreshMarketData() }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh coverage", modifier = Modifier.size(16.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (coverage.isNotEmpty()) {
+                            FilledTonalButton(
+                                onClick = {
+                                    viewModel.exportCsvToCache("candles") { file ->
+                                        shareLocalFile(ctx, file, "text/csv")
+                                    }
+                                },
+                                modifier = Modifier.testTag("export_all_candles_csv")
+                            ) {
+                                Icon(Icons.Default.Share, contentDescription = "Export all candles CSV", modifier = Modifier.size(16.dp))
+                                Text(" CSV")
+                            }
+                        }
+                        FilledTonalButton(onClick = { viewModel.refreshMarketData() }) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Refresh coverage", modifier = Modifier.size(16.dp))
+                        }
                     }
                 }
             ) {
@@ -506,11 +569,23 @@ private fun MarketDataTab(viewModel: MainViewModel) {
                                     color = TextSecondary
                                 )
                             }
-                            IconButton(
-                                onClick = { viewModel.deleteCache(row.provider, row.symbol) },
-                                modifier = Modifier.testTag("delete_cache_${row.provider}_${row.symbol}")
-                            ) {
-                                Icon(Icons.Default.Delete, contentDescription = "Delete cached candles", tint = CoralRed)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = {
+                                        viewModel.exportCsvToCache("candles", row.provider, row.rawSymbol, row.interval) { file ->
+                                            shareLocalFile(ctx, file, "text/csv")
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("export_cache_${row.provider}_${row.rawSymbol}")
+                                ) {
+                                    Icon(Icons.Default.Share, contentDescription = "Export candles CSV", tint = SignalBlue)
+                                }
+                                IconButton(
+                                    onClick = { viewModel.deleteCache(row.provider, row.symbol) },
+                                    modifier = Modifier.testTag("delete_cache_${row.provider}_${row.symbol}")
+                                ) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Delete cached candles", tint = CoralRed)
+                                }
                             }
                         }
                     }

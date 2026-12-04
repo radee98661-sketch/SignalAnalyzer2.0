@@ -26,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.BatteryAlert
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.Refresh
@@ -58,7 +59,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.service.NetworkUtils
 import com.example.ui.components.BackgroundHealthCard
@@ -66,6 +66,7 @@ import com.example.ui.components.QrCodeCard
 import com.example.ui.components.SectionCard
 import com.example.ui.components.StatusPill
 import com.example.ui.components.formatShortTimestamp
+import com.example.ui.components.shareLocalFile
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.CoralContainer
@@ -148,7 +149,7 @@ private fun ServerLanTab(
         item {
             SectionCard(
                 title = "Dedicated Processing & Embedded LAN Server",
-                subtitle = "Runs inside a foreground dataSync service when enabled. Off by default until you turn it on.",
+                subtitle = "Runs inside a foreground dataSync service. Enabled by default and persisted across app restarts and updates.",
                 action = {
                     StatusPill(
                         text = if (status.running) "ACTIVE" else "STOPPED",
@@ -639,19 +640,27 @@ private fun ReportsImportLogsTab(viewModel: MainViewModel) {
     val logs by viewModel.systemLogs.collectAsStateWithLifecycle()
     val importReport by viewModel.legacyImportReport.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
+    var pendingSaveFile by remember { mutableStateOf<java.io.File?>(null) }
 
     val legacyPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) viewModel.importLegacySqlite(uri)
     }
 
+    val saveBackupLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/x-sqlite3")) { uri: Uri? ->
+        val src = pendingSaveFile
+        pendingSaveFile = null
+        if (uri != null && src != null && src.exists()) {
+            runCatching {
+                ctx.contentResolver.openOutputStream(uri)?.use { out ->
+                    src.inputStream().use { inp -> inp.copyTo(out) }
+                }
+            }
+        }
+    }
+
     fun shareCsv(kind: String) {
         viewModel.exportCsvToCache(kind) { file ->
-            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/csv"
-                putExtra(Intent.EXTRA_SUBJECT, file.name)
-                putExtra(Intent.EXTRA_TEXT, file.readText().take(50_000))
-            }
-            runCatching { ctx.startActivity(Intent.createChooser(shareIntent, "Share ${file.name}")) }
+            shareLocalFile(ctx, file, "text/csv")
         }
     }
 
@@ -675,10 +684,39 @@ private fun ReportsImportLogsTab(viewModel: MainViewModel) {
                     FilledTonalButton(onClick = { shareCsv("raw") }, modifier = Modifier.weight(1f).testTag("export_raw_csv")) {
                         Text("Raw CSV")
                     }
+                    FilledTonalButton(onClick = { shareCsv("candles") }, modifier = Modifier.weight(1f).testTag("export_candles_csv")) {
+                        Icon(Icons.Default.Share, contentDescription = "Export candles CSV", modifier = Modifier.size(16.dp))
+                        Text(" Candles CSV")
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = { viewModel.createBackup() }, modifier = Modifier.weight(1f).testTag("create_backup_button")) {
                         Icon(Icons.Default.Backup, contentDescription = "Create local backup", modifier = Modifier.size(16.dp))
                         Text(" Backup DB")
                     }
+                    FilledTonalButton(
+                        onClick = {
+                            viewModel.createBackupAndReady { file ->
+                                pendingSaveFile = file
+                                saveBackupLauncher.launch(file.name)
+                            }
+                        },
+                        modifier = Modifier.weight(1f).testTag("save_backup_device_button")
+                    ) {
+                        Icon(Icons.Default.Download, contentDescription = "Save DB backup to device", modifier = Modifier.size(16.dp))
+                        Text(" Save DB")
+                    }
+                }
+                OutlinedButton(
+                    onClick = {
+                        viewModel.createBackupAndReady { file ->
+                            shareLocalFile(ctx, file, "application/x-sqlite3")
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().testTag("share_backup_button")
+                ) {
+                    Icon(Icons.Default.Share, contentDescription = "Share DB backup", modifier = Modifier.size(16.dp))
+                    Text(" Share Full SQLite Backup (.sqlite3)")
                 }
             }
         }

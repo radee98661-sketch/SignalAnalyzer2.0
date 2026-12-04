@@ -318,7 +318,7 @@ class LanDashboardServerTest {
         assertFalse("Secret must never appear in API response", intBody.contains("TOP_SECRET_TD_KEY_999"))
         assertTrue(intBody.contains("twelve_data"))
 
-        // 8. Export CSV
+        // 8. Export CSV (signals + candles) and backup path traversal guard
         val csvResp = client.newCall(
             Request.Builder()
                 .url("$baseUrl/api/v1/export/signals.csv")
@@ -329,6 +329,34 @@ class LanDashboardServerTest {
         val csvText = csvResp.body!!.string()
         csvResp.close()
         assertTrue(csvText.contains("ETHUSDT"))
+
+        repository.verificationService.storeCandles(
+            listOf(
+                Candle("binance", "ETHUSDT", "USD-M", "1m", "2026-11-27T04:00:00Z", 3100.0, 3110.0, 3095.0, 3105.0, 42.0),
+                Candle("twelve_data", "XAU/USD", "FOREX", "1min", "2026-11-27T04:01:00Z", 2650.0, 2655.0, 2648.0, 2652.0, 0.0)
+            ),
+            nowInstant = Instant.parse("2026-11-27T05:00:00Z")
+        )
+        val candlesCsvResp = client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/v1/export/candles.csv?provider=binance&symbol=ETHUSDT&interval=1m")
+                .header("Authorization", "Bearer $sessionToken")
+                .get().build()
+        ).execute()
+        assertEquals(200, candlesCsvResp.code)
+        val candlesCsvText = candlesCsvResp.body!!.string()
+        candlesCsvResp.close()
+        assertTrue(candlesCsvText.contains("binance,ETHUSDT,,USD-M,1m,2026-11-27T04:00:00Z"))
+        assertFalse(candlesCsvText.contains("XAUUSD"))
+
+        val badBackupResp = client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/v1/backup/download?file=../signals.sqlite3")
+                .header("Authorization", "Bearer $sessionToken")
+                .get().build()
+        ).execute()
+        assertEquals(404, badBackupResp.code)
+        badBackupResp.close()
 
         // 9. WebSocket /ws/events first-frame auth and live event broadcast
         val authLatch = CountDownLatch(1)
@@ -358,5 +386,66 @@ class LanDashboardServerTest {
         assertNotNull(receivedEventType)
         assertEquals("signal.changed", receivedEventType)
         ws.close(1000, "done")
+    }
+
+    @Test
+    fun `backup download endpoint creates and streams sqlite backup`(): Unit = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        ctx.deleteDatabase(AppDatabase.DB_NAME)
+        val fileDb = Room.databaseBuilder(ctx, AppDatabase::class.java, AppDatabase.DB_NAME)
+            .allowMainThreadQueries()
+            .build()
+        fileDb.initializeDefaults()
+        val fileEventBus = EventBus()
+        val fileIngestion = SignalIngestionService(fileDb, fileEventBus)
+        val fileVerification = VerificationService(fileDb, secretStore, stubProviders, fileEventBus)
+        val fileRepo = SignalRepository(
+            ctx,
+            fileDb,
+            secretStore,
+            stubProviders,
+            fileIngestion,
+            fileVerification,
+            GoogleSheetsSyncClient(fileDb, secretStore, fileIngestion, fileEventBus),
+            fileEventBus
+        )
+        val fileServer = LanDashboardServer(
+            repository = fileRepo,
+            authManager = authManager,
+            assetLoader = { null }
+        )
+        fileServer.start("127.0.0.1", 0)
+        try {
+            val fPort = fileServer.actualPort()
+            val fBase = "http://127.0.0.1:$fPort"
+            val pairToken = authManager.currentBearerToken()
+            val pairResp = client.newCall(
+                Request.Builder()
+                    .url("$fBase/api/v1/auth/pair")
+                    .header("X-Requested-With", "SignalAnalyzer")
+                    .post("""{"token":"$pairToken"}""".toRequestBody(jsonMedia))
+                    .build()
+            ).execute()
+            val fSession = JSONObject(pairResp.body!!.string()).getString("session_token")
+            pairResp.close()
+
+            val dlResp = client.newCall(
+                Request.Builder()
+                    .url("$fBase/api/v1/backup/download")
+                    .header("Authorization", "Bearer $fSession")
+                    .get()
+                    .build()
+            ).execute()
+            assertEquals(200, dlResp.code)
+            val disp = dlResp.header("Content-Disposition").orEmpty()
+            assertTrue("Expected sqlite3 filename in Content-Disposition: $disp", disp.contains(".sqlite3"))
+            val bytes = dlResp.body!!.bytes()
+            dlResp.close()
+            assertTrue("Expected SQLite magic header", bytes.size > 16 && String(bytes, 0, 15) == "SQLite format 3")
+        } finally {
+            fileServer.stop()
+            fileDb.close()
+            ctx.deleteDatabase(AppDatabase.DB_NAME)
+        }
     }
 }

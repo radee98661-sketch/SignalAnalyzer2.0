@@ -466,4 +466,75 @@ class MarketDataCacheAndFetchTest {
         val orderedIds = due.map { it.signalId }
         assertTrue("Expected olderId ($olderId) before newerId ($newerId) in $orderedIds", orderedIds.indexOf(olderId) >= 0 && orderedIds.indexOf(olderId) < orderedIds.indexOf(newerId))
     }
+
+    @Test
+    fun `exportCsv candles and backup helper work`(): Unit = runBlocking {
+        val now = "2026-11-27T05:00:00Z"
+        db.marketDao().upsertInstrument(
+            symbol = "NIFTY",
+            tradingSymbol = "NIFTY28MAY2624500CE",
+            token = "99901",
+            exchange = "NFO",
+            instType = "OPTIDX",
+            expiry = "28MAY2026",
+            strike = 2450000.0,
+            lotSize = 75.0,
+            tickSize = 0.05,
+            rawJson = "{}",
+            updatedAt = now
+        )
+        verificationService.storeCandles(
+            listOf(
+                Candle("binance", "BTCUSDT", "USD-M", "1m", "2026-11-27T04:00:00Z", 90000.0, 90100.0, 89950.0, 90050.0, 12.5),
+                Candle("twelve_data", "EUR/USD", "FOREX", "1min", "2026-11-27T04:01:00Z", 1.0510, 1.0520, 1.0505, 1.0515, 0.0),
+                Candle("angel_one", "99901", "NFO", "ONE_MINUTE", "2026-11-27T04:02:00Z", 120.0, 125.0, 118.0, 122.0, 500.0)
+            ),
+            nowInstant = Instant.parse(now)
+        )
+
+        val (allName, allCsv) = repo.exportCsv("candles")
+        assertEquals("market_candles.csv", allName)
+        assertTrue(allCsv.startsWith("provider,symbol,trading_symbol,exchange,interval,candle_timestamp,open,high,low,close,volume,retrieved_at\n"))
+        assertTrue(allCsv.contains("binance,BTCUSDT,,USD-M,1m,2026-11-27T04:00:00Z"))
+        assertTrue(allCsv.contains("twelve_data,EURUSD,,FOREX,1min,2026-11-27T04:01:00Z"))
+        assertTrue(allCsv.contains("angel_one,99901,NIFTY28MAY2624500CE,NFO,ONE_MINUTE,2026-11-27T04:02:00Z"))
+
+        val (tdName, tdCsv) = repo.exportCsv("candles", provider = "twelve_data", symbol = "EUR/USD", interval = "1min")
+        assertEquals("candles_twelve_data_EURUSD_1min.csv", tdName)
+        assertEquals(2, tdCsv.trim().lines().size)
+        assertTrue(tdCsv.contains("twelve_data,EURUSD"))
+
+        val (aoName, aoCsv) = repo.exportCsv("candles", provider = "angel_one", symbol = "NIFTY28MAY2624500CE (99901)")
+        assertEquals("candles_angel_one_99901.csv", aoName)
+        assertEquals(2, aoCsv.trim().lines().size)
+        assertTrue(aoCsv.contains("NIFTY28MAY2624500CE"))
+
+        // Verify file-backed DB backup and path traversal protection
+        context.deleteDatabase(AppDatabase.DB_NAME)
+        val fileDb = Room.databaseBuilder(context, AppDatabase::class.java, AppDatabase.DB_NAME)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            fileDb.initializeDefaults()
+            val fileRepo = SignalRepository(
+                context,
+                fileDb,
+                secretStore,
+                fakeProviders,
+                SignalIngestionService(fileDb, eventBus),
+                VerificationService(fileDb, secretStore, fakeProviders, eventBus),
+                GoogleSheetsSyncClient(fileDb, secretStore, SignalIngestionService(fileDb, eventBus), eventBus),
+                eventBus
+            )
+            val (backupFile, backupName, _) = fileRepo.createLocalBackupFile()
+            assertTrue(backupFile.exists())
+            assertEquals(backupFile.canonicalPath, fileRepo.resolveExistingBackupFile(backupName)?.canonicalPath)
+            assertEquals(backupFile.canonicalPath, fileRepo.resolveExistingBackupFile(null)?.canonicalPath)
+            assertEquals(null, fileRepo.resolveExistingBackupFile("../signals.sqlite3"))
+            backupFile.delete()
+        } finally {
+            fileDb.close()
+            context.deleteDatabase(AppDatabase.DB_NAME)
+        }
+    }
 }

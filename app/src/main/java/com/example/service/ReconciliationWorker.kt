@@ -27,6 +27,11 @@ class ReconciliationWorker(
         val container = app.container
         return try {
             container.db.initializeDefaults()
+            if (!SignalProcessingService.status.value.running &&
+                NetworkUtils.isIgnoringBatteryOptimizations(applicationContext)
+            ) {
+                SignalProcessingService.ensureRunningIfConfigured(applicationContext, container.db)
+            }
             container.backgroundHealthTracker.onReconciliationWorkerRun(
                 isForegroundRunning = SignalProcessingService.status.value.running
             )

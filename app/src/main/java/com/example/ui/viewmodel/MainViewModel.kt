@@ -532,6 +532,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun generateFyersToken(slot: String = "primary") = viewModelScope.launch(Dispatchers.IO) {
+        _isBusy.value = true
+        try {
+            val (usedSlot, generatedAt) = repo.generateFyersToken(slot)
+            _statusMessage.value = "FYERS ($usedSlot) daily token generated at $generatedAt"
+            refreshIntegrations()
+            refreshApiHealth()
+        } catch (e: Exception) {
+            _statusMessage.value = "FYERS ($slot) token error: ${e.message}"
+        } finally {
+            _isBusy.value = false
+        }
+    }
+
+    fun testFyers(slot: String = "primary") = viewModelScope.launch(Dispatchers.IO) {
+        _isBusy.value = true
+        try {
+            val (cnt, testedAt, usedSlot) = repo.testFyers(slot)
+            _statusMessage.value = "FYERS ($usedSlot) OK ($cnt candles) at $testedAt"
+            refreshIntegrations()
+            refreshApiHealth()
+        } catch (e: Exception) {
+            _statusMessage.value = "FYERS ($slot) error: ${e.message}"
+        } finally {
+            _isBusy.value = false
+        }
+    }
+
+    fun refreshFyersMaster() = viewModelScope.launch(Dispatchers.IO) {
+        _isBusy.value = true
+        try {
+            val count = repo.refreshFyersSymbolMaster()
+            _statusMessage.value = "FYERS symbol master refreshed: $count contracts."
+        } catch (e: Exception) {
+            _statusMessage.value = "FYERS master refresh error: ${e.message}"
+        } finally {
+            _isBusy.value = false
+        }
+    }
+
     fun updateAnalyticsFilter(transform: (AnalyticsFilterState) -> AnalyticsFilterState) {
         _analyticsFilter.value = transform(_analyticsFilter.value)
         refreshAnalytics()
@@ -578,6 +618,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     "angel_one" -> {
                         val (f, s) = repo.fetchManualAngelCandles(exchange, symbol, interval, startIso, endIso)
                         _statusMessage.value = "Angel One: fetched $f candles, stored $s new."
+                    }
+                    "fyers" -> {
+                        val (f, s) = repo.fetchManualFyersCandles(symbol, interval, startIso, endIso)
+                        _statusMessage.value = "FYERS: fetched $f candles, stored $s new."
                     }
                 }
                 refreshMarketData()
@@ -632,9 +676,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _systemLogs.value = repo.db.coreDao().getRecentSystemLogs()
     }
 
-    fun exportCsvToCache(kind: String, onReady: (File) -> Unit) = viewModelScope.launch(Dispatchers.IO) {
+    fun exportCsvToCache(
+        kind: String,
+        provider: String = "",
+        symbol: String = "",
+        interval: String = "",
+        onReady: (File) -> Unit
+    ) = viewModelScope.launch(Dispatchers.IO) {
         try {
-            val (filename, csv) = repo.exportCsv(kind)
+            val (filename, csv) = repo.exportCsv(kind, provider, symbol, interval)
             val dir = File(app.cacheDir, "exports").apply { mkdirs() }
             val file = File(dir, filename)
             file.writeText(csv)
@@ -650,6 +700,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val (_, detail) = repo.createLocalBackup()
             _statusMessage.value = detail
             refreshSystemLogs()
+        } catch (e: Exception) {
+            _statusMessage.value = "Backup failed: ${e.message}"
+        }
+    }
+
+    fun createBackupAndReady(onReady: (File) -> Unit) = viewModelScope.launch(Dispatchers.IO) {
+        try {
+            val (file, _, detail) = repo.createLocalBackupFile()
+            _statusMessage.value = detail
+            refreshSystemLogs()
+            withContext(Dispatchers.Main) { onReady(file) }
         } catch (e: Exception) {
             _statusMessage.value = "Backup failed: ${e.message}"
         }
@@ -674,10 +735,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return snap
     }
 
+    fun ensureServiceAutoStarted() = viewModelScope.launch(Dispatchers.IO) {
+        container.db.initializeDefaults()
+        SignalProcessingService.ensureRunningIfConfigured(app, container.db)
+        refreshSettings()
+    }
+
     fun updateServiceState(dedicated: Boolean, lanEnabled: Boolean, port: Int) {
         val safePort = port.coerceIn(1024, 65535)
         viewModelScope.launch(Dispatchers.IO) {
-            repo.saveSettings(mapOf("lan_port" to safePort.toString()))
+            repo.saveSettings(
+                mapOf(
+                    "dedicated_processing_enabled" to dedicated.toString(),
+                    "lan_dashboard_enabled" to lanEnabled.toString(),
+                    "lan_port" to safePort.toString()
+                )
+            )
+            refreshSettings()
         }
         refreshLanNetwork()
         SignalProcessingService.startOrUpdate(app, dedicated, lanEnabled, safePort)

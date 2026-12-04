@@ -2526,8 +2526,8 @@ async function loadSignals(options = {}) {
 
 async function integrations() {
   let a = await api('/api/v1/integrations'), by = Object.fromEntries(a.map(x => [x.provider, x]));
-  [['google_sheets', $('#sheets-form')], ['binance', $('#binance-config')], ['twelve_data', $('#twelve-form')]].forEach(([id, f]) =>
-    Object.entries(by[id]?.config || {}).forEach(([k, v]) => f[k] && (f[k].value = Array.isArray(v) ? v.join(', ') : v))
+  [['google_sheets', $('#sheets-form')], ['binance', $('#binance-config')], ['twelve_data', $('#twelve-form')], ['fyers', $('#fyers-form')]].forEach(([id, f]) =>
+    f && Object.entries(by[id]?.config || {}).forEach(([k, v]) => f[k] && (f[k].value = Array.isArray(v) ? v.join(', ') : v))
   );
   const td = by['twelve_data'];
   const tdBadge = $('#twelve-backup-badge');
@@ -2563,13 +2563,57 @@ async function integrations() {
   }
   if ($('#angel-test-backup')) $('#angel-test-backup').style.display = ao?.has_backup_secrets ? '' : 'none';
   if ($('#angel-clear-backup')) $('#angel-clear-backup').style.display = ao?.has_backup_secrets ? '' : 'none';
+
+  const fy = by['fyers'];
+  const fyBadge = $('#fyers-backup-badge');
+  if (fyBadge) {
+    const hasB = !!fy?.has_backup_secrets;
+    const hasAuto = !!fy?.has_auto_login;
+    fyBadge.textContent = hasAuto && hasB ? 'AUTO + BACKUP'
+      : (hasAuto ? 'AUTO-LOGIN READY'
+      : (hasB ? 'BACKUP READY'
+      : (fy?.has_primary_secrets ? 'MANUAL TOKEN' : 'OPTIONAL')));
+    fyBadge.className = `pill ${(hasAuto || hasB || fy?.has_primary_secrets) ? 'badge-green' : 'badge-muted'}`;
+  }
+  const fyForm = $('#fyers-form');
+  if (fyForm) {
+    const sf = new Set(fy?.secret_fields || []);
+    ['app_id', 'secret_id', 'totp_secret', 'pin', 'user_id', 'redirect_uri', 'access_token'].forEach(k => {
+      if (fyForm[k]) {
+        const hasVal = sf.has(k) || (k === 'user_id' && sf.has('fy_id'));
+        fyForm[k].placeholder = hasVal ? 'Saved (leave empty to keep)' : (k === 'app_id' ? 'e.g. XXXXXXXX-100' : (k === 'access_token' ? 'Optional manual token fallback' : 'Not saved yet'));
+      }
+    });
+    ['backup_app_id', 'backup_secret_id', 'backup_totp_secret', 'backup_pin', 'backup_user_id', 'backup_redirect_uri', 'backup_access_token'].forEach(k => {
+      if (fyForm[k]) {
+        const hasVal = sf.has(k) || (k === 'backup_user_id' && sf.has('backup_fy_id'));
+        fyForm[k].placeholder = hasVal ? 'Saved (leave empty to keep)' : 'Optional 2nd account credential';
+      }
+    });
+  }
+  if ($('#fyers-generate-backup-token')) $('#fyers-generate-backup-token').style.display = fy?.has_backup_auto_login ? '' : 'none';
+  if ($('#fyers-test-backup')) $('#fyers-test-backup').style.display = fy?.has_backup_secrets ? '' : 'none';
+  if ($('#fyers-clear-backup')) $('#fyers-clear-backup').style.display = fy?.has_backup_secrets ? '' : 'none';
+  try {
+    const s = await api('/api/v1/settings');
+    if ($('#fyers-routing-select') && s.indian_market_provider) {
+      $('#fyers-routing-select').value = s.indian_market_provider;
+    }
+  } catch (_) {}
 }
 
 async function coverage() {
   const rows = await api('/api/v1/market/coverage');
   const host = $('#coverage');
   if (!rows.length) { host.innerHTML = '<p class="muted">No cached candles yet.</p>'; return; }
-  host.innerHTML = `<table><thead><tr><th>Provider</th><th>Symbol</th><th>Exchange</th><th>Interval</th><th>Candles</th><th>Earliest</th><th>Latest</th><th>Action</th></tr></thead><tbody>${rows.map(r => `<tr><td>${esc(r.provider)}</td><td>${esc(r.symbol)}</td><td>${esc(r.exchange)}</td><td>${esc(r.interval)}</td><td>${esc(r.candles)}</td><td>${esc(r.earliest)}</td><td>${esc(r.latest)}</td><td><button type="button" class="ch-btn btn-danger" data-del-cache="${esc(r.provider)}|${esc(r.raw_symbol || r.symbol)}" data-del-label="${esc(r.symbol)}">Delete</button></td></tr>`).join('')}</tbody></table>`;
+  host.innerHTML = `<table><thead><tr><th>Provider</th><th>Symbol</th><th>Exchange</th><th>Interval</th><th>Candles</th><th>Earliest</th><th>Latest</th><th>Action</th></tr></thead><tbody>${rows.map(r => `<tr><td>${esc(r.provider)}</td><td>${esc(r.symbol)}</td><td>${esc(r.exchange)}</td><td>${esc(r.interval)}</td><td>${esc(r.candles)}</td><td>${esc(r.earliest)}</td><td>${esc(r.latest)}</td><td style="display:flex;gap:6px"><button type="button" class="ch-btn" data-export-candles="${esc(r.provider)}|${esc(r.raw_symbol || r.symbol)}|${esc(r.interval)}">CSV</button><button type="button" class="ch-btn btn-danger" data-del-cache="${esc(r.provider)}|${esc(r.raw_symbol || r.symbol)}" data-del-label="${esc(r.symbol)}">Delete</button></td></tr>`).join('')}</tbody></table>`;
+  host.querySelectorAll('[data-export-candles]').forEach(b => {
+    b.onclick = async () => {
+      const [prov, sym, iv] = b.dataset.exportCandles.split('|');
+      const qs = new URLSearchParams({ provider: prov, symbol: sym, interval: iv });
+      await downloadAuthenticatedFile(`/api/v1/export/candles.csv?${qs.toString()}`, `candles_${prov}_${sym}_${iv}.csv`);
+    };
+  });
   host.querySelectorAll('[data-del-cache]').forEach(b => {
     b.onclick = async () => {
       const [prov, sym] = b.dataset.delCache.split('|');
@@ -2583,6 +2627,7 @@ async function coverage() {
 
 const PROVIDER_INTERVALS = {
   angel_one: [['ONE_MINUTE', '1m (ONE_MINUTE)'], ['FIVE_MINUTE', '5m (FIVE_MINUTE)'], ['FIFTEEN_MINUTE', '15m (FIFTEEN_MINUTE)'], ['ONE_HOUR', '1h (ONE_HOUR)'], ['ONE_DAY', '1d (ONE_DAY)']],
+  fyers: [['1', '1m (1)'], ['5', '5m (5)'], ['15', '15m (15)'], ['60', '1h (60)'], ['1D', '1d (1D)']],
   twelve_data: [['1min', '1min'], ['5min', '5min'], ['15min', '15min'], ['1h', '1h'], ['4h', '4h'], ['1day', '1day']],
   binance: [['1m', '1m'], ['3m', '3m'], ['5m', '5m'], ['15m', '15m'], ['30m', '30m'], ['1h', '1h'], ['4h', '4h'], ['1d', '1d']],
 };
@@ -2594,6 +2639,11 @@ function syncResolvedSelection() {
     $('#resolved-symbol').value = opt ? opt.value : '';
     $('#resolved-exchange').value = opt?.dataset?.exchange || ($('#ao-category').value.split('|')[0] || 'NFO');
     $('#resolved-preview').textContent = opt?.value ? `Angel One | ${$('#resolved-exchange').value}:${opt.value} (${opt.dataset.label || ''}) | ${iv}` : 'Refresh Angel One Master to select a contract.';
+  } else if (p === 'fyers') {
+    const fSym = ($('#fy-symbol')?.value || 'NSE:NIFTY50-INDEX').trim().toUpperCase();
+    $('#resolved-symbol').value = fSym;
+    $('#resolved-exchange').value = fSym.includes(':') ? fSym.split(':')[0] : 'NSE';
+    $('#resolved-preview').textContent = `FYERS API v3 | ${fSym} | resolution=${iv}`;
   } else if (p === 'twelve_data') {
     $('#resolved-symbol').value = $('#td-symbol').value; $('#resolved-exchange').value = 'FOREX';
     $('#resolved-preview').textContent = `Twelve Data | ${$('#td-symbol').value} | ${iv}`;
@@ -2623,6 +2673,7 @@ async function loadAngelCatalog(resetU = false, resetE = false) {
 function updateProviderUI() {
   const p = $('#candle-provider').value;
   document.querySelectorAll('.ao-field').forEach(el => el.style.display = p === 'angel_one' ? 'grid' : 'none');
+  document.querySelectorAll('.fy-field').forEach(el => el.style.display = p === 'fyers' ? 'grid' : 'none');
   document.querySelectorAll('.td-field').forEach(el => el.style.display = p === 'twelve_data' ? 'grid' : 'none');
   document.querySelectorAll('.bn-field').forEach(el => el.style.display = p === 'binance' ? 'grid' : 'none');
   const opts = PROVIDER_INTERVALS[p] || PROVIDER_INTERVALS.binance;
@@ -2687,6 +2738,10 @@ async function loadApiHealth() {
     const u = health.twelve_data_usage || {};
     const minPct = Math.min(100, Math.round(((u.minute_used || 0) / Math.max(u.minute_allowance || 8, 1)) * 100));
     const dayPct = Math.min(100, Math.round(((u.daily_used || 0) / Math.max(u.daily_allowance || 800, 1)) * 100));
+    const fu = health.fyers_usage || {};
+    const fyMinPct = Math.min(100, Math.round(((fu.minute_used || 0) / Math.max(fu.minute_allowance || 45, 1)) * 100));
+    const fyDayPct = Math.min(100, Math.round(((fu.daily_used || 0) / Math.max(fu.daily_allowance || 10000, 1)) * 100));
+    const showFyersBar = (fu.configured_keys || 0) > 0 || (fu.daily_used || 0) > 0;
     const badgeFor = st => ({
       healthy: ['HEALTHY', 'badge-green'],
       rate_limited: ['RATE LIMITED', 'badge-red'],
@@ -2714,6 +2769,12 @@ async function loadApiHealth() {
         <div class="quota-bar"><i style="width:${minPct}%;background:${minPct >= 90 ? '#ff7285' : minPct >= 70 ? '#f59e0b' : '#62d6a5'}"></i></div>
         <div class="muted" style="font-size:11px">Twelve Data Daily Quota${u.configured_keys > 1 ? ` (${Math.round(u.configured_keys)} keys combined)` : ''}: <b>${Math.round(u.daily_used || 0)} / ${Math.round(u.daily_allowance || 800)}</b> credits (${dayPct}%)</div>
         <div class="quota-bar"><i style="width:${dayPct}%;background:${dayPct >= 90 ? '#ff7285' : dayPct >= 75 ? '#f59e0b' : '#60a5fa'}"></i></div>
+        ${showFyersBar ? `
+        <div class="muted" style="font-size:11px;margin-top:4px">FYERS Minute Guard: <b>${Math.round(fu.minute_used || 0)} / ${Math.round(fu.minute_allowance || 45)}</b> req/min (${fyMinPct}%)</div>
+        <div class="quota-bar"><i style="width:${fyMinPct}%;background:${fyMinPct >= 90 ? '#ff7285' : fyMinPct >= 70 ? '#f59e0b' : '#62d6a5'}"></i></div>
+        <div class="muted" style="font-size:11px">FYERS Daily Requests: <b>${Math.round(fu.daily_used || 0)} / ${Math.round(fu.daily_allowance || 10000)}</b> req (${fyDayPct}%)</div>
+        <div class="quota-bar"><i style="width:${fyDayPct}%;background:${fyDayPct >= 90 ? '#ff7285' : fyDayPct >= 75 ? '#f59e0b' : '#60a5fa'}"></i></div>
+        ` : ''}
       </div>`;
   }
 
@@ -3118,6 +3179,58 @@ if ($('#angel-clear-backup')) $('#angel-clear-backup').onclick = async () => {
   } catch (e) { $('#angel-result').textContent = e.message; }
 };
 $('#master-refresh').onclick = async () => { try { $('#angel-result').textContent = JSON.stringify(await api('/api/v1/angel-one/instruments/refresh', { method: 'POST' })); } catch (e) { $('#angel-result').textContent = e.message; } };
+if ($('#fyers-form')) $('#fyers-form').onsubmit = async e => {
+  e.preventDefault();
+  const raw = Object.fromEntries(new FormData(e.target));
+  const fyersSecretKeys = [
+    'app_id', 'secret_id', 'totp_secret', 'pin', 'user_id', 'redirect_uri', 'access_token',
+    'backup_app_id', 'backup_secret_id', 'backup_totp_secret', 'backup_pin', 'backup_user_id', 'backup_redirect_uri', 'backup_access_token'
+  ];
+  const secrets = {};
+  fyersSecretKeys.forEach(k => {
+    if ((raw[k] || '').trim()) secrets[k] = raw[k].trim();
+  });
+  const baseUrl = (raw.base_url || 'https://api-t1.fyers.in').trim();
+  const routing = (raw.indian_market_provider || 'angel_one_then_fyers').trim();
+  await api('/api/v1/integrations/fyers', { method: 'POST', body: JSON.stringify({ config: { base_url: baseUrl }, secrets }) });
+  await api('/api/v1/settings', { method: 'POST', body: JSON.stringify({ indian_market_provider: routing }) });
+  fyersSecretKeys.forEach(k => {
+    if (e.target[k]) e.target[k].value = '';
+  });
+  $('#fyers-result').textContent = 'Saved; FYERS credentials encrypted in Android Keystore.';
+  await integrations();
+  loadApiHealth();
+};
+if ($('#fyers-routing-select')) $('#fyers-routing-select').onchange = async () => {
+  try {
+    await api('/api/v1/settings', { method: 'POST', body: JSON.stringify({ indian_market_provider: $('#fyers-routing-select').value }) });
+    $('#fyers-result').textContent = `Routing updated: ${$('#fyers-routing-select').value}`;
+  } catch (e) { $('#fyers-result').textContent = e.message; }
+};
+if ($('#fyers-generate-token')) $('#fyers-generate-token').onclick = () => busy($('#fyers-generate-token'), 'Generating...', async () => {
+  try { $('#fyers-result').textContent = JSON.stringify(await api('/api/v1/fyers/token', { method: 'POST', body: JSON.stringify({ slot: 'primary' }) })); await integrations(); loadApiHealth(); } catch (e) { $('#fyers-result').textContent = e.message; }
+});
+if ($('#fyers-generate-backup-token')) $('#fyers-generate-backup-token').onclick = () => busy($('#fyers-generate-backup-token'), 'Generating...', async () => {
+  try { $('#fyers-result').textContent = JSON.stringify(await api('/api/v1/fyers/token', { method: 'POST', body: JSON.stringify({ slot: 'backup' }) })); await integrations(); loadApiHealth(); } catch (e) { $('#fyers-result').textContent = e.message; }
+});
+if ($('#fyers-test')) $('#fyers-test').onclick = () => busy($('#fyers-test'), 'Testing...', async () => {
+  try { $('#fyers-result').textContent = JSON.stringify(await api('/api/v1/fyers/test', { method: 'POST', body: JSON.stringify({ slot: 'primary' }) })); loadApiHealth(); } catch (e) { $('#fyers-result').textContent = e.message; }
+});
+if ($('#fyers-test-backup')) $('#fyers-test-backup').onclick = () => busy($('#fyers-test-backup'), 'Testing...', async () => {
+  try { $('#fyers-result').textContent = JSON.stringify(await api('/api/v1/fyers/test', { method: 'POST', body: JSON.stringify({ slot: 'backup' }) })); loadApiHealth(); } catch (e) { $('#fyers-result').textContent = e.message; }
+});
+if ($('#fyers-clear-backup')) $('#fyers-clear-backup').onclick = async () => {
+  if (!confirm('Remove saved Backup FYERS credentials?')) return;
+  try {
+    await api('/api/v1/integrations/fyers/backup', { method: 'DELETE' });
+    $('#fyers-result').textContent = 'Cleared Backup FYERS credentials.';
+    await integrations();
+    loadApiHealth();
+  } catch (e) { $('#fyers-result').textContent = e.message; }
+};
+if ($('#fyers-master-refresh')) $('#fyers-master-refresh').onclick = () => busy($('#fyers-master-refresh'), 'Refreshing...', async () => {
+  try { $('#fyers-result').textContent = JSON.stringify(await api('/api/v1/fyers/instruments/refresh', { method: 'POST' })); } catch (e) { $('#fyers-result').textContent = e.message; }
+});
 $('#market-master-refresh').onclick = () => busy($('#market-master-refresh'), 'Refreshing...', async () => { try { const r = await api('/api/v1/angel-one/instruments/refresh', { method: 'POST' }); $('#candle-result').textContent = `Updated ${r.count} instruments.`; await loadAngelCatalog(true, true); } catch (e) { $('#candle-result').textContent = e.message; } });
 $('#candle-provider').onchange = updateProviderUI;
 $('#ao-category').onchange = () => { $('#ao-filter').value = ''; loadAngelCatalog(true, true); };
@@ -3126,6 +3239,7 @@ $('#ao-expiry').onchange = () => loadAngelCatalog(false, false);
 let aoTimer = null;
 $('#ao-filter').oninput = () => { clearTimeout(aoTimer); aoTimer = setTimeout(() => loadAngelCatalog(false, false), 250); };
 $('#ao-contract').onchange = syncResolvedSelection;
+if ($('#fy-symbol')) $('#fy-symbol').oninput = syncResolvedSelection;
 $('#td-symbol').onchange = syncResolvedSelection;
 $('#bn-symbol').onchange = syncResolvedSelection;
 $('#candle-interval').onchange = syncResolvedSelection;
@@ -3133,9 +3247,13 @@ $('#candle-interval').onchange = syncResolvedSelection;
 $('#candle-form').onsubmit = async e => {
   e.preventDefault(); syncResolvedSelection();
   let d = Object.fromEntries(new FormData(e.target));
-  let url = d.provider === 'twelve_data' ? '/api/v1/twelve-data/candles' : d.provider === 'angel_one' ? '/api/v1/angel-one/candles' : '/api/v1/candles/fetch';
+  let url = d.provider === 'twelve_data' ? '/api/v1/twelve-data/candles'
+    : d.provider === 'angel_one' ? '/api/v1/angel-one/candles'
+    : d.provider === 'fyers' ? '/api/v1/fyers/candles'
+    : '/api/v1/candles/fetch';
   let body = d.provider === 'twelve_data' ? { symbol: d.symbol, interval: d.interval, start: d.start, end: d.end }
     : d.provider === 'angel_one' ? { exchange: d.exchange, instrument_token: d.symbol, interval: d.interval, start: d.start, end: d.end }
+    : d.provider === 'fyers' ? { symbol: d.symbol, interval: d.interval, start: d.start, end: d.end }
     : { provider: 'binance', symbol: d.symbol, timeframe: d.interval, start: d.start, end: d.end };
   try {
     $('#candle-result').textContent = JSON.stringify(await api(url, { method: 'POST', body: JSON.stringify(body) }));
@@ -3185,24 +3303,39 @@ $('#apply-default-sl-existing').onclick = () => busy($('#apply-default-sl-existi
   $('#default-sl-result').textContent = `Checked ${res.checked} signals — updated ${res.updated}.`;
 });
 
+async function downloadAuthenticatedFile(endpoint, fallbackName, statusEl = $('#backup-result')) {
+  try {
+    const resp = await fetch(endpoint, {
+      headers: { 'Authorization': 'Bearer ' + authSessionToken, 'X-Requested-With': 'SignalAnalyzerDashboard' }
+    });
+    if (!resp.ok) throw Error('Download failed (' + resp.status + ')');
+    const disp = resp.headers.get('Content-Disposition') || '';
+    const m = /filename="?([^"]+)"?/i.exec(disp);
+    const filename = (m && m[1]) ? m[1] : fallbackName;
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename; a.click();
+    URL.revokeObjectURL(url);
+    if (statusEl) statusEl.textContent = `Downloaded ${filename}`;
+  } catch (e) {
+    if (statusEl) statusEl.textContent = e.message;
+  }
+}
+
 document.querySelectorAll('[data-export]').forEach(btn => {
-  btn.onclick = async () => {
+  btn.onclick = () => {
     const kind = btn.dataset.export;
-    try {
-      const resp = await fetch(`/api/v1/export/${kind}.csv`, {
-        headers: { 'Authorization': 'Bearer ' + authSessionToken, 'X-Requested-With': 'SignalAnalyzerDashboard' }
-      });
-      if (!resp.ok) throw Error('Export failed (' + resp.status + ')');
-      const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url; a.download = `${kind}.csv`; a.click();
-      URL.revokeObjectURL(url);
-    } catch (e) { $('#backup-result').textContent = e.message; }
+    return downloadAuthenticatedFile(`/api/v1/export/${kind}.csv`, `${kind}.csv`);
   };
 });
 
 $('#backup').onclick = async () => { $('#backup-result').textContent = JSON.stringify(await api('/api/v1/backup', { method: 'POST' }), null, 2); };
+if ($('#backup-download')) {
+  $('#backup-download').onclick = () => busy($('#backup-download'), 'Preparing DB...', async () => {
+    await downloadAuthenticatedFile('/api/v1/backup/download', 'signals-backup.sqlite3');
+  });
+}
 
 {
   let f = $('#candle-form'), now = new Date(),

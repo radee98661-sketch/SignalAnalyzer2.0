@@ -7,6 +7,7 @@ import com.example.data.local.AppDatabase
 import com.example.data.local.InMemorySecretStore
 import com.example.data.provider.GoogleSheetsSyncClient
 import com.example.data.provider.MarketDataProviders
+import com.example.data.provider.ProviderError
 import com.example.data.provider.ProviderErrorClassifier
 import com.example.data.repository.EventBus
 import com.example.data.repository.ProviderFailoverManager
@@ -16,8 +17,12 @@ import com.example.data.repository.SignalRepository
 import com.example.data.repository.VerificationService
 import com.example.domain.model.Candle
 import com.example.domain.model.SourceNotificationRow
+import com.example.domain.verification.SignalLifecyclePolicy
 import com.example.util.TimeUtils
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -641,5 +646,364 @@ class MultiCategoryCoalescingAndRateLimitTest {
         val fri2059Utc = ZonedDateTime.of(2026, 11, 27, 20, 59, 0, 0, ZoneOffset.UTC).toInstant()
         val sat1200Utc = ZonedDateTime.of(2026, 11, 28, 12, 0, 0, 0, ZoneOffset.UTC).toInstant()
         assertTrue(verificationService.isClosedMarketAlreadyCovered("twelve_data", "FOREX", fri2059Utc, sat1200Utc))
+    }
+
+    @Test
+    fun `Angel One shares single per-slot bucket across auth search historical and retries transient 429 before failover`(): Unit = runBlocking {
+        assertEquals(550L, ProviderRateLimiter.ANGEL_HISTORICAL_SPACING_MS)
+
+        secretStore.putProviderSecrets(
+            "angel_one",
+            mapOf(
+                "api_key" to "primary_key",
+                "client_id" to "P001",
+                "password" to "1111",
+                "totp_secret" to "JBSWY3DPEHPK3PXP",
+                "backup_api_key" to "backup_key",
+                "backup_client_id" to "B002",
+                "backup_password" to "2222",
+                "backup_totp_secret" to "JBSWY3DPEHPK3PXP"
+            )
+        )
+
+        val retryBackoffs = mutableListOf<Long>()
+        val callEvents = mutableListOf<String>()
+        var candleAttempt = 0
+
+        val testProviders = object : MarketDataProviders {
+            override suspend fun fetchBinanceCandles(symbol: String, interval: String, start: Instant, end: Instant, config: Map<String, Any?>) = emptyList<Candle>()
+            override suspend fun fetchTwelveDataCandles(symbol: String, interval: String, start: Instant?, end: Instant?, config: Map<String, Any?>, apiKey: String) = emptyList<Candle>() to 0.0
+            override suspend fun downloadAngelScripMaster() = JSONArray()
+
+            override suspend fun authenticateAngelOne(secrets: Map<String, String>, forceRefresh: Boolean): Pair<String, String> {
+                callEvents += "auth:${secrets["api_key"]}"
+                return "jwt_${secrets["api_key"]}" to TimeUtils.utcNowIso()
+            }
+
+            override suspend fun searchAngelScrip(jwtToken: String, apiKey: String, exchange: String, searchSymbol: String): List<JSONObject> {
+                callEvents += "search:$apiKey"
+                return listOf(JSONObject().put("exchange", exchange).put("tradingsymbol", "TCS31DEC264200CE").put("symboltoken", "71001"))
+            }
+
+            override suspend fun fetchAngelCandles(jwtToken: String, apiKey: String, exchange: String, symbolToken: String, interval: String, startIstFormatted: String, endIstFormatted: String): List<Candle> {
+                candleAttempt++
+                callEvents += "candle:$apiKey:$candleAttempt"
+                // Attempt 1 hits transient 429 on primary; retry on same slot succeeds!
+                if (candleAttempt == 1) {
+                    throw ProviderError("HTTP 429 Too Many Requests", 429, "rate_limited", retryAfterMs = 250L)
+                }
+                return listOf(Candle("angel_one", symbolToken, exchange, interval, "2026-12-03T04:00:00Z", 10.0, 12.0, 9.0, 11.0, 100.0))
+            }
+        }
+
+        val vs = VerificationService(
+            db = db,
+            secretStore = secretStore,
+            providers = testProviders,
+            eventBus = eventBus,
+            failover = failover,
+            rateLimiter = rateLimiter,
+            rateLimitRetries = 1,
+            rateLimitRetryBackoffMs = 200L,
+            retrySleeper = { ms -> retryBackoffs += ms }
+        )
+
+        val t0 = Instant.now().minus(Duration.ofMinutes(20))
+        val (sigId, _) = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = t0.toString(),
+                notificationTime = t0.toString(),
+                channel = "OptTest",
+                category = "Stock Options",
+                message = "BUY TCS 4200 CE @ 10 SL 5 TGT 15",
+                notificationId = "unified-bucket-1"
+            )
+        )
+        val joined = db.coreDao().getSignalJoinedById(sigId!!)!!
+        val resolved = vs.resolveSignalProvider(joined, allowNetworkResolution = true)
+        assertEquals("angel_one" to "NFO:71001", resolved)
+
+        val (candles, usedSlot) = vs.fetchAngelCandlesWithFailover("NFO", "71001", "ONE_MINUTE", "2026-12-03 09:15", "2026-12-03 09:30")
+        assertEquals(1, candles.size)
+        assertEquals("primary", usedSlot) // Transient retry succeeded on primary without failing over!
+        assertFalse(failover.isSlotCooledDown("angel_one", "primary"))
+        assertEquals(listOf(250L), retryBackoffs)
+        assertEquals(listOf("auth:primary_key", "search:primary_key", "auth:primary_key", "candle:primary_key:1", "auth:primary_key", "candle:primary_key:2"), callEvents)
+
+        // Confirm shared bucket paced auth(0) -> search(+1100) -> auth(+550) -> candle1(+550) -> auth(+550) -> candle2(+550)
+        assertEquals(listOf(1100L, 550L, 550L, 550L, 550L), recordedWaits)
+    }
+
+    @Test
+    fun `coalesceAndPrefetchBatch runs providers concurrently so slow Twelve Data does not block Angel One or Binance`(): Unit = runBlocking {
+        val now = Instant.now()
+        val nowIso = now.toString()
+        val t0 = TimeUtils.truncateToMinute(now.minus(Duration.ofMinutes(25)))
+
+        db.marketDao().upsertInstrument(
+            symbol = "NIFTY",
+            tradingSymbol = "NIFTY03DEC2624500CE",
+            token = "81001",
+            exchange = "NFO",
+            instType = "OPTIDX",
+            expiry = "03DEC2026",
+            strike = 2450000.0,
+            lotSize = 75.0,
+            tickSize = 0.05,
+            rawJson = """{"name":"NIFTY","token":"81001"}""",
+            updatedAt = nowIso
+        )
+
+        val (fxId, _) = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = t0.toString(),
+                notificationTime = t0.toString(),
+                channel = "FxSlow",
+                category = "Forex",
+                message = "BUY EURUSD @ 1.0800 SL 1.0750 TP 1.0880",
+                notificationId = "conc-fx-1"
+            )
+        )
+        val (aoId, _) = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = t0.toString(),
+                notificationTime = t0.toString(),
+                channel = "AoFast",
+                category = "Index Options",
+                message = "BUY NIFTY 24500 CE @ 120 SL 100 TGT 150",
+                notificationId = "conc-ao-1"
+            )
+        )
+        val (bnId, _) = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = t0.toString(),
+                notificationTime = t0.toString(),
+                channel = "BnFast",
+                category = "Crypto",
+                message = "#BTC/USDT LONG\nEntry: 90000\nTP: 92000\nSL: 89000",
+                notificationId = "conc-bn-1"
+            )
+        )
+
+        val tdStarted = CompletableDeferred<Unit>()
+        val tdRelease = CompletableDeferred<Unit>()
+        val fastDoneWhileTdBlocked = CompletableDeferred<Unit>()
+        var aoCompletedBeforeTdReleased = false
+        var bnCompletedBeforeTdReleased = false
+
+        val concProviders = object : MarketDataProviders {
+            override suspend fun authenticateAngelOne(secrets: Map<String, String>, forceRefresh: Boolean) = "jwt" to TimeUtils.utcNowIso()
+            override suspend fun searchAngelScrip(jwtToken: String, apiKey: String, exchange: String, searchSymbol: String) = emptyList<JSONObject>()
+            override suspend fun downloadAngelScripMaster() = JSONArray()
+
+            override suspend fun fetchTwelveDataCandles(symbol: String, interval: String, start: Instant?, end: Instant?, config: Map<String, Any?>, apiKey: String): Pair<List<Candle>, Double> {
+                tdStarted.complete(Unit)
+                tdRelease.await()
+                return listOf(Candle("twelve_data", "EUR/USD", "FOREX", "1min", t0.plusSeconds(60).toString(), 1.08, 1.09, 1.079, 1.089, 0.0)) to 1.0
+            }
+
+            override suspend fun fetchAngelCandles(jwtToken: String, apiKey: String, exchange: String, symbolToken: String, interval: String, startIstFormatted: String, endIstFormatted: String): List<Candle> {
+                aoCompletedBeforeTdReleased = !tdRelease.isCompleted
+                if (aoCompletedBeforeTdReleased && bnCompletedBeforeTdReleased) fastDoneWhileTdBlocked.complete(Unit)
+                return listOf(Candle("angel_one", symbolToken, exchange, interval, t0.plusSeconds(60).toString(), 119.0, 155.0, 118.0, 152.0, 10.0))
+            }
+
+            override suspend fun fetchBinanceCandles(symbol: String, interval: String, start: Instant, end: Instant, config: Map<String, Any?>): List<Candle> {
+                bnCompletedBeforeTdReleased = !tdRelease.isCompleted
+                if (aoCompletedBeforeTdReleased && bnCompletedBeforeTdReleased) fastDoneWhileTdBlocked.complete(Unit)
+                return listOf(Candle("binance", symbol, "USD-M", interval, t0.plusSeconds(60).toString(), 89950.0, 92200.0, 89900.0, 92100.0, 10.0))
+            }
+        }
+
+        val vs = VerificationService(db, secretStore, concProviders, eventBus, failover, rateLimiter)
+        val batchDeferred = async {
+            vs.processSignalsBatch(listOf(fxId!!, aoId!!, bnId!!), runType = "manual")
+        }
+
+        withTimeout(5000) {
+            tdStarted.await()
+            // Both Angel One and Binance complete while Twelve Data is still suspended!
+            fastDoneWhileTdBlocked.await()
+        }
+        assertTrue(aoCompletedBeforeTdReleased)
+        assertTrue(bnCompletedBeforeTdReleased)
+
+        tdRelease.complete(Unit)
+        val outputs = withTimeout(5000) { batchDeferred.await() }
+        assertEquals(3, outputs.size)
+        assertTrue(outputs.all { it.status == "target_hit" })
+    }
+
+    @Test
+    fun `concurrent callers for same contract and window deduplicate in-flight fetch and clean up finally`(): Unit = runBlocking {
+        val now = Instant.now()
+        val t0 = TimeUtils.truncateToMinute(now.minus(Duration.ofMinutes(20)))
+        val (sig1, _) = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = t0.toString(),
+                notificationTime = t0.toString(),
+                channel = "DedupA",
+                category = "Crypto",
+                message = "#SOL/USDT LONG\nEntry: 200\nTP: 215\nSL: 190",
+                notificationId = "dedup-1"
+            )
+        )
+        val (sig2, _) = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = t0.toString(),
+                notificationTime = t0.toString(),
+                channel = "DedupB",
+                category = "Crypto",
+                message = "#SOL/USDT LONG\nEntry: 201\nTP: 216\nSL: 191",
+                notificationId = "dedup-2"
+            )
+        )
+
+        val fetchEntered = CompletableDeferred<Unit>()
+        val fetchRelease = CompletableDeferred<Unit>()
+        var binanceCallCount = 0
+
+        val dedupProviders = object : MarketDataProviders {
+            override suspend fun fetchTwelveDataCandles(symbol: String, interval: String, start: Instant?, end: Instant?, config: Map<String, Any?>, apiKey: String) = emptyList<Candle>() to 0.0
+            override suspend fun authenticateAngelOne(secrets: Map<String, String>, forceRefresh: Boolean) = "jwt" to TimeUtils.utcNowIso()
+            override suspend fun searchAngelScrip(jwtToken: String, apiKey: String, exchange: String, searchSymbol: String) = emptyList<JSONObject>()
+            override suspend fun fetchAngelCandles(jwtToken: String, apiKey: String, exchange: String, symbolToken: String, interval: String, startIstFormatted: String, endIstFormatted: String) = emptyList<Candle>()
+            override suspend fun downloadAngelScripMaster() = JSONArray()
+
+            override suspend fun fetchBinanceCandles(symbol: String, interval: String, start: Instant, end: Instant, config: Map<String, Any?>): List<Candle> {
+                binanceCallCount++
+                fetchEntered.complete(Unit)
+                fetchRelease.await()
+                return listOf(
+                    Candle("binance", symbol, "USD-M", interval, t0.plusSeconds(60).toString(), 199.0, 218.0, 198.0, 217.0, 50.0)
+                )
+            }
+        }
+
+        val vs = VerificationService(db, secretStore, dedupProviders, eventBus, failover, rateLimiter)
+        val row1 = db.coreDao().getSignalJoinedById(sig1!!)!!
+        val row2 = db.coreDao().getSignalJoinedById(sig2!!)!!
+
+        val endTs = now
+        val job1 = async { vs.fetchCandlesForSignal(row1, t0, endTs) }
+        withTimeout(5000) { fetchEntered.await() }
+        assertEquals(2, vs.inFlightCount()) // contract + range keys active
+
+        val job2 = async { vs.fetchCandlesForSignal(row2, t0, endTs) }
+        fetchRelease.complete(Unit)
+
+        val c1 = withTimeout(5000) { job1.await() }
+        val c2 = withTimeout(5000) { job2.await() }
+        assertEquals(1, binanceCallCount)
+        assertEquals(1, c1)
+        assertEquals(1, c2)
+        assertEquals(0, vs.inFlightCount())
+    }
+
+    @Test
+    fun `deterministic jitter spreads ingestion and cooldown deferral timestamps within 0 to 20s while preserving 15m and 60m cadence`(): Unit = runBlocking {
+        val now = TimeUtils.truncateToMinute(Instant.now())
+        val expectedInitialWait = 15L
+
+        val signalIds = (1..8).map { i ->
+            val (rawId, _) = ingestion.ingest(
+                SourceNotificationRow(
+                    receivedAt = now.toString(),
+                    notificationTime = now.toString(),
+                    channel = "JitterCh$i",
+                    category = "Crypto",
+                    message = "#BTC/USDT LONG\nEntry: ${90000 + i}\nTP: ${92000 + i}\nSL: ${89000 + i}",
+                    notificationId = "jitter-$i"
+                )
+            )
+            db.coreDao().getSignalsByRawId(rawId!!).single().id
+        }
+
+        val jitters = signalIds.map { sid ->
+            val sched = db.verificationDao().getScheduleForSignal(sid)!!
+            val firstDt = TimeUtils.parseUtcInstant(sched.firstScheduledAt)!!
+            val expectedBase = now.plus(Duration.ofMinutes(expectedInitialWait))
+            val actualOffset = Duration.between(expectedBase, firstDt).seconds
+            val expectedJitter = SignalLifecyclePolicy.deterministicJitterSeconds(sid)
+            assertTrue("Jitter $actualOffset out of 0..20 range", actualOffset in 0L..20L)
+            assertEquals(expectedJitter, actualOffset)
+            actualOffset
+        }
+        // Multiple signals ingested at the same instant do not all share the exact same timestamp
+        assertTrue("Expected distinct jitter offsets across 8 signals, got $jitters", jitters.toSet().size > 1)
+
+        // Verify two-stage cadence: <60m age -> ~15m repeat, >=60m age -> ~60m extended repeat
+        val cryptoYoungTime = now.minus(Duration.ofMinutes(25))
+        val cryptoOldTime = now.minus(Duration.ofMinutes(75))
+        val (youngRawId, _) = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = cryptoYoungTime.toString(),
+                notificationTime = cryptoYoungTime.toString(),
+                channel = "CadenceYoung",
+                category = "Crypto",
+                message = "#ETH/USDT LONG\nEntry: 3000\nTP: 3200\nSL: 2900",
+                notificationId = "cadence-young-1"
+            )
+        )
+        val (oldRawId, _) = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = cryptoOldTime.toString(),
+                notificationTime = cryptoOldTime.toString(),
+                channel = "CadenceOld",
+                category = "Crypto",
+                message = "#ETH/USDT LONG\nEntry: 3000\nTP: 3200\nSL: 2900",
+                notificationId = "cadence-old-1"
+            )
+        )
+        val youngSid = db.coreDao().getSignalsByRawId(youngRawId!!).single().id
+        val oldSid = db.coreDao().getSignalsByRawId(oldRawId!!).single().id
+        for (sid in listOf(youngSid, oldSid)) {
+            val s = db.verificationDao().getScheduleForSignal(sid)!!
+            db.verificationDao().completeScheduleCycle(s.id, "scheduled", now.toString(), now.minusSeconds(30).toString(), "pending", now.toString())
+        }
+        binanceHandler = { sym, _, _ ->
+            listOf(Candle("binance", sym, "USD-M", "1m", cryptoOldTime.plusSeconds(60).toString(), 3050.0, 3060.0, 3040.0, 3055.0, 10.0))
+        }
+        verificationService.runDueSchedules()
+        val youngNextMins = Duration.between(Instant.now(), TimeUtils.parseUtcInstant(db.verificationDao().getScheduleForSignal(youngSid)!!.nextScheduledAt)!!).toMinutes()
+        val oldNextMins = Duration.between(Instant.now(), TimeUtils.parseUtcInstant(db.verificationDao().getScheduleForSignal(oldSid)!!.nextScheduledAt)!!).toMinutes()
+        assertTrue("Expected <60m signal next check ~15m, got ${youngNextMins}m", youngNextMins in 14L..15L)
+        assertTrue("Expected >=60m signal next check ~60m, got ${oldNextMins}m", oldNextMins in 59L..60L)
+
+        // Verify cooldown deferral adds deterministic 0..20s jitter on top of cdExpiry + 10s
+        // Use 4 strikes (15m cooldown) so cdExpiry + 10s + jitter > candidateNext (15m)
+        repeat(4) {
+            failover.recordSlotFailure("angel_one", "primary", "rate_limited", 403, "Access denied because of exceeding access rate")
+        }
+        val cdExpiry = failover.getProviderCooldownExpiry("angel_one", secretStore.getProviderSecrets("angel_one"))!!
+        val aoIds = (1..4).map { i ->
+            val tPast = now.minus(Duration.ofMinutes(30))
+            val (rawId, _) = ingestion.ingest(
+                SourceNotificationRow(
+                    receivedAt = tPast.toString(),
+                    notificationTime = tPast.toString(),
+                    channel = "AoJit$i",
+                    category = "Index Options",
+                    message = "BUY NIFTY 24900 CE @ 100 SL 80 TGT 130",
+                    notificationId = "ao-jit-$i"
+                )
+            )
+            val sid = db.coreDao().getSignalsByRawId(rawId!!).single().id
+            val sched = db.verificationDao().getScheduleForSignal(sid)!!
+            db.verificationDao().completeScheduleCycle(sched.id, "scheduled", now.toString(), now.minusSeconds(30).toString(), "pending", now.toString())
+            sid
+        }
+
+        verificationService.runDueSchedules()
+        val deferredOffsets = aoIds.map { sid ->
+            val sched = db.verificationDao().getScheduleForSignal(sid)!!
+            val nextDt = TimeUtils.parseUtcInstant(sched.nextScheduledAt)!!
+            val offsetFromCd = Duration.between(cdExpiry, nextDt).seconds
+            val expected = 10L + SignalLifecyclePolicy.deterministicJitterSeconds(sid)
+            assertTrue("Cooldown deferral $offsetFromCd out of 10..30s range", offsetFromCd in 10L..30L)
+            assertEquals(expected, offsetFromCd)
+            offsetFromCd
+        }
+        assertTrue("Expected distinct cooldown deferral offsets, got $deferredOffsets", deferredOffsets.toSet().size > 1)
     }
 }

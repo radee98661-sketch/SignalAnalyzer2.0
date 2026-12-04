@@ -34,7 +34,26 @@ object SignalLifecyclePolicy {
     const val DEFAULT_ENTRY_EXPIRY_HOURS: Long = 6L
     const val DEFAULT_TRADE_MONITOR_DAYS: Long = 2L
     const val MAX_TRADE_MONITOR_DAYS: Long = 30L
+    const val MAX_SCHEDULE_JITTER_SECONDS: Long = 20L
     val IST_ZONE: ZoneOffset = ZoneOffset.ofHoursMinutes(5, 30)
+
+    /**
+     * Returns a deterministic per-signal/schedule jitter offset in `[0, maxJitterSeconds]`
+     * using a SplitMix64 bit-mixer so sequential IDs spread evenly without altering the
+     * 15m/60m base verification cadence.
+     */
+    fun deterministicJitterSeconds(
+        stableId: Long,
+        maxJitterSeconds: Long = MAX_SCHEDULE_JITTER_SECONDS
+    ): Long {
+        if (maxJitterSeconds <= 0L) return 0L
+        var x = stableId * 0x9E3779B97F4A7C15uL.toLong()
+        x = (x xor (x ushr 30)) * 0xBF58476D1CE4E5B9uL.toLong()
+        x = (x xor (x ushr 27)) * 0x94D049BB133111EBuL.toLong()
+        x = x xor (x ushr 31)
+        val mod = maxJitterSeconds + 1L
+        return ((x % mod) + mod) % mod
+    }
 
     private val IST_CUTOFF_FMT: DateTimeFormatter =
         DateTimeFormatter.ofPattern("dd MMM HH:mm 'IST'", Locale.US).withZone(IST_ZONE)

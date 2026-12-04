@@ -198,8 +198,16 @@ private fun IntegrationsTab(viewModel: MainViewModel) {
     val byProvider = remember(integrations) { integrations.associateBy { it.provider } }
     val twelveFields = secretFields["twelve_data"].orEmpty()
     val angelFields = secretFields["angel_one"].orEmpty()
+    val fyersFields = secretFields["fyers"].orEmpty()
     val hasTwelveBackup = "backup_api_key" in twelveFields
     val hasAngelBackup = listOf("backup_api_key", "backup_client_id", "backup_password", "backup_totp_secret").all { it in angelFields }
+    val hasFyersPrimaryAuto = "app_id" in fyersFields &&
+        listOf("secret_id", "totp_secret", "pin", "redirect_uri").all { it in fyersFields } &&
+        ("user_id" in fyersFields || "fy_id" in fyersFields)
+    val hasFyersBackup = listOf("backup_app_id", "backup_access_token").all { it in fyersFields } ||
+        ("backup_app_id" in fyersFields &&
+            listOf("backup_secret_id", "backup_totp_secret", "backup_pin", "backup_redirect_uri").all { it in fyersFields } &&
+            ("backup_user_id" in fyersFields || "backup_fy_id" in fyersFields))
 
     var sheetsUrl by remember { mutableStateOf("") }
     var sheetsToken by remember { mutableStateOf("") }
@@ -220,6 +228,23 @@ private fun IntegrationsTab(viewModel: MainViewModel) {
     var angelBackupPassword by remember { mutableStateOf("") }
     var angelBackupTotp by remember { mutableStateOf("") }
 
+    var fyersAppId by remember { mutableStateOf("") }
+    var fyersSecretId by remember { mutableStateOf("") }
+    var fyersTotpSecret by remember { mutableStateOf("") }
+    var fyersPin by remember { mutableStateOf("") }
+    var fyersUserId by remember { mutableStateOf("") }
+    var fyersRedirectUri by remember { mutableStateOf("") }
+    var fyersAccessToken by remember { mutableStateOf("") }
+    var fyersBackupAppId by remember { mutableStateOf("") }
+    var fyersBackupSecretId by remember { mutableStateOf("") }
+    var fyersBackupTotpSecret by remember { mutableStateOf("") }
+    var fyersBackupPin by remember { mutableStateOf("") }
+    var fyersBackupUserId by remember { mutableStateOf("") }
+    var fyersBackupRedirectUri by remember { mutableStateOf("") }
+    var fyersBackupAccessToken by remember { mutableStateOf("") }
+    var fyersBaseUrl by remember { mutableStateOf("https://api-t1.fyers.in") }
+    var indianProviderMode by remember { mutableStateOf("angel_one_then_fyers") }
+
     LaunchedEffect(integrations, settings) {
         byProvider["google_sheets"]?.configJson?.let { raw ->
             try {
@@ -239,6 +264,13 @@ private fun IntegrationsTab(viewModel: MainViewModel) {
                 o.optString("base_url", "").takeIf { it.isNotBlank() }?.let { twelveBaseUrl = it }
             } catch (_: Exception) {}
         }
+        byProvider["fyers"]?.configJson?.let { raw ->
+            try {
+                val o = JSONObject(raw)
+                o.optString("base_url", "").takeIf { it.isNotBlank() }?.let { fyersBaseUrl = it }
+            } catch (_: Exception) {}
+        }
+        indianProviderMode = settings["indian_market_provider"]?.takeIf { it.isNotBlank() } ?: "angel_one_then_fyers"
         syncInterval = settings["sync_interval_seconds"] ?: "30"
         autoSync = (settings["google_sheets_auto_sync"] ?: "false").equals("true", ignoreCase = true)
     }
@@ -478,6 +510,187 @@ private fun IntegrationsTab(viewModel: MainViewModel) {
                             onClick = { viewModel.clearBackupCredentials("angel_one") },
                             enabled = !isBusy,
                             modifier = Modifier.weight(1f).testTag("clear_angel_backup_button")
+                        ) { Text("Clear Backup") }
+                    }
+                }
+            }
+        }
+
+        // FYERS API v3
+        item {
+            SectionCard(
+                title = "FYERS API v3 — Indian F&O / Cash / MCX",
+                subtitle = "Automated daily TOTP token generation or manual fallback (GET /data/history). Enforces 1250ms spacing & quota guards.",
+                action = {
+                    when {
+                        hasFyersPrimaryAuto && hasFyersBackup -> StatusPill("AUTO + BACKUP", EmeraldContainer, EmeraldAccent)
+                        hasFyersPrimaryAuto -> StatusPill("AUTO-LOGIN READY", EmeraldContainer, EmeraldAccent)
+                        hasFyersBackup -> StatusPill("BACKUP READY", EmeraldContainer, EmeraldAccent)
+                        "app_id" in fyersFields && "access_token" in fyersFields -> StatusPill("MANUAL TOKEN", EmeraldContainer, EmeraldAccent)
+                        else -> StatusPill("OPTIONAL", NavyCardElevated, TextSecondary)
+                    }
+                }
+            ) {
+                Text("Indian Market Routing", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        "angel_one_then_fyers" to "Angel One -> FYERS Backup",
+                        "fyers_then_angel_one" to "FYERS -> Angel One Backup",
+                        "fyers" to "FYERS Only",
+                        "angel_one_only" to "Angel One Only"
+                    ).forEach { (modeKey, modeLbl) ->
+                        FilterChip(
+                            selected = indianProviderMode == modeKey,
+                            onClick = {
+                                indianProviderMode = modeKey
+                                viewModel.saveSettings(mapOf("indian_market_provider" to modeKey))
+                            },
+                            label = { Text(modeLbl) }
+                        )
+                    }
+                }
+                HorizontalDivider(color = NavyBorder)
+                Text("Primary FYERS Auto-Login & Manual Token Fallback", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
+                OutlinedTextField(
+                    value = fyersAppId,
+                    onValueChange = { fyersAppId = it },
+                    label = { Text(if ("app_id" in fyersFields) "Primary App ID (saved — leave blank to keep)" else "Primary App ID (e.g. XXXXXXXX-100)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth().testTag("fyers_app_id_input"),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = fyersSecretId,
+                    onValueChange = { fyersSecretId = it },
+                    label = { Text(if ("secret_id" in fyersFields) "Primary Secret ID (saved)" else "Primary Secret ID (for auto-login)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth().testTag("fyers_secret_id_input"),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = fyersTotpSecret,
+                    onValueChange = { fyersTotpSecret = it },
+                    label = { Text(if ("totp_secret" in fyersFields) "Primary TOTP Secret (saved)" else "Primary TOTP Secret (Base32)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth().testTag("fyers_totp_input"),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = fyersPin,
+                    onValueChange = { fyersPin = it },
+                    label = { Text(if ("pin" in fyersFields) "Primary Login PIN (saved)" else "Primary 4-digit Login PIN") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth().testTag("fyers_pin_input"),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = fyersUserId,
+                    onValueChange = { fyersUserId = it },
+                    label = { Text(if ("user_id" in fyersFields || "fy_id" in fyersFields) "Primary FYERS User ID (saved)" else "Primary FYERS User / Client ID (e.g. FA12345)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth().testTag("fyers_user_id_input"),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = fyersRedirectUri,
+                    onValueChange = { fyersRedirectUri = it },
+                    label = { Text(if ("redirect_uri" in fyersFields) "Primary Redirect URL (saved)" else "Primary Registered Redirect URL") },
+                    modifier = Modifier.fillMaxWidth().testTag("fyers_redirect_input"),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = fyersAccessToken,
+                    onValueChange = { fyersAccessToken = it },
+                    label = { Text(if ("access_token" in fyersFields) "Manual Access Token (saved — optional fallback)" else "Manual Daily Access Token (optional fallback)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth().testTag("fyers_token_input"),
+                    singleLine = true
+                )
+                HorizontalDivider(color = NavyBorder)
+                Text("Secondary / Backup Session (Optional Auto-Failover)", style = MaterialTheme.typography.labelMedium, color = EmeraldAccent)
+                OutlinedTextField(value = fyersBackupAppId, onValueChange = { fyersBackupAppId = it }, label = { Text(if ("backup_app_id" in fyersFields) "Backup App ID (saved)" else "Backup App ID") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(), singleLine = true)
+                OutlinedTextField(value = fyersBackupSecretId, onValueChange = { fyersBackupSecretId = it }, label = { Text(if ("backup_secret_id" in fyersFields) "Backup Secret ID (saved)" else "Backup Secret ID") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(), singleLine = true)
+                OutlinedTextField(value = fyersBackupTotpSecret, onValueChange = { fyersBackupTotpSecret = it }, label = { Text(if ("backup_totp_secret" in fyersFields) "Backup TOTP Secret (saved)" else "Backup TOTP Secret (Base32)") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(), singleLine = true)
+                OutlinedTextField(value = fyersBackupPin, onValueChange = { fyersBackupPin = it }, label = { Text(if ("backup_pin" in fyersFields) "Backup Login PIN (saved)" else "Backup 4-digit Login PIN") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(), singleLine = true)
+                OutlinedTextField(value = fyersBackupUserId, onValueChange = { fyersBackupUserId = it }, label = { Text(if ("backup_user_id" in fyersFields || "backup_fy_id" in fyersFields) "Backup User ID (saved)" else "Backup FYERS User / Client ID") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(), singleLine = true)
+                OutlinedTextField(value = fyersBackupRedirectUri, onValueChange = { fyersBackupRedirectUri = it }, label = { Text(if ("backup_redirect_uri" in fyersFields) "Backup Redirect URL (saved)" else "Backup Redirect URL") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                OutlinedTextField(
+                    value = fyersBackupAccessToken,
+                    onValueChange = { fyersBackupAccessToken = it },
+                    label = { Text(if ("backup_access_token" in fyersFields) "Backup Manual Access Token (saved)" else "Backup Manual Daily Access Token") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = fyersBaseUrl,
+                    onValueChange = { fyersBaseUrl = it },
+                    label = { Text("Base URL") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            val cfg = JSONObject().apply {
+                                put("base_url", fyersBaseUrl.trim())
+                            }
+                            val sec = buildMap {
+                                if (fyersAppId.isNotBlank()) put("app_id", fyersAppId.trim())
+                                if (fyersSecretId.isNotBlank()) put("secret_id", fyersSecretId.trim())
+                                if (fyersTotpSecret.isNotBlank()) put("totp_secret", fyersTotpSecret.trim())
+                                if (fyersPin.isNotBlank()) put("pin", fyersPin.trim())
+                                if (fyersUserId.isNotBlank()) put("user_id", fyersUserId.trim())
+                                if (fyersRedirectUri.isNotBlank()) put("redirect_uri", fyersRedirectUri.trim())
+                                if (fyersAccessToken.isNotBlank()) put("access_token", fyersAccessToken.trim())
+                                if (fyersBackupAppId.isNotBlank()) put("backup_app_id", fyersBackupAppId.trim())
+                                if (fyersBackupSecretId.isNotBlank()) put("backup_secret_id", fyersBackupSecretId.trim())
+                                if (fyersBackupTotpSecret.isNotBlank()) put("backup_totp_secret", fyersBackupTotpSecret.trim())
+                                if (fyersBackupPin.isNotBlank()) put("backup_pin", fyersBackupPin.trim())
+                                if (fyersBackupUserId.isNotBlank()) put("backup_user_id", fyersBackupUserId.trim())
+                                if (fyersBackupRedirectUri.isNotBlank()) put("backup_redirect_uri", fyersBackupRedirectUri.trim())
+                                if (fyersBackupAccessToken.isNotBlank()) put("backup_access_token", fyersBackupAccessToken.trim())
+                            }
+                            viewModel.saveIntegration("fyers", cfg, sec)
+                            fyersAppId = ""; fyersSecretId = ""; fyersTotpSecret = ""; fyersPin = ""
+                            fyersUserId = ""; fyersRedirectUri = ""; fyersAccessToken = ""
+                            fyersBackupAppId = ""; fyersBackupSecretId = ""; fyersBackupTotpSecret = ""; fyersBackupPin = ""
+                            fyersBackupUserId = ""; fyersBackupRedirectUri = ""; fyersBackupAccessToken = ""
+                        },
+                        modifier = Modifier.weight(1f).testTag("save_fyers_button")
+                    ) { Text("Save") }
+                    FilledTonalButton(
+                        onClick = { viewModel.generateFyersToken("primary") },
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f).testTag("generate_fyers_token_button")
+                    ) { Text("Generate Token") }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(
+                        onClick = { viewModel.testFyers("primary") },
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f).testTag("test_fyers_button")
+                    ) { Text("Test Primary") }
+                    FilledTonalButton(
+                        onClick = { viewModel.refreshFyersMaster() },
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f).testTag("refresh_fyers_master_button")
+                    ) { Text("Master") }
+                }
+                if (hasFyersBackup) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = { viewModel.testFyers("backup") },
+                            enabled = !isBusy,
+                            modifier = Modifier.weight(1f).testTag("test_fyers_backup_button")
+                        ) { Text("Test Backup") }
+                        OutlinedButton(
+                            onClick = { viewModel.clearBackupCredentials("fyers") },
+                            enabled = !isBusy,
+                            modifier = Modifier.weight(1f).testTag("clear_fyers_backup_button")
                         ) { Text("Clear Backup") }
                     }
                 }

@@ -198,6 +198,7 @@ data class ApiHealthSummary(
     val activeAlerts: List<ApiHealthAlert> = emptyList(),
     val providers: List<ApiProviderHealth> = emptyList(),
     val twelveDataUsage: Map<String, Double> = emptyMap(),
+    val fyersUsage: Map<String, Double> = emptyMap(),
     val recentIncidents: List<com.example.data.local.ApiRequestLogEntity> = emptyList()
 )
 

@@ -1,5 +1,9 @@
 package com.example.ui.components
 
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import androidx.core.content.FileProvider
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -53,6 +57,7 @@ import com.example.ui.theme.NavyWell
 import com.example.ui.theme.SignalBlue
 import com.example.ui.theme.SignalBlueContainer
 import com.example.ui.theme.TextSecondary
+import java.io.File
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -61,6 +66,18 @@ import kotlin.math.abs
 
 private val shortFmt = DateTimeFormatter.ofPattern("dd MMM HH:mm", Locale.US)
 private val fullFmt = DateTimeFormatter.ofPattern("dd MMM yyyy, hh:mm:ss a", Locale.US)
+
+fun shareLocalFile(ctx: Context, file: File, mimeType: String) {
+    val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+        type = mimeType
+        putExtra(Intent.EXTRA_SUBJECT, file.name)
+        putExtra(Intent.EXTRA_STREAM, uri)
+        clipData = ClipData.newRawUri(file.name, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    runCatching { ctx.startActivity(Intent.createChooser(shareIntent, "Share ${file.name}")) }
+}
 
 fun formatPnl(amount: Double, currency: String = "INR"): String {
     val sym = if (currency == "USD") "$" else "₹"

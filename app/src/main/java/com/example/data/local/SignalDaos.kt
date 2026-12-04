@@ -156,6 +156,21 @@ data class CandleBounds(
     val maxTs: String?
 )
 
+data class MarketCandleExportRow(
+    val provider: String,
+    val symbol: String,
+    @ColumnInfo(name = "trading_symbol") val tradingSymbol: String?,
+    val exchange: String,
+    val interval: String,
+    @ColumnInfo(name = "candle_timestamp") val candleTimestamp: String,
+    val open: Double,
+    val high: Double,
+    val low: Double,
+    val close: Double,
+    val volume: Double?,
+    @ColumnInfo(name = "retrieved_at") val retrievedAt: String?
+)
+
 data class DistinctSignalSymbol(
     val category: String?,
     val symbol: String?,
@@ -165,7 +180,7 @@ data class DistinctSignalSymbol(
 @Dao
 interface CoreDao {
 
-    @Query("SELECT version FROM schema_version LIMIT 1")
+    @Query("SELECT MAX(version) FROM schema_version")
     suspend fun getSchemaVersion(): Int?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -712,6 +727,26 @@ interface MarketDao {
     @Query("DELETE FROM market_candles WHERE provider = :provider AND symbol = :symbol")
     suspend fun deleteCacheForSymbol(provider: String, symbol: String): Int
 
+    @Query(
+        "SELECT mc.provider, mc.symbol, i.trading_symbol AS trading_symbol, mc.exchange, mc.interval, " +
+            "mc.candle_timestamp, mc.open, mc.high, mc.low, mc.close, mc.volume, mc.retrieved_at " +
+            "FROM market_candles mc LEFT JOIN instruments i ON mc.provider = 'angel_one' AND i.instrument_token = mc.symbol " +
+            "AND (mc.exchange = '' OR UPPER(i.exchange_segment) = UPPER(mc.exchange)) " +
+            "WHERE (:provider = '' OR LOWER(mc.provider) = LOWER(:provider)) " +
+            "AND (:symbol = '' OR UPPER(mc.symbol) = UPPER(:symbol)) " +
+            "AND (:interval = '' OR mc.interval = :interval) " +
+            "AND (:startIso = '' OR mc.candle_timestamp >= :startIso) " +
+            "AND (:endIso = '' OR mc.candle_timestamp <= :endIso) " +
+            "ORDER BY mc.provider ASC, mc.symbol ASC, mc.interval ASC, mc.candle_timestamp ASC"
+    )
+    suspend fun getCandlesForExport(
+        provider: String = "",
+        symbol: String = "",
+        interval: String = "",
+        startIso: String = "",
+        endIso: String = ""
+    ): List<MarketCandleExportRow>
+
     // Instruments
     @Query("SELECT COUNT(*) FROM instruments")
     suspend fun countInstruments(): Int
@@ -764,7 +799,7 @@ interface MarketDao {
     )
 
     companion object {
-        val ONE_MINUTE_INTERVALS: List<String> = listOf("1m", "1min", "ONE_MINUTE")
+        val ONE_MINUTE_INTERVALS: List<String> = listOf("1m", "1min", "ONE_MINUTE", "1")
     }
 
     @Query("SELECT * FROM instruments WHERE UPPER(exchange_segment) = :exchange AND (:instType = 'ALL' OR UPPER(instrument_type) = :instType)")

@@ -249,6 +249,50 @@
       </div>
       <output id="angel-result"></output>
     </article>
+    <article>
+      <div class="toolbar" style="margin-bottom:4px">
+        <h2>FYERS API v3 — Indian F&amp;O / Cash / MCX</h2>
+        <span id="fyers-backup-badge" class="pill badge-muted">OPTIONAL</span>
+      </div>
+      <p class="muted">Automated daily TOTP token generation or manual fallback (GET /data/history). Enforces 1250ms spacing &amp; quota guards.</p>
+      <form id="fyers-form" class="form-grid">
+        <label>Indian Market Routing
+          <select name="indian_market_provider" id="fyers-routing-select">
+            <option value="angel_one_then_fyers">Angel One -&gt; FYERS Backup</option>
+            <option value="fyers_then_angel_one">FYERS -&gt; Angel One Backup</option>
+            <option value="fyers">FYERS Only</option>
+            <option value="angel_one_only">Angel One Only</option>
+          </select>
+        </label>
+        <label>Base URL<input name="base_url" value="https://api-t1.fyers.in"></label>
+        <div class="backup-subhead">Primary FYERS Auto-Login &amp; Manual Token Fallback</div>
+        <label>Primary App ID<input name="app_id" type="password" placeholder="e.g. XXXXXXXX-100 (Encrypted in Keystore)"></label>
+        <label>Primary Secret ID<input name="secret_id" type="password" placeholder="App Secret ID (for auto-login)"></label>
+        <label>Primary TOTP Secret<input name="totp_secret" type="password" placeholder="Base32 TOTP secret key"></label>
+        <label>Primary Login PIN<input name="pin" type="password" placeholder="4-digit FYERS PIN"></label>
+        <label>Primary FYERS User ID<input name="user_id" type="password" placeholder="Client/User ID (e.g. FA12345)"></label>
+        <label>Primary Redirect URL<input name="redirect_uri" type="url" placeholder="Registered Redirect URL"></label>
+        <label>Manual Daily Access Token (fallback)<input name="access_token" type="password" placeholder="Optional — leave empty for auto-login or to keep saved"></label>
+        <div class="backup-subhead backup-accent">Secondary / Backup Session (Optional Auto-Failover)</div>
+        <label>Backup App ID<input name="backup_app_id" type="password" placeholder="Optional 2nd FYERS App ID"></label>
+        <label>Backup Secret ID<input name="backup_secret_id" type="password" placeholder="Optional 2nd Secret ID"></label>
+        <label>Backup TOTP Secret<input name="backup_totp_secret" type="password" placeholder="Optional 2nd Base32 TOTP secret"></label>
+        <label>Backup Login PIN<input name="backup_pin" type="password" placeholder="Optional 2nd 4-digit PIN"></label>
+        <label>Backup FYERS User ID<input name="backup_user_id" type="password" placeholder="Optional 2nd User ID"></label>
+        <label>Backup Redirect URL<input name="backup_redirect_uri" type="url" placeholder="Optional 2nd Redirect URL"></label>
+        <label>Backup Manual Access Token<input name="backup_access_token" type="password" placeholder="Optional 2nd manual daily token"></label>
+        <button class="primary">Save FYERS credentials</button>
+      </form>
+      <div class="actions">
+        <button id="fyers-generate-token" type="button">Generate Daily Token</button>
+        <button id="fyers-test" type="button">Test Primary</button>
+        <button id="fyers-generate-backup-token" type="button">Generate Backup Token</button>
+        <button id="fyers-test-backup" type="button">Test Backup</button>
+        <button id="fyers-clear-backup" type="button" class="btn-danger">Clear Backup</button>
+        <button id="fyers-master-refresh" type="button">Refresh FYERS Symbol Master</button>
+      </div>
+      <output id="fyers-result"></output>
+    </article>
   </section>
 
   <section id="signals" class="view">
@@ -409,7 +453,7 @@
       <div class="toolbar">
         <div>
           <h2>Provider API Health &amp; Rate Limits</h2>
-          <p class="muted">Live 24h status, rate-limit alerts, quota usage, and recent API failures across Binance, Twelve Data, Angel One, and Google Sheets.</p>
+          <p class="muted">Live 24h status, rate-limit alerts, quota usage, and recent API failures across Binance, Twelve Data, Angel One, FYERS, and Google Sheets.</p>
         </div>
         <button type="button" id="refresh-api-health">Refresh Health</button>
       </div>
@@ -427,6 +471,7 @@
         <label>Provider
           <select name="provider" id="candle-provider">
             <option value="angel_one">Angel One (Indian F&amp;O &amp; MCX)</option>
+            <option value="fyers">FYERS API v3 (Indian F&amp;O / Cash / MCX)</option>
             <option value="twelve_data">Twelve Data (Forex &amp; Gold / US Oil)</option>
             <option value="binance">Binance USD-M Futures (Crypto)</option>
           </select>
@@ -448,6 +493,9 @@
         <label class="ao-field">Expiry Date<select id="ao-expiry"><option value="">Loading...</option></select></label>
         <label class="ao-field">Filter Strike / Option (optional)<input id="ao-filter" placeholder="e.g. 24500 or CE or PE"></label>
         <label class="ao-field">Active Contract / Symbol<select id="ao-contract"><option value="">Loading...</option></select></label>
+        <label class="fy-field" style="display:none">FYERS Symbol
+          <input id="fy-symbol" value="NSE:NIFTY50-INDEX" placeholder="e.g. NSE:NIFTY50-INDEX or NSE:NIFTY26D0324500CE">
+        </label>
         <label class="td-field" style="display:none">Forex / Commodity Symbol
           <select id="td-symbol">
             <optgroup label="Commodities &amp; Metals">
@@ -512,7 +560,9 @@
         <button type="button" data-export="raw">Raw notifications CSV</button>
         <button type="button" data-export="signals">Signals CSV</button>
         <button type="button" data-export="channels">Channel report CSV</button>
+        <button type="button" data-export="candles">Candles CSV</button>
         <button id="backup" class="primary" type="button">Create local backup</button>
+        <button id="backup-download" type="button">Download DB (.sqlite3)</button>
       </div>
       <output id="backup-result"></output>
     </article>

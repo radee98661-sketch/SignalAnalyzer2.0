@@ -292,6 +292,15 @@ interface MarketDataProviders {
     ): Pair<String, String> {
         throw ProviderError("FYERS automated login is not implemented in this stub.", null, "auth_error")
     }
+
+    suspend fun exchangeFyersAuthCode(
+        appId: String,
+        secretId: String,
+        authCodeOrRedirectUrl: String,
+        config: Map<String, Any?> = emptyMap()
+    ): Pair<String, String> {
+        throw ProviderError("FYERS auth_code exchange is not implemented in this stub.", null, "auth_error")
+    }
 }
 
 class OkHttpMarketDataProviders(
@@ -1160,30 +1169,109 @@ class OkHttpMarketDataProviders(
             }
 
             // Step 5: Exchange auth_code + appIdHash for final daily access_token
-            val appIdHash = computeFyersAppIdHash(appId, secretId)
-            val (step5Payload, _) = postJsonStep(
-                client,
-                "$apiBase/api/v3/validate-authcode",
-                JSONObject().apply {
-                    put("grant_type", "authorization_code")
-                    put("appIdHash", appIdHash)
-                    put("code", authCode)
-                },
-                "validate-authcode"
-            )
-            val step5Status = step5Payload.optString("s", "").lowercase(Locale.US)
-            val step5Code = if (step5Payload.has("code")) step5Payload.optInt("code", 0) else 0
-            if (step5Status == "error" || step5Code < 0) {
-                val msg = ProviderErrorClassifier.sanitize(step5Payload.optString("message").ifBlank { "validate-authcode error $step5Code" })
-                throw ProviderError("FYERS validate-authcode failed ($step5Code): $msg", 401, "auth_error")
-            }
-            val dailyToken = step5Payload.optString("access_token", "")
-                .ifBlank { step5Payload.optJSONObject("data")?.optString("access_token", "").orEmpty() }
-            if (dailyToken.isBlank()) {
-                throw ProviderError("FYERS validate-authcode did not return access_token.", 401, "auth_error")
-            }
-            dailyToken to clock().toString()
+            exchangeFyersAuthCodeInternal(apiBase, appId, secretId, authCode)
         }
+    }
+
+    override suspend fun exchangeFyersAuthCode(
+        appId: String,
+        secretId: String,
+        authCodeOrRedirectUrl: String,
+        config: Map<String, Any?>
+    ): Pair<String, String> = withContext(Dispatchers.IO) {
+        val cleanAppId = appId.trim()
+        val cleanSecretId = secretId.trim()
+        if (cleanAppId.isBlank() || cleanSecretId.isBlank()) {
+            throw ProviderError("FYERS App ID and Secret ID are required to exchange auth_code.", null, "auth_error")
+        }
+        val authCode = parseFyersRedirectAuthCode(authCodeOrRedirectUrl)
+            ?: throw ProviderError("Missing or invalid FYERS auth_code / redirect URL.", null, "auth_error")
+        val apiBase = ((config["base_url"] as? String)?.ifBlank { null } ?: fyersBaseUrl).trimEnd('/')
+        exchangeFyersAuthCodeInternal(apiBase, cleanAppId, cleanSecretId, authCode)
+    }
+
+    private fun sanitizeFyersSecrets(text: String?, vararg secretsToScrub: String): String {
+        var result = ProviderErrorClassifier.sanitize(text)
+        for (s in secretsToScrub) {
+            if (s.isNotBlank()) {
+                result = result.replace(s, "REDACTED")
+            }
+        }
+        return result
+    }
+
+    private fun exchangeFyersAuthCodeInternal(
+        apiBase: String,
+        appId: String,
+        secretId: String,
+        authCode: String
+    ): Pair<String, String> {
+        val appIdHash = computeFyersAppIdHash(appId, secretId)
+        val bodyJson = JSONObject().apply {
+            put("grant_type", "authorization_code")
+            put("appIdHash", appIdHash)
+            put("code", authCode)
+        }
+        val req = Request.Builder()
+            .url("$apiBase/api/v3/validate-authcode")
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .header("User-Agent", "SignalAnalyzer/1.0")
+            .post(bodyJson.toString().toRequestBody(JSON_MEDIA))
+            .build()
+
+        val payload: JSONObject
+        try {
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val parsed = runCatching { JSONObject(raw) }.getOrNull()
+                    val fyersCode = parsed?.takeIf { it.has("code") }?.optInt("code", 0)
+                    val msg = parsed?.optString("message").orEmpty().ifBlank { raw }
+                    val safeMsg = sanitizeFyersSecrets(msg, secretId, authCode, appIdHash).ifBlank { "HTTP ${resp.code}" }
+                    val cat = when {
+                        resp.code == 429 || fyersCode == -429 -> "rate_limited"
+                        else -> ProviderErrorClassifier.classify(resp.code, msg, isAuthEndpoint = true)
+                    }
+                    throw ProviderError("FYERS validate-authcode HTTP ${resp.code}: $safeMsg", resp.code, cat)
+                }
+                payload = runCatching { JSONObject(raw) }.getOrElse {
+                    throw ProviderError("FYERS validate-authcode returned invalid JSON.", resp.code, "auth_error")
+                }
+            }
+        } catch (e: ProviderError) {
+            throw e
+        } catch (e: IOException) {
+            throw ProviderError(
+                "FYERS validate-authcode network error: ${sanitizeFyersSecrets(e.message, secretId, authCode, appIdHash)}",
+                null,
+                "network_error"
+            )
+        } catch (e: Exception) {
+            throw ProviderError(
+                "FYERS validate-authcode failed: ${sanitizeFyersSecrets(e.message, secretId, authCode, appIdHash)}",
+                null,
+                ProviderErrorClassifier.classify(null, e.message, isAuthEndpoint = true)
+            )
+        }
+
+        val status = payload.optString("s", "").lowercase(Locale.US)
+        val code = if (payload.has("code")) payload.optInt("code", 0) else 0
+        if (status == "error" || code < 0) {
+            val msg = sanitizeFyersSecrets(
+                payload.optString("message").ifBlank { "validate-authcode error $code" },
+                secretId,
+                authCode,
+                appIdHash
+            )
+            throw ProviderError("FYERS validate-authcode failed ($code): $msg", 401, "auth_error")
+        }
+        val dailyToken = payload.optString("access_token", "")
+            .ifBlank { payload.optJSONObject("data")?.optString("access_token", "").orEmpty() }
+        if (dailyToken.isBlank()) {
+            throw ProviderError("FYERS validate-authcode did not return access_token.", 401, "auth_error")
+        }
+        return dailyToken to clock().toString()
     }
 
     companion object {
@@ -1280,6 +1368,29 @@ class OkHttpMarketDataProviders(
             return digest.joinToString("") { "%02x".format(Locale.US, it) }
         }
 
+        fun buildFyersAuthUrl(
+            appId: String,
+            redirectUri: String,
+            baseUrl: String = "https://api-t1.fyers.in",
+            state: String = "signal_analyzer"
+        ): String {
+            val cleanAppId = appId.trim()
+            val cleanRedirect = redirectUri.trim()
+            if (cleanAppId.isBlank() || cleanRedirect.isBlank()) {
+                throw ProviderError("FYERS App ID and Redirect URL are required.", null, "auth_error")
+            }
+            val base = baseUrl.trim().ifBlank { "https://api-t1.fyers.in" }.trimEnd('/')
+            val httpUrl = "$base/api/v3/generate-authcode".toHttpUrlOrNull()
+                ?: throw ProviderError("Invalid FYERS base URL.", null, "provider_error")
+            return httpUrl.newBuilder()
+                .addQueryParameter("client_id", cleanAppId)
+                .addQueryParameter("redirect_uri", cleanRedirect)
+                .addQueryParameter("response_type", "code")
+                .addQueryParameter("state", state)
+                .build()
+                .toString()
+        }
+
         fun extractAuthCodeFromUrl(url: String?): String? {
             if (url.isNullOrBlank()) return null
             val parsed = url.trim().toHttpUrlOrNull()
@@ -1293,6 +1404,19 @@ class OkHttpMarketDataProviders(
                     it
                 }
             }?.takeIf { it.isNotBlank() }
+        }
+
+        fun parseFyersRedirectAuthCode(authCodeOrRedirectUrl: String?): String? {
+            val trimmed = authCodeOrRedirectUrl?.trim().orEmpty()
+            if (trimmed.isEmpty()) return null
+            extractAuthCodeFromUrl(trimmed)?.let { return it }
+            val lower = trimmed.lowercase(Locale.US)
+            if (lower.startsWith("http://") || lower.startsWith("https://") ||
+                "auth_code=" in lower || "?" in trimmed || "&" in trimmed
+            ) {
+                return null
+            }
+            return trimmed
         }
 
         val BINANCE_DEFAULT_ENDPOINTS = listOf(

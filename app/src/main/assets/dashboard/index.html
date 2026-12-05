@@ -284,12 +284,19 @@
         <button class="primary">Save FYERS credentials</button>
       </form>
       <div class="actions">
+        <button id="fyers-open-login" type="button">Login via FYERS</button>
         <button id="fyers-generate-token" type="button">Generate Daily Token</button>
         <button id="fyers-test" type="button">Test Primary</button>
         <button id="fyers-generate-backup-token" type="button">Generate Backup Token</button>
         <button id="fyers-test-backup" type="button">Test Backup</button>
         <button id="fyers-clear-backup" type="button" class="btn-danger">Clear Backup</button>
         <button id="fyers-master-refresh" type="button">Refresh FYERS Symbol Master</button>
+      </div>
+      <div class="form-grid" style="margin-top:10px">
+        <label>Redirect URL or auth_code (paste after browser login)
+          <input id="fyers-auth-code-input" placeholder="https://127.0.0.1/?s=ok&amp;code=200&amp;auth_code=...">
+        </label>
+        <button id="fyers-exchange-code" type="button">Exchange Auth Code</button>
       </div>
       <output id="fyers-result"></output>
     </article>
@@ -338,6 +345,9 @@
               <option value="entry_hit">Entry Hit</option>
               <option value="target_hit">TP Hit (Target Hit)</option>
               <option value="stop_loss_hit">SL Hit (Stop Loss Hit)</option>
+              <option value="missed_entry_hit">Near Entry (TP/SL)</option>
+              <option value="missed_entry_tp">Near Entry → TP</option>
+              <option value="missed_entry_sl">Near Entry → SL</option>
               <option value="entry_not_hit">No Entry (Closed)</option>
               <option value="ambiguous">Ambiguous</option>
             </select>
@@ -424,12 +434,96 @@
     <article>
       <div class="toolbar">
         <div>
+          <h2>Channel groups &amp; grouped P&amp;L comparison</h2>
+          <p class="muted">Organize channels into custom groups (many-to-many, zero duplicate signals) to compare net P&amp;L, profit factor, average return, max drawdown, and verified coverage.</p>
+        </div>
+        <div class="actions">
+          <button type="button" class="primary" id="new-channel-group-btn">+ New Group</button>
+          <button type="button" id="refresh-group-analytics">Refresh Groups</button>
+        </div>
+      </div>
+
+      <div id="channel-group-editor" class="cg-editor" style="display:none">
+        <div class="toolbar" style="margin-bottom:8px">
+          <strong id="cg-editor-title">Create Channel Group</strong>
+          <span class="muted" style="font-size:11px">Removing a channel or deleting a group never deletes historical signals.</span>
+        </div>
+        <div class="form-grid" style="margin-bottom:10px">
+          <label>Group name *<input id="cg-name" type="text" placeholder="e.g. Top Nifty VIPs"></label>
+          <label>Description<input id="cg-description" type="text" placeholder="Optional notes about this group"></label>
+          <label>Add custom channel name
+            <div style="display:flex;gap:6px">
+              <input id="cg-custom-channel" type="text" placeholder="Exact Telegram channel title" style="flex:1">
+              <button type="button" id="cg-add-custom-btn">Add</button>
+            </div>
+          </label>
+        </div>
+        <div id="cg-category-pills" class="cg-cat-pills" role="tablist" aria-label="Filter channels by category"></div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+          <div style="display:flex;align-items:center;gap:8px;flex:1;min-width:220px">
+            <input id="cg-channel-search" type="search" placeholder="Search channel names..." style="max-width:300px;width:100%">
+            <span id="cg-selected-count" class="muted" style="font-size:12px">0 selected</span>
+            <span id="cg-visible-count" class="muted" style="font-size:12px"></span>
+          </div>
+          <div class="actions">
+            <button type="button" id="cg-select-visible-btn">Select visible</button>
+            <button type="button" id="cg-clear-visible-btn">Clear visible</button>
+            <button type="button" id="cg-clear-members-btn">Clear all</button>
+          </div>
+        </div>
+        <div id="cg-channel-checklist" class="cg-checklist"></div>
+        <div class="actions" style="margin-top:10px;justify-content:space-between">
+          <div class="actions">
+            <button type="button" class="primary" id="cg-save-btn">Save Group</button>
+            <button type="button" id="cg-cancel-btn">Cancel</button>
+          </div>
+          <button type="button" class="btn-danger" id="cg-delete-btn" style="display:none">Delete Group</button>
+        </div>
+        <output id="cg-editor-msg"></output>
+      </div>
+
+      <div class="signal-filters" style="margin-bottom:10px">
+        <label>Group<select id="group-analytics-group"><option value="">All groups (compare)</option></select></label>
+        <label>Category<select id="group-analytics-category"><option value="">All categories</option></select></label>
+        <label>Verification
+          <select id="group-analytics-status">
+            <option value="">All statuses</option>
+            <option value="verified">Verified only</option>
+            <option value="decided">Decided (TP/SL)</option>
+            <option value="target_hit">Target hit</option>
+            <option value="stop_loss_hit">SL hit</option>
+            <option value="entry_hit">Entry hit</option>
+            <option value="pending">Pending</option>
+          </select>
+        </label>
+        <label>From date<input id="group-analytics-date-from" type="date"></label>
+        <label>To date<input id="group-analytics-date-to" type="date"></label>
+        <label>P&amp;L Basis
+          <select id="group-analytics-pnl-basis">
+            <option value="tp1" selected>TP1 (Default)</option>
+            <option value="tp2">TP2</option>
+            <option value="tp3">TP3</option>
+            <option value="highest_tp">Highest TP</option>
+          </select>
+        </label>
+        <button type="button" id="clear-group-analytics-filters">Clear filters</button>
+      </div>
+      <div id="group-analytics-table" class="table-wrap analytics-table-wrap"></div>
+    </article>
+
+    <div id="analytics-kpi-strip" class="analytics-kpi-strip"></div>
+
+    <article>
+      <div class="toolbar">
+        <div>
           <h2>Channel analytics &amp; filter-driven P&amp;L</h2>
-          <p class="muted">Compare channels by TP1, TP2, TP3, All-TP, TP→SL, and SL hits across categories, date ranges, and P&amp;L basis.</p>
+          <p class="muted">Compare channels by TP1, TP2, TP3, All-TP, TP→SL, and SL hits across groups, categories, date ranges, and P&amp;L basis. Click column headers to sort.</p>
         </div>
         <button class="primary" id="refresh-analytics">Refresh</button>
       </div>
       <div class="signal-filters" style="margin-bottom:10px">
+        <label>Search channel<input id="analytics-search" type="search" placeholder="Filter by channel name..."></label>
+        <label>Group<select id="analytics-group"><option value="">All groups</option></select></label>
         <label>Category<select id="analytics-category"><option value="">All categories</option></select></label>
         <label>Channel<select id="analytics-channel"><option value="">All channels</option></select></label>
         <label>From date<input id="analytics-date-from" type="date"></label>
@@ -444,7 +538,7 @@
         </label>
         <button type="button" id="clear-analytics-filters">Clear filters</button>
       </div>
-      <div id="analytics-table" class="table-wrap"></div>
+      <div id="analytics-table" class="table-wrap analytics-table-wrap"></div>
     </article>
   </section>
 

@@ -8,6 +8,8 @@ import com.example.data.repository.EnrichedSignal
 import com.example.data.repository.SignalEditPayload
 import com.example.data.repository.SignalRepository
 import com.example.domain.model.AppEvent
+import com.example.domain.model.ChannelGroupAnalyticsRow
+import com.example.domain.model.ChannelGroupSummary
 import com.example.domain.model.DefaultSlCategoryRule
 import com.example.domain.model.SourceNotificationRow
 import com.example.domain.parser.DefaultRulesEngine
@@ -34,6 +36,7 @@ import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
+import io.ktor.server.routing.patch
 import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.route
@@ -421,7 +424,8 @@ class LanDashboardServer(
                 notificationFilter = qp["notification_filter"] ?: "all",
                 dateFrom = qp["date_from"].orEmpty(),
                 dateTo = qp["date_to"].orEmpty(),
-                tpFilter = qp["tp_filter"].orEmpty()
+                tpFilter = qp["tp_filter"].orEmpty(),
+                groupId = qp["group_id"]?.toLongOrNull()
             )
             val basis = qp["pnl_basis"].orEmpty().ifBlank { "tp1" }
             call.respondJson(JSONArray(rows.map { enrichedSignalToJson(it, basis) }))
@@ -438,7 +442,8 @@ class LanDashboardServer(
                 notificationFilter = qp["notification_filter"] ?: "primary",
                 dateFrom = qp["date_from"].orEmpty(),
                 dateTo = qp["date_to"].orEmpty(),
-                tpFilter = qp["tp_filter"].orEmpty()
+                tpFilter = qp["tp_filter"].orEmpty(),
+                groupId = qp["group_id"]?.toLongOrNull()
             )
             val basis = qp["pnl_basis"].orEmpty().ifBlank { "tp1" }
             val sum = repository.computeFilteredPnlSummary(rows, basis)
@@ -463,9 +468,11 @@ class LanDashboardServer(
         suspend fun handleFilters(call: ApplicationCall) {
             if (!call.requireAuth()) return
             val (cats, chans) = repository.getFilters(call.request.queryParameters["category"].orEmpty())
+            val groups = repository.listChannelGroups()
             call.respondJson(JSONObject().apply {
                 put("categories", JSONArray(cats))
                 put("channels", JSONArray(chans))
+                put("groups", JSONArray(groups.map { channelGroupToJson(it) }))
             })
         }
         get("/filters") { handleFilters(call) }
@@ -1124,6 +1131,42 @@ class LanDashboardServer(
             }
         }
 
+        get("/fyers/login-url") {
+            if (!call.requireAuth()) return@get
+            val slot = call.request.queryParameters["slot"]?.trim().orEmpty().ifBlank { "primary" }
+            try {
+                val (url, redirectUri) = repository.getFyersLoginUrl(slot)
+                call.respondJson(JSONObject().apply {
+                    put("ok", true)
+                    put("slot", slot)
+                    put("url", url)
+                    put("redirect_uri", redirectUri)
+                })
+            } catch (e: ProviderError) {
+                call.respondJsonError(HttpStatusCode.BadRequest, e.message ?: "FYERS App ID and Redirect URL are required.")
+            }
+        }
+
+        post("/fyers/exchange-authcode") {
+            if (!call.requireAuth()) return@post
+            val body = call.readJsonBody() ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid JSON body.")
+            val slot = body.optString("slot", "primary").trim()
+            val authCode = body.optString("auth_code", "")
+                .ifBlank { body.optString("redirect_url", "") }
+                .ifBlank { body.optString("code", "") }
+            try {
+                val (usedSlot, generatedAt) = repository.exchangeFyersAuthCode(authCode, slot)
+                call.respondJson(JSONObject().apply {
+                    put("ok", true)
+                    put("status", "token_generated")
+                    put("slot", usedSlot)
+                    put("generated_at", generatedAt)
+                })
+            } catch (e: ProviderError) {
+                call.respondJsonError(HttpStatusCode.BadGateway, e.message ?: "FYERS auth_code exchange failed")
+            }
+        }
+
         post("/fyers/token") {
             if (!call.requireAuth()) return@post
             val body = call.readJsonBody() ?: JSONObject()
@@ -1233,7 +1276,9 @@ class LanDashboardServer(
                 channel = qp["channel"].orEmpty(),
                 dateFrom = qp["date_from"].orEmpty(),
                 dateTo = qp["date_to"].orEmpty(),
-                pnlBasis = qp["pnl_basis"].orEmpty().ifBlank { "tp1" }
+                pnlBasis = qp["pnl_basis"].orEmpty().ifBlank { "tp1" },
+                groupId = qp["group_id"]?.toLongOrNull(),
+                verificationStatus = qp["verification_status"] ?: qp["status"].orEmpty()
             )
             call.respondJson(JSONArray(rows.map { r ->
                 JSONObject().apply {
@@ -1258,8 +1303,161 @@ class LanDashboardServer(
                     put("today_pnl_inr", r.todayPnlInr)
                     put("today_pnl_usd", r.todayPnlUsd)
                     put("pnl_basis", r.pnlBasis)
+                    put("categories", JSONArray(r.categories))
+                    put("groups", JSONArray(r.groups))
                 }
             }))
+        }
+
+        // ==================== Channel Groups & Grouped P&L ====================
+
+        get("/channel-groups") {
+            if (!call.requireAuth()) return@get
+            val groups = repository.listChannelGroups()
+            val availableItems = repository.getAvailableChannelItems()
+            call.respondJson(JSONObject().apply {
+                put("groups", JSONArray(groups.map { channelGroupToJson(it) }))
+                put("available_channels", JSONArray(availableItems.map { it.channel }))
+                put("available_channel_items", JSONArray(availableItems.map { item ->
+                    JSONObject().apply {
+                        put("channel", item.channel)
+                        put("categories", JSONArray(item.categories))
+                        put("signal_count", item.signalCount)
+                    }
+                }))
+            })
+        }
+
+        post("/channel-groups") {
+            if (!call.requireAuth()) return@post
+            val body = call.readJsonBody() ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid JSON body.")
+            val name = body.optString("name", "")
+            val description = body.optString("description", "")
+            val channels = parseStringListFlexible(body.opt("channels"))
+            try {
+                val created = repository.createChannelGroup(name, description, channels)
+                call.respondJson(channelGroupToJson(created), HttpStatusCode.Created)
+            } catch (e: IllegalArgumentException) {
+                call.respondJsonError(HttpStatusCode.BadRequest, e.message ?: "Invalid channel group.")
+            } catch (e: Exception) {
+                call.respondJsonError(HttpStatusCode.InternalServerError, e.message ?: "Failed to create channel group.")
+            }
+        }
+
+        post("/channel-groups/bulk-assign") {
+            if (!call.requireAuth()) return@post
+            val body = call.readJsonBody() ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid JSON body.")
+            val channels = parseStringListFlexible(body.opt("channels"))
+            val groupArr = body.optJSONArray("group_ids")
+            val groupIds = if (groupArr != null) {
+                (0 until groupArr.length()).mapNotNull { groupArr.optLong(it, -1L).takeIf { id -> id > 0L } }
+            } else emptyList()
+            if (channels.isEmpty() || groupIds.isEmpty()) {
+                return@post call.respondJsonError(HttpStatusCode.BadRequest, "channels and group_ids are required.")
+            }
+            val updated = repository.assignChannelsToGroups(channels, groupIds)
+            call.respondJson(JSONObject().put("updated_groups", updated).put("groups", JSONArray(repository.listChannelGroups().map { channelGroupToJson(it) })))
+        }
+
+        suspend fun handleUpdateGroup(call: ApplicationCall) {
+            if (!call.requireAuth()) return
+            val id = call.parameters["id"]?.toLongOrNull()
+                ?: return call.respondJsonError(HttpStatusCode.BadRequest, "Invalid group id.")
+            val body = call.readJsonBody() ?: return call.respondJsonError(HttpStatusCode.BadRequest, "Invalid JSON body.")
+            val name = body.optString("name", "")
+            val desc = if (body.has("description")) body.optString("description", "") else null
+            try {
+                val updated = repository.renameChannelGroup(id, name, desc)
+                call.respondJson(channelGroupToJson(updated))
+            } catch (e: NoSuchElementException) {
+                call.respondJsonError(HttpStatusCode.NotFound, e.message ?: "Channel group not found.")
+            } catch (e: IllegalArgumentException) {
+                call.respondJsonError(HttpStatusCode.BadRequest, e.message ?: "Invalid channel group.")
+            }
+        }
+        put("/channel-groups/{id}") { handleUpdateGroup(call) }
+        patch("/channel-groups/{id}") { handleUpdateGroup(call) }
+
+        delete("/channel-groups/{id}") {
+            if (!call.requireAuth()) return@delete
+            val id = call.parameters["id"]?.toLongOrNull()
+                ?: return@delete call.respondJsonError(HttpStatusCode.BadRequest, "Invalid group id.")
+            val deleted = repository.deleteChannelGroup(id)
+            if (!deleted) {
+                return@delete call.respondJsonError(HttpStatusCode.NotFound, "Channel group not found.")
+            }
+            call.respondJson(JSONObject().put("deleted", true).put("id", id))
+        }
+
+        put("/channel-groups/{id}/members") {
+            if (!call.requireAuth()) return@put
+            val id = call.parameters["id"]?.toLongOrNull()
+                ?: return@put call.respondJsonError(HttpStatusCode.BadRequest, "Invalid group id.")
+            val body = call.readJsonBody() ?: return@put call.respondJsonError(HttpStatusCode.BadRequest, "Invalid JSON body.")
+            val channels = parseStringListFlexible(body.opt("channels"))
+            try {
+                val updated = repository.setGroupChannels(id, channels)
+                call.respondJson(channelGroupToJson(updated))
+            } catch (e: NoSuchElementException) {
+                call.respondJsonError(HttpStatusCode.NotFound, e.message ?: "Channel group not found.")
+            }
+        }
+
+        post("/channel-groups/{id}/members") {
+            if (!call.requireAuth()) return@post
+            val id = call.parameters["id"]?.toLongOrNull()
+                ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid group id.")
+            val body = call.readJsonBody() ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid JSON body.")
+            val channels = (parseStringListFlexible(body.opt("channels")) + listOfNotNull(body.optNullableString("channel"))).distinct()
+            if (channels.isEmpty()) {
+                return@post call.respondJsonError(HttpStatusCode.BadRequest, "At least one channel is required.")
+            }
+            try {
+                val updated = repository.addChannelsToGroup(id, channels)
+                call.respondJson(channelGroupToJson(updated))
+            } catch (e: NoSuchElementException) {
+                call.respondJsonError(HttpStatusCode.NotFound, e.message ?: "Channel group not found.")
+            }
+        }
+
+        suspend fun handleRemoveGroupMembers(call: ApplicationCall) {
+            if (!call.requireAuth()) return
+            val id = call.parameters["id"]?.toLongOrNull()
+                ?: return call.respondJsonError(HttpStatusCode.BadRequest, "Invalid group id.")
+            val qCh = call.request.queryParameters["channel"]?.takeIf { it.isNotBlank() }
+            val body = runCatching { call.receiveText() }.getOrNull()?.takeIf { it.isNotBlank() }?.let { runCatching { JSONObject(it) }.getOrNull() }
+            val channels = (parseStringListFlexible(body?.opt("channels")) +
+                listOfNotNull(body?.optNullableString("channel"), qCh)).distinct()
+            if (channels.isEmpty()) {
+                return call.respondJsonError(HttpStatusCode.BadRequest, "Specify channel(s) to remove.")
+            }
+            try {
+                val updated = repository.removeChannelsFromGroup(id, channels)
+                call.respondJson(channelGroupToJson(updated))
+            } catch (e: NoSuchElementException) {
+                call.respondJsonError(HttpStatusCode.NotFound, e.message ?: "Channel group not found.")
+            }
+        }
+        delete("/channel-groups/{id}/members") { handleRemoveGroupMembers(call) }
+        post("/channel-groups/{id}/members/remove") { handleRemoveGroupMembers(call) }
+
+        get("/analytics/channel-groups") {
+            if (!call.requireAuth()) return@get
+            val qp = call.request.queryParameters
+            val groupId = qp["group_id"]?.toLongOrNull()
+            val basis = qp["pnl_basis"].orEmpty().ifBlank { "tp1" }
+            val rows = repository.getChannelGroupAnalytics(
+                groupId = groupId,
+                category = qp["category"].orEmpty(),
+                dateFrom = qp["date_from"].orEmpty(),
+                dateTo = qp["date_to"].orEmpty(),
+                verificationStatus = qp["verification_status"] ?: qp["status"].orEmpty(),
+                pnlBasis = basis
+            )
+            call.respondJson(JSONObject().apply {
+                put("pnl_basis", basis)
+                put("groups", JSONArray(rows.map { channelGroupAnalyticsToJson(it) }))
+            })
         }
 
         get("/api-health") {
@@ -1649,6 +1847,12 @@ class LanDashboardServer(
             put("highest_tp_pnl_amount", s.highestTpPnlAmount)
             put("sl_pnl_amount", s.slPnlAmount)
             put("tp_levels", JSONArray(JsonUtils.tpLevelsToJson(s.tpLevels)))
+            put("closest_entry_price", r.closestEntryPrice ?: JSONObject.NULL)
+            put("closest_entry_time", r.closestEntryTime ?: JSONObject.NULL)
+            put("closest_entry_gap", r.closestEntryGap ?: JSONObject.NULL)
+            put("closest_entry_pct", s.closestEntryPct ?: JSONObject.NULL)
+            put("missed_tp_level", r.missedTpLevel ?: JSONObject.NULL)
+            put("missed_outcome_time", r.missedOutcomeTime ?: JSONObject.NULL)
             put("monitoring_phase", s.monitoringPhase)
             put("age_minutes", s.ageMinutes)
             put("is_auto_scheduled", s.isAutoScheduled)
@@ -1702,6 +1906,63 @@ class LanDashboardServer(
         put("status", ev.status)
         put("detail", ev.detail ?: JSONObject.NULL)
         put("timestamp", ev.timestamp)
+    }
+
+    private fun parseStringListFlexible(raw: Any?): List<String> = when (raw) {
+        is JSONArray -> (0 until raw.length()).mapNotNull { raw.opt(it)?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        is String -> raw.split(",").mapNotNull { it.trim().takeIf { s -> s.isNotEmpty() } }
+        else -> emptyList()
+    }
+
+    private fun channelGroupToJson(g: ChannelGroupSummary): JSONObject = JSONObject().apply {
+        put("id", g.id)
+        put("name", g.name)
+        put("description", g.description)
+        put("member_count", g.memberCount)
+        put("channels", JSONArray(g.channels))
+        put("created_at", g.createdAt)
+        put("updated_at", g.updatedAt)
+    }
+
+    private fun channelGroupAnalyticsToJson(r: ChannelGroupAnalyticsRow): JSONObject = JSONObject().apply {
+        put("group_id", r.groupId)
+        put("group_name", r.groupName)
+        put("description", r.description)
+        put("member_count", r.memberCount)
+        put("active_member_channels", r.activeMemberChannels)
+        put("channels", JSONArray(r.channels))
+        put("signal_count", r.signalCount)
+        put("parsed_count", r.parsedCount)
+        put("verified_count", r.verifiedCount)
+        put("verified_coverage_pct", r.verifiedCoveragePct)
+        put("trade_count", r.tradeCount)
+        put("decided_trades", r.decidedTrades)
+        put("tp1_hits", r.tp1Hits)
+        put("tp2_hits", r.tp2Hits)
+        put("tp3_hits", r.tp3Hits)
+        put("all_tp_hits", r.allTpHits)
+        put("tp_then_sl_hits", r.tpThenSlHits)
+        put("sl_only_hits", r.slOnlyHits)
+        put("pending_count", r.pendingCount)
+        put("win_rate", r.winRate)
+        put("pnl_inr", r.pnlInr)
+        put("pnl_usd", r.pnlUsd)
+        put("today_pnl_inr", r.todayPnlInr)
+        put("today_pnl_usd", r.todayPnlUsd)
+        put("gross_profit_inr", r.grossProfitInr)
+        put("gross_loss_inr", r.grossLossInr)
+        put("gross_profit_usd", r.grossProfitUsd)
+        put("gross_loss_usd", r.grossLossUsd)
+        put("profit_factor_inr", r.profitFactorInr ?: JSONObject.NULL)
+        put("profit_factor_usd", r.profitFactorUsd ?: JSONObject.NULL)
+        put("avg_return_inr", r.avgReturnInr)
+        put("avg_return_usd", r.avgReturnUsd)
+        put("max_drawdown_inr", r.maxDrawdownInr)
+        put("max_drawdown_usd", r.maxDrawdownUsd)
+        put("today_total", r.todayTotal)
+        put("today_tp", r.todayTp)
+        put("today_sl", r.todaySl)
+        put("pnl_basis", r.pnlBasis)
     }
 
     private fun parseDoubleListFlexible(raw: Any?): List<Double> = when (raw) {

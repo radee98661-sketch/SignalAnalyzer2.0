@@ -97,7 +97,7 @@ function connectWebSocket() {
         return;
       }
       // Coalesce data events and preserve which signal IDs / cache keys changed
-      if (['signal.changed', 'sync.completed', 'schedule.changed', 'market.cache.changed'].includes(msg.type)) {
+      if (['signal.changed', 'sync.completed', 'schedule.changed', 'market.cache.changed', 'channel_group.changed'].includes(msg.type)) {
         pendingWsBatch.types.add(msg.type);
         if (msg.entity_id != null && !isNaN(Number(msg.entity_id))) {
           pendingWsBatch.signalIds.add(Number(msg.entity_id));
@@ -197,7 +197,10 @@ function bars(d) {
 
 let sf = { category: '', channel: '', status: '', tp_filter: '', pnl_basis: 'tp1', date_from: '', date_to: '', notification_filter: 'primary' };
 let signalSearchQuery = '';
-let af = { category: '', channel: '', date_from: '', date_to: '', pnl_basis: 'tp1' };
+let af = { group_id: '', category: '', channel: '', date_from: '', date_to: '', pnl_basis: 'tp1' };
+let gf = { group_id: '', category: '', verification_status: '', date_from: '', date_to: '', pnl_basis: 'tp1' };
+let cgState = { editingId: null, groups: [], availableChannels: [], channelItems: [], activeCategory: '', selectedChannels: new Set(), visibleChannels: [] };
+let analyticsTableState = { rows: [], basisLbl: 'TP1', search: '', sortBy: 'total', sortDir: 'desc' };
 let selectedSignals = new Set();
 let expandedSignals = new Set();
 let chartCache = new Map();
@@ -319,7 +322,16 @@ function updateBatchBar() {
   }
 }
 
-function statusBadge(status, isManualNeeded, isAutoScheduled, closedBySlAfterTp = false, maxTpHit = 0, monitoringPhase = '', parsingStatus = '') {
+function fmtNearCompact(r) {
+  if (!r || r.closest_entry_gap == null) return '';
+  const pts = fmtCompactPrice(Number(r.closest_entry_gap));
+  const pct = r.closest_entry_pct != null
+    ? Number(r.closest_entry_pct).toFixed(2)
+    : (r.entry_price ? ((Number(r.closest_entry_gap) / Number(r.entry_price)) * 100).toFixed(2) : '');
+  return pct ? `Δ${pts} / ${pct}%` : `Δ${pts}`;
+}
+
+function statusBadge(status, isManualNeeded, isAutoScheduled, closedBySlAfterTp = false, maxTpHit = 0, monitoringPhase = '', parsingStatus = '', signalRow = null) {
   if (parsingStatus === 'waiting_setup') {
     return '<span class="pill badge-orange">Waiting for Setup</span>';
   }
@@ -344,10 +356,23 @@ function statusBadge(status, isManualNeeded, isAutoScheduled, closedBySlAfterTp 
   if ((status === 'pending' || status === 'awaiting_market_data') && monitoringPhase === 'manual_required') {
     return `<span class="pill badge-orange">Manual Verify</span>`;
   }
+  const nearDelta = fmtNearCompact(signalRow);
+  if (status === 'missed_entry_tp') {
+    const tpTag = signalRow?.missed_tp_level ? `TP${signalRow.missed_tp_level}` : 'TP';
+    const lbl = nearDelta ? `Near ${nearDelta} → ${tpTag}` : `Near Entry → ${tpTag}`;
+    return `<span class="pill badge-orange">${esc(lbl)}</span>`;
+  }
+  if (status === 'missed_entry_sl') {
+    const lbl = nearDelta ? `Near ${nearDelta} → SL` : 'Near Entry → SL';
+    return `<span class="pill badge-orange">${esc(lbl)}</span>`;
+  }
+  if (status === 'entry_not_hit') {
+    const lbl = nearDelta ? `No Entry (${nearDelta})` : 'No Entry (Closed)';
+    return `<span class="pill badge-muted">${esc(lbl)}</span>`;
+  }
   const map = {
     target_hit: ['TP Hit', 'badge-green'],
     stop_loss_hit: ['SL Hit', 'badge-red'],
-    entry_not_hit: ['No Entry (Closed)', 'badge-muted'],
     entry_hit: ['Entry Hit', 'badge-blue'],
     ambiguous: ['Ambiguous', 'badge-orange'],
     awaiting_market_data: ['Awaiting Data', 'badge-orange'],
@@ -756,8 +781,23 @@ class CandlestickChartController {
       const isTp = ev.type === 'tp_hit';
       const isSlAfterTp = ev.type === 'sl_after_tp';
       const isSl = ev.type === 'sl_hit' || ev.type === 'ambiguous';
-      const shortLbl = ev.type === 'entry_hit' ? (ev.leg ? `E${ev.leg}` : 'ENTRY') : isTp ? String(ev.label || 'TP').split(' ')[0] : isSlAfterTp ? 'SL*' : isSl ? 'SL' : ev.label;
-      const col = isTp ? '#62d6a5' : isSlAfterTp ? '#f59e0b' : isSl ? '#ff7285' : '#60a5fa';
+      const isNearMiss = ev.type === 'near_entry' || ev.type === 'missed_tp_hit' || ev.type === 'missed_sl_hit';
+      const shortLbl = ev.type === 'entry_hit'
+        ? (ev.leg ? `E${ev.leg}` : 'ENTRY')
+        : ev.type === 'near_entry'
+          ? 'NEAR'
+          : ev.type === 'missed_tp_hit'
+            ? '~TP'
+            : ev.type === 'missed_sl_hit'
+              ? '~SL'
+              : isTp
+                ? String(ev.label || 'TP').split(' ')[0]
+                : isSlAfterTp
+                  ? 'SL*'
+                  : isSl
+                    ? 'SL'
+                    : ev.label;
+      const col = isTp ? '#62d6a5' : (isSlAfterTp || isNearMiss) ? '#f59e0b' : isSl ? '#ff7285' : '#60a5fa';
       addMarker(idx, shortLbl, col, ev.price ?? this.candles[idx].close, `${ev.label} @ ${ev.price ?? ''} (${fmtDateTime(ev.candle_time)})`);
     }
   }
@@ -1222,7 +1262,8 @@ function computeCardSignature(r, pnlBasis) {
     r.trades_count || 0, r.max_tp_hit || 0, r.all_targets_hit ? 1 : 0, r.closed_by_sl_after_tp ? 1 : 0,
     r.monitoring_phase || '', r.age_minutes ?? '', r.is_manual_needed ? 1 : 0, r.is_auto_scheduled ? 1 : 0,
     r.is_historical ? 1 : 0, r.next_scheduled_at || '', r.status_reason || '',
-    r.channel || '', r.category || '', r.notification_time || '', r.reference_signal_time || '', r.reference_entry_price ?? '', r.message || '',
+    r.channel || '', r.category || '', r.notification_time || '', r.reference_signal_time || '', r.reference_entry_price ?? '',
+    r.closest_entry_price ?? '', r.closest_entry_gap ?? '', r.closest_entry_pct ?? '', r.missed_tp_level ?? '', r.message || '',
     pnlBasis || 'tp1', legsSig, evSig, tpSig
   ].join('|');
 }
@@ -1233,6 +1274,13 @@ function buildCardHeaderInnerHtml(r, isExpanded, isChecked) {
   const isEdited = isEditedSignal(r);
   const needsReview = r.parsing_status === 'needs_review';
   const optionMeta = (r.strike_price || r.option_type) ? ` ${r.strike_price || ''} ${r.option_type || ''}` : '';
+  const showNearLine = ['entry_not_hit', 'missed_entry_tp', 'missed_entry_sl'].includes(r.verification_status) && r.closest_entry_price != null;
+  const nearPct = r.closest_entry_pct != null
+    ? ` (${Number(r.closest_entry_pct).toFixed(2)}%)`
+    : (r.entry_price && r.closest_entry_gap != null ? ` (${((Number(r.closest_entry_gap) / Number(r.entry_price)) * 100).toFixed(2)}%)` : '');
+  const nearHtml = showNearLine
+    ? `<div class="near-entry-line">Closest Candle: ${esc(fmtCompactPrice(r.closest_entry_price))} (&Delta;${esc(fmtCompactPrice(r.closest_entry_gap))} pts${esc(nearPct)} from Entry ${esc(fmtCompactPrice(r.entry_price))}) &bull; 0 P&amp;L</div>`
+    : '';
   return `
       <label class="card-check" onclick="event.stopPropagation()">
         <input class="signal-select" data-id="${r.id}" type="checkbox" ${isChecked ? 'checked' : ''}>
@@ -1251,12 +1299,13 @@ function buildCardHeaderInnerHtml(r, isExpanded, isChecked) {
         </div>
         ${buildSignalLadderHtml(r)}
         ${levelPnlStripHtml(r, sf.pnl_basis)}
+        ${nearHtml}
       </div>
       <div class="card-right-badges">
         ${pnlBadge(r.basis_pnl_amount ?? r.pnl_amount, r.pnl_currency, r.trades_count)}
         ${phaseBadge(r.monitoring_phase)}
         ${needsReview ? `<button type="button" class="quick-fix-chip" data-quick-fix="${r.id}">Quick Fix &#x270E;</button>` : ''}
-        ${statusBadge(r.verification_status, r.is_manual_needed, r.is_auto_scheduled, r.closed_by_sl_after_tp, r.max_tp_hit, r.monitoring_phase, r.parsing_status)}
+        ${statusBadge(r.verification_status, r.is_manual_needed, r.is_auto_scheduled, r.closed_by_sl_after_tp, r.max_tp_hit, r.monitoring_phase, r.parsing_status, r)}
         <span class="chevron">${isExpanded ? '▲' : '▼'}</span>
       </div>`;
 }
@@ -1265,11 +1314,14 @@ function buildCardStatusHtml(r) {
   const refStrip = r.reference_signal_time
     ? `<div class="muted" style="margin-top:4px;color:#f59e0b"><b>REF → FULL:</b> Teaser ${esc(fmtShortTime(r.reference_signal_time))}${r.reference_entry_price != null ? ` @ ${esc(r.reference_entry_price)}` : ''} &rarr; Full ${esc(fmtShortTime(r.notification_time))}</div>`
     : '';
-  const isWarn = r.is_manual_needed || r.parsing_status === 'waiting_setup';
+  const nearStrip = r.closest_entry_price != null
+    ? `<div style="margin-top:4px;color:#ffbb66"><b>Near Entry (No Fill):</b> Closest candle ${esc(fmtCompactPrice(r.closest_entry_price))}${r.closest_entry_gap != null ? ` (&Delta;${esc(fmtCompactPrice(r.closest_entry_gap))} pts${r.entry_price ? ` / ${((Number(r.closest_entry_gap) / Number(r.entry_price)) * 100).toFixed(2)}%` : ''} from Entry ${esc(fmtCompactPrice(r.entry_price))})` : ''}${r.closest_entry_time ? ` at ${esc(fmtShortTime(r.closest_entry_time))}` : ''} &bull; Not counted in P&amp;L</div>`
+    : '';
+  const isWarn = r.is_manual_needed || r.parsing_status === 'waiting_setup' || r.verification_status === 'missed_entry_tp' || r.verification_status === 'missed_entry_sl';
   return `
       <div class="status-banner ${isWarn ? 'banner-warn' : 'banner-info'}">
         <b>Status &amp; Schedule:</b> ${esc(r.status_reason)}
-        ${refStrip}
+        ${refStrip}${nearStrip}
         ${r.next_scheduled_at ? `<div class="muted" style="margin-top:4px">Next automatic candle fetch: <b>${esc(fmtDateTime(r.next_scheduled_at))}</b></div>` : ''}
       </div>`;
 }
@@ -2053,7 +2105,7 @@ async function overview() {
       const id = s.id;
       const entry = s.entry_price != null ? s.entry_price : (s.entry_mode || '—');
       const sentIso = s.notification_time || s.received_at || '';
-      return `<tr><td><b>${esc(fmtIstTime(sentIso))}</b></td><td>#${esc(id)}</td><td>${esc(s.channel || '—')}</td><td>${esc(s.category || '—')}</td><td><b>${esc(s.symbol || '—')}</b></td><td>${esc(s.direction || '—')}</td><td>${esc(entry)}</td><td>${statusBadge(s.verification_status, s.is_manual_needed, s.is_auto_scheduled, s.closed_by_sl_after_tp, s.max_tp_hit, s.monitoring_phase)}</td><td><button type="button" class="ch-btn" data-ov-goto="${id}">Open</button> <button type="button" class="ch-btn" data-ov-rev="${id}">Review</button></td></tr>`;
+      return `<tr><td><b>${esc(fmtIstTime(sentIso))}</b></td><td>#${esc(id)}</td><td>${esc(s.channel || '—')}</td><td>${esc(s.category || '—')}</td><td><b>${esc(s.symbol || '—')}</b></td><td>${esc(s.direction || '—')}</td><td>${esc(entry)}</td><td>${statusBadge(s.verification_status, s.is_manual_needed, s.is_auto_scheduled, s.closed_by_sl_after_tp, s.max_tp_hit, s.monitoring_phase, s.parsing_status, s)}</td><td><button type="button" class="ch-btn" data-ov-goto="${id}">Open</button> <button type="button" class="ch-btn" data-ov-rev="${id}">Review</button></td></tr>`;
     }).join('')}</tbody></table>`;
     recentHost.querySelectorAll('[data-ov-goto]').forEach(b => b.onclick = () => openSignalInManagement(+b.dataset.ovGoto));
     recentHost.querySelectorAll('[data-ov-rev]').forEach(b => b.onclick = () => reviewParse(+b.dataset.ovRev));
@@ -2792,8 +2844,357 @@ async function loadApiHealth() {
   }
 }
 
+function fmtProfitFactor(pf, grossProfit) {
+  if (pf != null && !isNaN(Number(pf))) return Number(pf).toFixed(2);
+  return Number(grossProfit || 0) > 0 ? '∞' : '—';
+}
+
+function fmtOptMoneyHtml(val, currency, hasCurrencyActivity) {
+  const num = Number(val || 0);
+  if (!hasCurrencyActivity && num === 0) return '<span class="val-dim">—</span>';
+  const cls = num > 0 ? 'val-pos' : num < 0 ? 'val-neg' : 'val-dim';
+  return `<span class="${cls}">${esc(fmtPnl(num, currency))}</span>`;
+}
+
+function winRatePillHtml(winRate, decidedCount) {
+  if (!decidedCount) return '<span class="win-pill w-none">—</span>';
+  const w = Number(winRate || 0);
+  const cls = w >= 60 ? 'w-hi' : w >= 45 ? 'w-mid' : 'w-low';
+  return `<span class="win-pill ${cls}">${esc(w)}%</span>`;
+}
+
+function buildCgMergedItems() {
+  const map = new Map();
+  for (const item of (cgState.channelItems || [])) {
+    if (!item?.channel) continue;
+    map.set(item.channel.toLowerCase(), {
+      channel: item.channel,
+      categories: Array.isArray(item.categories) ? item.categories : [],
+      signal_count: Number(item.signal_count || 0),
+    });
+  }
+  for (const ch of [...(cgState.availableChannels || []), ...cgState.selectedChannels]) {
+    const key = String(ch || '').trim().toLowerCase();
+    if (!key || map.has(key)) continue;
+    map.set(key, { channel: ch, categories: [], signal_count: 0 });
+  }
+  return [...map.values()].sort((a, b) => a.channel.localeCompare(b.channel));
+}
+
+function renderCgCategoryPills(allItems) {
+  const host = $('#cg-category-pills');
+  if (!host) return;
+  const counts = new Map();
+  for (const it of allItems) {
+    const cats = it.categories.length ? it.categories : ['Uncategorized'];
+    for (const c of cats) counts.set(c, (counts.get(c) || 0) + 1);
+  }
+  const preferredOrder = ['Index Options', 'Stock Options', 'MCX', 'Forex', 'Crypto'];
+  const orderedCats = [
+    ...preferredOrder.filter(c => counts.has(c)),
+    ...[...counts.keys()].filter(c => !preferredOrder.includes(c)).sort(),
+  ];
+  const active = cgState.activeCategory || '';
+  const selCnt = [...cgState.selectedChannels].length;
+  host.innerHTML = [
+    `<button type="button" class="cg-cat-pill ${active === '' ? 'active' : ''}" data-cg-cat="">All <span>${allItems.length}</span></button>`,
+    ...orderedCats.map(c => `<button type="button" class="cg-cat-pill ${active === c ? 'active' : ''}" data-cg-cat="${esc(c)}">${esc(c)} <span>${counts.get(c)}</span></button>`),
+    `<button type="button" class="cg-cat-pill ${active === '__SELECTED__' ? 'active' : ''}" data-cg-cat="__SELECTED__">Selected Only <span>${selCnt}</span></button>`,
+  ].join('');
+  host.querySelectorAll('.cg-cat-pill').forEach(btn => {
+    btn.onclick = () => {
+      cgState.activeCategory = btn.dataset.cgCat || '';
+      renderCgChecklist();
+    };
+  });
+}
+
+function renderCgChecklist() {
+  const host = $('#cg-channel-checklist');
+  if (!host) return;
+  const allItems = buildCgMergedItems();
+  renderCgCategoryPills(allItems);
+
+  const q = ($('#cg-channel-search')?.value || '').trim().toLowerCase();
+  const activeCat = cgState.activeCategory || '';
+  const selectedLower = new Set([...cgState.selectedChannels].map(s => s.toLowerCase()));
+
+  const visible = allItems.filter(it => {
+    if (activeCat === '__SELECTED__' && !selectedLower.has(it.channel.toLowerCase())) return false;
+    if (activeCat && activeCat !== '__SELECTED__') {
+      const cats = it.categories.length ? it.categories : ['Uncategorized'];
+      if (!cats.some(c => c.toLowerCase() === activeCat.toLowerCase())) return false;
+    }
+    if (q && !it.channel.toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  cgState.visibleChannels = visible.map(v => v.channel);
+  if ($('#cg-selected-count')) $('#cg-selected-count').textContent = `${cgState.selectedChannels.size} selected`;
+  if ($('#cg-visible-count')) $('#cg-visible-count').textContent = `(${visible.length} showing)`;
+
+  if (!visible.length) {
+    host.innerHTML = '<p class="muted" style="margin:6px">No channels match the current category and search filters.</p>';
+    return;
+  }
+  host.innerHTML = visible.map(it => {
+    const ch = it.channel;
+    const isChecked = selectedLower.has(ch.toLowerCase());
+    const metaParts = [];
+    if (it.categories.length) metaParts.push(it.categories.join(', '));
+    if (it.signal_count > 0) metaParts.push(`${it.signal_count} sig`);
+    return `<label class="cg-check-item ${isChecked ? 'is-checked' : ''}">
+      <input type="checkbox" class="cg-ch-box" data-channel="${esc(ch)}" ${isChecked ? 'checked' : ''}>
+      <span class="cg-item-body">
+        <span class="cg-item-name">${esc(ch)}</span>
+        ${metaParts.length ? `<span class="cg-item-meta">${esc(metaParts.join(' • '))}</span>` : ''}
+      </span>
+    </label>`;
+  }).join('');
+  host.querySelectorAll('.cg-ch-box').forEach(box => {
+    box.onchange = () => {
+      const ch = box.dataset.channel;
+      if (!ch) return;
+      if (box.checked) cgState.selectedChannels.add(ch);
+      else {
+        for (const s of [...cgState.selectedChannels]) {
+          if (s.toLowerCase() === ch.toLowerCase()) cgState.selectedChannels.delete(s);
+        }
+      }
+      box.closest('.cg-check-item')?.classList.toggle('is-checked', box.checked);
+      if ($('#cg-selected-count')) $('#cg-selected-count').textContent = `${cgState.selectedChannels.size} selected`;
+      renderCgCategoryPills(allItems);
+    };
+  });
+}
+
+function openChannelGroupEditor(group = null) {
+  const ed = $('#channel-group-editor');
+  if (!ed) return;
+  cgState.editingId = group ? group.id : null;
+  cgState.activeCategory = '';
+  cgState.selectedChannels = new Set(group && Array.isArray(group.channels) ? group.channels : []);
+  if ($('#cg-editor-title')) $('#cg-editor-title').textContent = group ? `Edit Group: ${group.name}` : 'Create Channel Group';
+  if ($('#cg-name')) $('#cg-name').value = group ? group.name : '';
+  if ($('#cg-description')) $('#cg-description').value = group ? (group.description || '') : '';
+  if ($('#cg-channel-search')) $('#cg-channel-search').value = '';
+  if ($('#cg-custom-channel')) $('#cg-custom-channel').value = '';
+  if ($('#cg-editor-msg')) $('#cg-editor-msg').textContent = '';
+  if ($('#cg-delete-btn')) $('#cg-delete-btn').style.display = group ? '' : 'none';
+  ed.style.display = '';
+  renderCgChecklist();
+}
+
+function closeChannelGroupEditor() {
+  const ed = $('#channel-group-editor');
+  if (ed) ed.style.display = 'none';
+  cgState.editingId = null;
+}
+
+async function loadChannelGroupsAndAnalytics(preloadedFilters = null) {
+  const [filters, grpRes] = await Promise.all([
+    preloadedFilters ? Promise.resolve(preloadedFilters) : api('/api/v1/signals/filters'),
+    api('/api/v1/channel-groups'),
+  ]);
+  const groups = grpRes.groups || [];
+  cgState.groups = groups;
+  cgState.availableChannels = grpRes.available_channels || filters.channels || [];
+  cgState.channelItems = grpRes.available_channel_items || [];
+  if ($('#channel-group-editor')?.style.display !== 'none') renderCgChecklist();
+
+  const gCatSel = $('#group-analytics-category');
+  if (gCatSel) {
+    gCatSel.innerHTML = '<option value="">All categories</option>' + (filters.categories || []).map(c => `<option>${esc(c)}</option>`).join('');
+    gCatSel.value = gf.category;
+  }
+  const grpOpts = '<option value="">All groups (compare)</option>' + groups.map(g => `<option value="${esc(g.id)}">${esc(g.name)} (${esc(g.member_count)})</option>`).join('');
+  if ($('#group-analytics-group')) {
+    $('#group-analytics-group').innerHTML = grpOpts;
+    $('#group-analytics-group').value = gf.group_id;
+  }
+  if ($('#analytics-group')) {
+    $('#analytics-group').innerHTML = '<option value="">All groups</option>' + groups.map(g => `<option value="${esc(g.id)}">${esc(g.name)} (${esc(g.member_count)})</option>`).join('');
+    $('#analytics-group').value = af.group_id;
+  }
+  if ($('#group-analytics-status')) $('#group-analytics-status').value = gf.verification_status;
+  if ($('#group-analytics-date-from')) $('#group-analytics-date-from').value = gf.date_from;
+  if ($('#group-analytics-date-to')) $('#group-analytics-date-to').value = gf.date_to;
+  if ($('#group-analytics-pnl-basis')) $('#group-analytics-pnl-basis').value = gf.pnl_basis;
+
+  const q = new URLSearchParams(gf);
+  [...q].forEach(([k, v]) => !v && q.delete(k));
+  const data = await api('/api/v1/analytics/channel-groups' + (q.size ? '?' + q : ''));
+  const rows = data.groups || [];
+  const host = $('#group-analytics-table');
+  if (!host) return;
+  if (!rows.length) {
+    host.innerHTML = '<p class="muted" style="padding:14px">No channel groups yet. Click "+ New Group" to bundle related channels for grouped P&amp;L comparison.</p>';
+    return;
+  }
+  const basisLbl = { tp1: 'TP1', tp2: 'TP2', tp3: 'TP3', highest_tp: 'Best TP' }[gf.pnl_basis] || 'TP1';
+  host.innerHTML = `<table><thead><tr>
+    <th>Group</th><th class="num">Members</th><th class="num">Signals</th><th class="num">Trades</th><th class="num">Verified</th><th class="num">Win %</th>
+    <th class="num">${esc(basisLbl)} INR</th><th class="num">${esc(basisLbl)} USD</th><th class="num">PF (INR / USD)</th><th class="num">Avg Return</th><th class="num">Max Drawdown</th><th class="num">TP1+ / SL</th><th>Actions</th>
+  </tr></thead><tbody>${rows.map(r => {
+    const hasInr = Number(r.pnl_inr || 0) !== 0 || Number(r.gross_profit_inr || 0) > 0 || Number(r.gross_loss_inr || 0) > 0;
+    const hasUsd = Number(r.pnl_usd || 0) !== 0 || Number(r.gross_profit_usd || 0) > 0 || Number(r.gross_loss_usd || 0) > 0;
+    const pfStr = `${fmtProfitFactor(r.profit_factor_inr, r.gross_profit_inr)} / ${fmtProfitFactor(r.profit_factor_usd, r.gross_profit_usd)}`;
+    const avgInr = hasInr ? fmtPnl(r.avg_return_inr, 'INR') : '—';
+    const avgUsd = hasUsd ? fmtPnl(r.avg_return_usd, 'USD') : '—';
+    const ddInr = Number(r.max_drawdown_inr || 0) > 0 ? fmtPnl(-r.max_drawdown_inr, 'INR') : '—';
+    const ddUsd = Number(r.max_drawdown_usd || 0) > 0 ? fmtPnl(-r.max_drawdown_usd, 'USD') : '—';
+    const pills = (r.channels || []).slice(0, 4).map(c => `<span class="cg-pill">${esc(c)}</span>`).join('')
+      + ((r.channels || []).length > 4 ? `<span class="cg-pill">+${r.channels.length - 4}</span>` : '');
+    return `<tr>
+      <td><strong>${esc(r.group_name)}</strong>${r.description ? `<div class="muted" style="font-size:11px">${esc(r.description)}</div>` : ''}<div class="cg-member-pills">${pills || '<span class="muted" style="font-size:11px">No channels</span>'}</div></td>
+      <td class="num">${esc(r.member_count)} <span class="val-dim">(${esc(r.active_member_channels)})</span></td>
+      <td class="num">${esc(r.signal_count)}</td>
+      <td class="num">${esc(r.trade_count)} <span class="val-dim">(${esc(r.decided_trades)})</span></td>
+      <td class="num">${esc(r.verified_count)}/${esc(r.signal_count)} <span class="val-dim">(${esc(r.verified_coverage_pct)}%)</span></td>
+      <td class="num">${winRatePillHtml(r.win_rate, r.decided_trades)}</td>
+      <td class="num">${fmtOptMoneyHtml(r.pnl_inr, 'INR', hasInr)}</td>
+      <td class="num">${fmtOptMoneyHtml(r.pnl_usd, 'USD', hasUsd)}</td>
+      <td class="num">${esc(pfStr)}</td>
+      <td class="num"><span class="val-dim">${esc(avgInr)} / ${esc(avgUsd)}</span></td>
+      <td class="num"><span class="${(ddInr !== '—' || ddUsd !== '—') ? 'val-neg' : 'val-dim'}">${esc(ddInr)} / ${esc(ddUsd)}</span></td>
+      <td class="num">${esc(r.tp1_hits)} / ${esc(r.sl_only_hits)}</td>
+      <td class="actions">
+        <button type="button" class="cg-focus-btn" data-id="${esc(r.group_id)}">Filter</button>
+        <button type="button" class="cg-edit-btn" data-id="${esc(r.group_id)}">Edit</button>
+        <button type="button" class="btn-danger cg-del-btn" data-id="${esc(r.group_id)}">Delete</button>
+      </td>
+    </tr>`;
+  }).join('')}</tbody></table>`;
+
+  host.querySelectorAll('.cg-focus-btn').forEach(b => {
+    b.onclick = () => {
+      af.group_id = b.dataset.id || '';
+      loadAnalytics();
+    };
+  });
+  host.querySelectorAll('.cg-edit-btn').forEach(b => {
+    b.onclick = () => {
+      const grp = cgState.groups.find(g => String(g.id) === String(b.dataset.id));
+      if (grp) openChannelGroupEditor(grp);
+    };
+  });
+  host.querySelectorAll('.cg-del-btn').forEach(b => {
+    b.onclick = async () => {
+      await api(`/api/v1/channel-groups/${encodeURIComponent(b.dataset.id)}`, { method: 'DELETE' });
+      if (String(gf.group_id) === String(b.dataset.id)) gf.group_id = '';
+      if (String(af.group_id) === String(b.dataset.id)) af.group_id = '';
+      if (String(cgState.editingId) === String(b.dataset.id)) closeChannelGroupEditor();
+      await loadAnalytics();
+    };
+  });
+}
+
+function renderAnalyticsTableAndKpis() {
+  const basisLbl = analyticsTableState.basisLbl || 'TP1';
+  const q = (analyticsTableState.search || '').trim().toLowerCase();
+  const filtered = (analyticsTableState.rows || []).filter(r => !q || String(r.channel || '').toLowerCase().includes(q));
+
+  const totSignals = filtered.reduce((s, r) => s + Number(r.total || 0), 0);
+  const totTargets = filtered.reduce((s, r) => s + Number(r.targets || 0), 0);
+  const totStops = filtered.reduce((s, r) => s + Number(r.stops || 0), 0);
+  const totDecided = totTargets + totStops;
+  const ovWin = totDecided > 0 ? ((totTargets / totDecided) * 100).toFixed(1) : null;
+  const totInr = filtered.reduce((s, r) => s + Number(r.pnl_inr || 0), 0);
+  const totUsd = filtered.reduce((s, r) => s + Number(r.pnl_usd || 0), 0);
+
+  const kpiHost = $('#analytics-kpi-strip');
+  if (kpiHost) {
+    kpiHost.innerHTML = `
+      <div class="akpi-card"><div class="akpi-lbl">Filtered Channels</div><div class="akpi-val">${esc(filtered.length)}</div></div>
+      <div class="akpi-card"><div class="akpi-lbl">Signals (${esc(totDecided)} decided)</div><div class="akpi-val">${esc(totSignals)}</div></div>
+      <div class="akpi-card"><div class="akpi-lbl">Overall Win Rate</div><div class="akpi-val ${ovWin != null && Number(ovWin) >= 50 ? 'green-txt' : ''}">${ovWin != null ? esc(ovWin) + '%' : '—'}</div></div>
+      <div class="akpi-card"><div class="akpi-lbl">Net ${esc(basisLbl)} INR</div><div class="akpi-val ${totInr > 0 ? 'green-txt' : totInr < 0 ? 'red' : ''}">${totInr !== 0 ? esc(fmtPnl(totInr, 'INR')) : '—'}</div></div>
+      <div class="akpi-card"><div class="akpi-lbl">Net ${esc(basisLbl)} USD</div><div class="akpi-val ${totUsd > 0 ? 'green-txt' : totUsd < 0 ? 'red' : ''}">${totUsd !== 0 ? esc(fmtPnl(totUsd, 'USD')) : '—'}</div></div>`;
+  }
+
+  const host = $('#analytics-table');
+  if (!host) return;
+  if (!filtered.length) {
+    host.innerHTML = '<p class="muted" style="padding:14px">No channel analytics match the active filters.</p>';
+    return;
+  }
+
+  const sortKey = analyticsTableState.sortBy || 'total';
+  const dirMult = analyticsTableState.sortDir === 'asc' ? 1 : -1;
+  const sorted = [...filtered].sort((a, b) => {
+    const valOf = (x) => {
+      switch (sortKey) {
+        case 'channel': return String(x.channel || '').toLowerCase();
+        case 'win_rate': return Number(x.win_rate || 0);
+        case 'tp1_hits': return Number(x.tp1_hits ?? x.targets ?? 0);
+        case 'stops': return Number(x.stops || 0);
+        case 'pnl_inr': return Number(x.pnl_inr || 0);
+        case 'pnl_usd': return Number(x.pnl_usd || 0);
+        case 'today': return Number(x.today_tp || 0) - Number(x.today_sl || 0);
+        default: return Number(x.total || 0);
+      }
+    };
+    const va = valOf(a), vb = valOf(b);
+    if (va < vb) return -1 * dirMult;
+    if (va > vb) return 1 * dirMult;
+    return String(a.channel || '').localeCompare(String(b.channel || ''));
+  });
+
+  const thSort = (key, label, isNum = true) => {
+    const active = sortKey === key;
+    const arrow = active ? (analyticsTableState.sortDir === 'asc' ? ' ▲' : ' ▼') : '';
+    return `<th class="${isNum ? 'num ' : ''}sortable ${active ? 'sort-active' : ''}" data-sort="${esc(key)}">${esc(label)}${arrow}</th>`;
+  };
+
+  host.innerHTML = `<table><thead><tr>
+    ${thSort('channel', 'Channel', false)}${thSort('total', 'Total')}${thSort('win_rate', 'Win %')}
+    ${thSort('tp1_hits', 'TP1+')}<th class="num">TP2+</th><th class="num">TP3+</th><th class="num">All TPs</th><th class="num">TP→SL</th>
+    ${thSort('stops', 'SL Only')}${thSort('pnl_inr', `${basisLbl} INR`)}${thSort('pnl_usd', `${basisLbl} USD`)}${thSort('today', 'Today TP/SL')}
+  </tr></thead><tbody>${sorted.map(r => {
+    const cats = Array.isArray(r.categories) ? r.categories : [];
+    const grps = Array.isArray(r.groups) ? r.groups : [];
+    const hasInr = Number(r.pnl_inr || 0) !== 0 || Number(r.today_pnl_inr || 0) !== 0 || cats.some(c => ['Index Options', 'Stock Options', 'MCX'].includes(c));
+    const hasUsd = Number(r.pnl_usd || 0) !== 0 || Number(r.today_pnl_usd || 0) !== 0 || cats.some(c => ['Forex', 'Crypto'].includes(c));
+    const decided = Number(r.targets || 0) + Number(r.stops || 0);
+    const catTags = cats.map(c => `<span class="ch-cat-tag">${esc(c)}</span>`).join('');
+    const grpTags = grps.slice(0, 2).map(g => `<span class="ch-grp-tag">${esc(g)}</span>`).join('')
+      + (grps.length > 2 ? `<span class="ch-grp-tag">+${grps.length - 2}</span>` : '');
+    const todayTp = Number(r.today_tp || 0), todaySl = Number(r.today_sl || 0);
+    const todayCell = (todayTp || todaySl) ? `<span class="val-pos">${todayTp}</span> / <span class="val-neg">${todaySl}</span>` : '<span class="val-dim">0 / 0</span>';
+    return `<tr>
+      <td><div class="ch-cell-title">${esc(r.channel)}</div>${(catTags || grpTags) ? `<div class="ch-cell-tags">${catTags}${grpTags}</div>` : ''}</td>
+      <td class="num">${esc(r.total)}</td>
+      <td class="num">${winRatePillHtml(r.win_rate, decided)}</td>
+      <td class="num">${esc(r.tp1_hits ?? r.targets ?? 0)}</td>
+      <td class="num">${esc(r.tp2_hits ?? 0)}</td>
+      <td class="num">${esc(r.tp3_hits ?? 0)}</td>
+      <td class="num">${esc(r.all_tp_hits ?? 0)}</td>
+      <td class="num">${esc(r.tp_then_sl_hits ?? 0)}</td>
+      <td class="num">${Number(r.stops || 0) > 0 ? `<span class="val-neg">${esc(r.stops)}</span>` : '<span class="val-dim">0</span>'}</td>
+      <td class="num">${fmtOptMoneyHtml(r.pnl_inr, 'INR', hasInr)}</td>
+      <td class="num">${fmtOptMoneyHtml(r.pnl_usd, 'USD', hasUsd)}</td>
+      <td class="num">${todayCell}</td>
+    </tr>`;
+  }).join('')}</tbody></table>`;
+
+  host.querySelectorAll('th.sortable').forEach(th => {
+    th.onclick = () => {
+      const k = th.dataset.sort;
+      if (!k) return;
+      if (analyticsTableState.sortBy === k) {
+        analyticsTableState.sortDir = analyticsTableState.sortDir === 'desc' ? 'asc' : 'desc';
+      } else {
+        analyticsTableState.sortBy = k;
+        analyticsTableState.sortDir = k === 'channel' ? 'asc' : 'desc';
+      }
+      renderAnalyticsTableAndKpis();
+    };
+  });
+}
+
 async function loadAnalytics() {
   const filters = await api('/api/v1/signals/filters' + (af.category ? '?category=' + encodeURIComponent(af.category) : ''));
+  await loadChannelGroupsAndAnalytics(af.category ? null : filters);
   const catSel = $('#analytics-category');
   const chanSel = $('#analytics-channel');
   if (catSel) {
@@ -2804,6 +3205,7 @@ async function loadAnalytics() {
     chanSel.innerHTML = '<option value="">All channels</option>' + filters.channels.map(c => `<option>${esc(c)}</option>`).join('');
     chanSel.value = af.channel;
   }
+  if ($('#analytics-group')) $('#analytics-group').value = af.group_id;
   if ($('#analytics-date-from')) $('#analytics-date-from').value = af.date_from;
   if ($('#analytics-date-to')) $('#analytics-date-to').value = af.date_to;
   if ($('#analytics-pnl-basis')) $('#analytics-pnl-basis').value = af.pnl_basis;
@@ -2812,21 +3214,10 @@ async function loadAnalytics() {
   [...q].forEach(([k, v]) => !v && q.delete(k));
   const data = await api('/api/v1/analytics/channels' + (q.size ? '?' + q : ''));
   const basisLbl = { tp1: 'TP1', tp2: 'TP2', tp3: 'TP3', highest_tp: 'Best TP' }[af.pnl_basis] || 'TP1';
-  const formatted = data.map(r => ({
-    Channel: r.channel,
-    Total: r.total,
-    'Win %': `${r.win_rate ?? 0}%`,
-    'TP1+': r.tp1_hits ?? r.targets ?? 0,
-    'TP2+': r.tp2_hits ?? 0,
-    'TP3+': r.tp3_hits ?? 0,
-    'All TPs': r.all_tp_hits ?? 0,
-    'TP→SL': r.tp_then_sl_hits ?? 0,
-    'SL Only': r.stops || 0,
-    [`${basisLbl} INR`]: fmtPnl(r.pnl_inr, 'INR'),
-    [`${basisLbl} USD`]: fmtPnl(r.pnl_usd, 'USD'),
-    'Today TP/SL': `${r.today_tp || 0}/${r.today_sl || 0}`,
-  }));
-  $('#analytics-table').innerHTML = table(formatted, ['Channel', 'Total', 'Win %', 'TP1+', 'TP2+', 'TP3+', 'All TPs', 'TP→SL', 'SL Only', `${basisLbl} INR`, `${basisLbl} USD`, 'Today TP/SL']);
+  analyticsTableState.rows = Array.isArray(data) ? data : [];
+  analyticsTableState.basisLbl = basisLbl;
+  analyticsTableState.search = $('#analytics-search')?.value || '';
+  renderAnalyticsTableAndKpis();
 }
 
 let bgHealthWindowMins = 360;
@@ -3096,13 +3487,74 @@ if ($('#signal-date-to')) $('#signal-date-to').onchange = e => { sf.date_to = e.
 $('#notification-type-filter').onchange = e => { sf.notification_filter = e.target.value; loadSignals(); };
 $('#clear-signal-filters').onclick = resetAllSignalFilters;
 
+if ($('#new-channel-group-btn')) $('#new-channel-group-btn').onclick = () => openChannelGroupEditor(null);
+if ($('#refresh-group-analytics')) $('#refresh-group-analytics').onclick = () => busy($('#refresh-group-analytics'), 'Refreshing...', loadChannelGroupsAndAnalytics);
+if ($('#group-analytics-group')) $('#group-analytics-group').onchange = e => { gf.group_id = e.target.value; loadChannelGroupsAndAnalytics(); };
+if ($('#group-analytics-category')) $('#group-analytics-category').onchange = e => { gf.category = e.target.value; loadChannelGroupsAndAnalytics(); };
+if ($('#group-analytics-status')) $('#group-analytics-status').onchange = e => { gf.verification_status = e.target.value; loadChannelGroupsAndAnalytics(); };
+if ($('#group-analytics-date-from')) $('#group-analytics-date-from').onchange = e => { gf.date_from = e.target.value; loadChannelGroupsAndAnalytics(); };
+if ($('#group-analytics-date-to')) $('#group-analytics-date-to').onchange = e => { gf.date_to = e.target.value; loadChannelGroupsAndAnalytics(); };
+if ($('#group-analytics-pnl-basis')) $('#group-analytics-pnl-basis').onchange = e => { gf.pnl_basis = e.target.value; loadChannelGroupsAndAnalytics(); };
+if ($('#clear-group-analytics-filters')) $('#clear-group-analytics-filters').onclick = () => { gf = { group_id: '', category: '', verification_status: '', date_from: '', date_to: '', pnl_basis: 'tp1' }; loadChannelGroupsAndAnalytics(); };
+if ($('#cg-channel-search')) $('#cg-channel-search').oninput = () => renderCgChecklist();
+if ($('#cg-add-custom-btn')) $('#cg-add-custom-btn').onclick = () => {
+  const ch = ($('#cg-custom-channel')?.value || '').trim();
+  if (!ch) return;
+  cgState.selectedChannels.add(ch);
+  if (!cgState.availableChannels.includes(ch)) cgState.availableChannels.push(ch);
+  if ($('#cg-custom-channel')) $('#cg-custom-channel').value = '';
+  renderCgChecklist();
+};
+if ($('#cg-select-visible-btn')) $('#cg-select-visible-btn').onclick = () => {
+  (cgState.visibleChannels || []).forEach(ch => cgState.selectedChannels.add(ch));
+  renderCgChecklist();
+};
+if ($('#cg-clear-visible-btn')) $('#cg-clear-visible-btn').onclick = () => {
+  const visLower = new Set((cgState.visibleChannels || []).map(c => c.toLowerCase()));
+  for (const s of [...cgState.selectedChannels]) {
+    if (visLower.has(s.toLowerCase())) cgState.selectedChannels.delete(s);
+  }
+  renderCgChecklist();
+};
+if ($('#cg-clear-members-btn')) $('#cg-clear-members-btn').onclick = () => { cgState.selectedChannels.clear(); renderCgChecklist(); };
+if ($('#cg-cancel-btn')) $('#cg-cancel-btn').onclick = closeChannelGroupEditor;
+if ($('#cg-save-btn')) $('#cg-save-btn').onclick = () => busy($('#cg-save-btn'), 'Saving...', async () => {
+  const msg = $('#cg-editor-msg');
+  const name = ($('#cg-name')?.value || '').trim();
+  const description = ($('#cg-description')?.value || '').trim();
+  const channels = [...cgState.selectedChannels];
+  if (!name) { if (msg) msg.textContent = 'Group name is required.'; return; }
+  try {
+    if (cgState.editingId != null) {
+      await api(`/api/v1/channel-groups/${encodeURIComponent(cgState.editingId)}`, { method: 'PUT', body: JSON.stringify({ name, description }) });
+      await api(`/api/v1/channel-groups/${encodeURIComponent(cgState.editingId)}/members`, { method: 'PUT', body: JSON.stringify({ channels }) });
+    } else {
+      await api('/api/v1/channel-groups', { method: 'POST', body: JSON.stringify({ name, description, channels }) });
+    }
+    closeChannelGroupEditor();
+    await loadAnalytics();
+  } catch (e) {
+    if (msg) msg.textContent = e.message || 'Failed to save channel group.';
+  }
+});
+if ($('#cg-delete-btn')) $('#cg-delete-btn').onclick = () => busy($('#cg-delete-btn'), 'Deleting...', async () => {
+  if (cgState.editingId == null) return;
+  await api(`/api/v1/channel-groups/${encodeURIComponent(cgState.editingId)}`, { method: 'DELETE' });
+  if (String(gf.group_id) === String(cgState.editingId)) gf.group_id = '';
+  if (String(af.group_id) === String(cgState.editingId)) af.group_id = '';
+  closeChannelGroupEditor();
+  await loadAnalytics();
+});
+
 if ($('#refresh-analytics')) $('#refresh-analytics').onclick = () => busy($('#refresh-analytics'), 'Refreshing...', loadAnalytics);
+if ($('#analytics-search')) $('#analytics-search').oninput = e => { analyticsTableState.search = e.target.value || ''; renderAnalyticsTableAndKpis(); };
+if ($('#analytics-group')) $('#analytics-group').onchange = e => { af.group_id = e.target.value; loadAnalytics(); };
 if ($('#analytics-category')) $('#analytics-category').onchange = e => { af.category = e.target.value; af.channel = ''; loadAnalytics(); };
 if ($('#analytics-channel')) $('#analytics-channel').onchange = e => { af.channel = e.target.value; loadAnalytics(); };
 if ($('#analytics-date-from')) $('#analytics-date-from').onchange = e => { af.date_from = e.target.value; loadAnalytics(); };
 if ($('#analytics-date-to')) $('#analytics-date-to').onchange = e => { af.date_to = e.target.value; loadAnalytics(); };
 if ($('#analytics-pnl-basis')) $('#analytics-pnl-basis').onchange = e => { af.pnl_basis = e.target.value; loadAnalytics(); };
-if ($('#clear-analytics-filters')) $('#clear-analytics-filters').onclick = () => { af = { category: '', channel: '', date_from: '', date_to: '', pnl_basis: 'tp1' }; loadAnalytics(); };
+if ($('#clear-analytics-filters')) $('#clear-analytics-filters').onclick = () => { af = { group_id: '', category: '', channel: '', date_from: '', date_to: '', pnl_basis: 'tp1' }; if ($('#analytics-search')) $('#analytics-search').value = ''; loadAnalytics(); };
 if ($('#refresh-api-health')) $('#refresh-api-health').onclick = () => busy($('#refresh-api-health'), 'Refreshing...', loadApiHealth);
 
 $('#refresh-notifications').onclick = () => busy($('#refresh-notifications'), 'Refreshing...', notificationLog);
@@ -3207,6 +3659,24 @@ if ($('#fyers-routing-select')) $('#fyers-routing-select').onchange = async () =
     $('#fyers-result').textContent = `Routing updated: ${$('#fyers-routing-select').value}`;
   } catch (e) { $('#fyers-result').textContent = e.message; }
 };
+if ($('#fyers-open-login')) $('#fyers-open-login').onclick = async () => {
+  try {
+    const r = await api('/api/v1/fyers/login-url?slot=primary');
+    window.open(r.url, '_blank', 'noopener');
+    $('#fyers-result').textContent = 'Opened FYERS login in new tab. Copy the redirected URL (containing auth_code=) and paste it below to exchange for a daily token.';
+  } catch (e) { $('#fyers-result').textContent = e.message; }
+};
+if ($('#fyers-exchange-code')) $('#fyers-exchange-code').onclick = () => busy($('#fyers-exchange-code'), 'Exchanging...', async () => {
+  const val = ($('#fyers-auth-code-input')?.value || '').trim();
+  if (!val) { $('#fyers-result').textContent = 'Paste the redirected URL or auth_code first.'; return; }
+  try {
+    const res = await api('/api/v1/fyers/exchange-authcode', { method: 'POST', body: JSON.stringify({ slot: 'primary', auth_code: val }) });
+    if ($('#fyers-auth-code-input')) $('#fyers-auth-code-input').value = '';
+    $('#fyers-result').textContent = JSON.stringify(res);
+    await integrations();
+    loadApiHealth();
+  } catch (e) { $('#fyers-result').textContent = e.message; }
+});
 if ($('#fyers-generate-token')) $('#fyers-generate-token').onclick = () => busy($('#fyers-generate-token'), 'Generating...', async () => {
   try { $('#fyers-result').textContent = JSON.stringify(await api('/api/v1/fyers/token', { method: 'POST', body: JSON.stringify({ slot: 'primary' }) })); await integrations(); loadApiHealth(); } catch (e) { $('#fyers-result').textContent = e.message; }
 });

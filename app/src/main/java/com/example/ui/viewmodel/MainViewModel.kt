@@ -12,6 +12,9 @@ import com.example.data.repository.SignalChartData
 import com.example.data.repository.SignalEditPayload
 import com.example.data.repository.SignalRepository
 import com.example.domain.model.ApiHealthSummary
+import com.example.domain.model.ChannelDirectoryItem
+import com.example.domain.model.ChannelGroupAnalyticsRow
+import com.example.domain.model.ChannelGroupSummary
 import com.example.domain.model.DefaultSlCategoryRule
 import com.example.domain.model.FilteredChannelAnalyticsRow
 import com.example.domain.model.FilteredPnlSummary
@@ -51,8 +54,10 @@ data class SignalFilterState(
 )
 
 data class AnalyticsFilterState(
+    val groupId: Long? = null,
     val category: String = "",
     val channel: String = "",
+    val verificationStatus: String = "",
     val datePreset: String = "all",
     val dateFrom: String = "",
     val dateTo: String = "",
@@ -120,6 +125,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _filteredAnalytics = MutableStateFlow<List<FilteredChannelAnalyticsRow>>(emptyList())
     val filteredAnalytics: StateFlow<List<FilteredChannelAnalyticsRow>> = _filteredAnalytics.asStateFlow()
 
+    private val _channelGroups = MutableStateFlow<List<ChannelGroupSummary>>(emptyList())
+    val channelGroups: StateFlow<List<ChannelGroupSummary>> = _channelGroups.asStateFlow()
+
+    private val _groupAnalytics = MutableStateFlow<List<ChannelGroupAnalyticsRow>>(emptyList())
+    val groupAnalytics: StateFlow<List<ChannelGroupAnalyticsRow>> = _groupAnalytics.asStateFlow()
+
+    private val _availableChannels = MutableStateFlow<List<String>>(emptyList())
+    val availableChannels: StateFlow<List<String>> = _availableChannels.asStateFlow()
+
+    private val _availableChannelItems = MutableStateFlow<List<ChannelDirectoryItem>>(emptyList())
+    val availableChannelItems: StateFlow<List<ChannelDirectoryItem>> = _availableChannelItems.asStateFlow()
+
     private val _analyticsChannels = MutableStateFlow<List<String>>(emptyList())
     val analyticsChannels: StateFlow<List<String>> = _analyticsChannels.asStateFlow()
 
@@ -181,6 +198,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     "signal.changed", "schedule.changed" -> {
                         refreshOverview()
                         refreshSignals()
+                        refreshAnalytics()
+                    }
+                    "channel_group.changed" -> {
                         refreshAnalytics()
                     }
                     "sync.completed" -> {
@@ -546,6 +566,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun prepareFyersWebViewLogin(
+        slot: String = "primary",
+        pendingConfig: JSONObject? = null,
+        pendingSecrets: Map<String, String> = emptyMap(),
+        onReady: (loginUrl: String, redirectUri: String) -> Unit
+    ) = viewModelScope.launch(Dispatchers.IO) {
+        try {
+            if (pendingSecrets.isNotEmpty() || (pendingConfig != null && pendingConfig.length() > 0)) {
+                repo.saveIntegration("fyers", (pendingConfig ?: JSONObject()).toString(), pendingSecrets)
+                refreshIntegrations()
+            }
+            val (loginUrl, redirectUri) = repo.getFyersLoginUrl(slot)
+            withContext(Dispatchers.Main) {
+                onReady(loginUrl, redirectUri)
+            }
+        } catch (e: Exception) {
+            _statusMessage.value = "FYERS login URL error: ${e.message}"
+        }
+    }
+
+    fun exchangeFyersAuthCode(authCodeOrRedirectUrl: String, slot: String = "primary") = viewModelScope.launch(Dispatchers.IO) {
+        _isBusy.value = true
+        try {
+            val (usedSlot, generatedAt) = repo.exchangeFyersAuthCode(authCodeOrRedirectUrl, slot)
+            _statusMessage.value = "FYERS ($usedSlot) daily token saved via auth_code at $generatedAt"
+            refreshIntegrations()
+            refreshApiHealth()
+        } catch (e: Exception) {
+            _statusMessage.value = "FYERS ($slot) auth_code exchange error: ${e.message}"
+        } finally {
+            _isBusy.value = false
+        }
+    }
+
+    fun reportFyersLoginError(message: String) {
+        _statusMessage.value = message
+    }
+
     fun testFyers(slot: String = "primary") = viewModelScope.launch(Dispatchers.IO) {
         _isBusy.value = true
         try {
@@ -581,15 +639,94 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val f = _analyticsFilter.value
         val (_, chans) = repo.getFilters(f.category)
         _analyticsChannels.value = chans
+        val chItems = repo.getAvailableChannelItems()
+        _availableChannelItems.value = chItems
+        _availableChannels.value = chItems.map { it.channel }
+        val groups = repo.listChannelGroups()
+        _channelGroups.value = groups
+        val effectiveGroupId = f.groupId?.takeIf { gid -> groups.any { it.id == gid } }
+        if (effectiveGroupId != f.groupId) {
+            _analyticsFilter.value = f.copy(groupId = null)
+        }
         val (dFrom, dTo) = resolveDateWindow(f.datePreset, f.dateFrom, f.dateTo)
         _analytics.value = repo.getChannelAnalytics()
+        _groupAnalytics.value = repo.getChannelGroupAnalytics(
+            groupId = effectiveGroupId,
+            category = f.category,
+            dateFrom = dFrom,
+            dateTo = dTo,
+            verificationStatus = f.verificationStatus,
+            pnlBasis = f.pnlBasis
+        )
         _filteredAnalytics.value = repo.getFilteredChannelAnalytics(
             category = f.category,
             channel = f.channel,
             dateFrom = dFrom,
             dateTo = dTo,
-            pnlBasis = f.pnlBasis
+            pnlBasis = f.pnlBasis,
+            groupId = effectiveGroupId,
+            verificationStatus = f.verificationStatus
         )
+    }
+
+    fun saveChannelGroup(
+        groupId: Long?,
+        name: String,
+        description: String,
+        channels: List<String>
+    ) = viewModelScope.launch(Dispatchers.IO) {
+        _isBusy.value = true
+        try {
+            if (groupId == null) {
+                val created = repo.createChannelGroup(name, description, channels)
+                _statusMessage.value = "Created group '${created.name}' (${created.memberCount} channels)."
+            } else {
+                val updated = repo.renameChannelGroup(groupId, name, description)
+                val synced = repo.setGroupChannels(groupId, channels)
+                _statusMessage.value = "Saved '${updated.name}' (${synced.memberCount} channels)."
+            }
+            refreshAnalytics()
+        } catch (e: Exception) {
+            _statusMessage.value = "Group error: ${e.message}"
+        } finally {
+            _isBusy.value = false
+        }
+    }
+
+    fun deleteChannelGroup(groupId: Long) = viewModelScope.launch(Dispatchers.IO) {
+        _isBusy.value = true
+        try {
+            val ok = repo.deleteChannelGroup(groupId)
+            if (_analyticsFilter.value.groupId == groupId) {
+                _analyticsFilter.value = _analyticsFilter.value.copy(groupId = null)
+            }
+            _statusMessage.value = if (ok) "Deleted channel group (signal history preserved)." else "Channel group not found."
+            refreshAnalytics()
+        } catch (e: Exception) {
+            _statusMessage.value = "Delete group error: ${e.message}"
+        } finally {
+            _isBusy.value = false
+        }
+    }
+
+    fun removeChannelFromGroup(groupId: Long, channel: String) = viewModelScope.launch(Dispatchers.IO) {
+        try {
+            val updated = repo.removeChannelsFromGroup(groupId, listOf(channel))
+            _statusMessage.value = "Removed '$channel' from '${updated.name}'."
+            refreshAnalytics()
+        } catch (e: Exception) {
+            _statusMessage.value = "Error: ${e.message}"
+        }
+    }
+
+    fun bulkAssignChannelsToGroups(channels: List<String>, groupIds: List<Long>) = viewModelScope.launch(Dispatchers.IO) {
+        try {
+            val count = repo.assignChannelsToGroups(channels, groupIds)
+            _statusMessage.value = "Assigned ${channels.size} channel(s) across $count group(s)."
+            refreshAnalytics()
+        } catch (e: Exception) {
+            _statusMessage.value = "Bulk assign error: ${e.message}"
+        }
     }
 
     fun refreshApiHealth() = viewModelScope.launch(Dispatchers.IO) {

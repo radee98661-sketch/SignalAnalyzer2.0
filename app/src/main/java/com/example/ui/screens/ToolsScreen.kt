@@ -1,5 +1,11 @@
 package com.example.ui.screens
 
+import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -8,6 +14,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -15,6 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -24,9 +32,11 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
@@ -37,12 +47,17 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.provider.OkHttpMarketDataProviders
 import com.example.ui.components.SectionCard
 import com.example.ui.components.StatusPill
 import com.example.ui.components.formatShortTimestamp
@@ -243,6 +258,8 @@ private fun IntegrationsTab(viewModel: MainViewModel) {
     var fyersBackupRedirectUri by remember { mutableStateOf("") }
     var fyersBackupAccessToken by remember { mutableStateOf("") }
     var fyersBaseUrl by remember { mutableStateOf("https://api-t1.fyers.in") }
+    var fyersAuthCodeInput by remember { mutableStateOf("") }
+    var fyersWebViewRequest by remember { mutableStateOf<Triple<String, String, String>?>(null) } // (slot, loginUrl, redirectUri)
     var indianProviderMode by remember { mutableStateOf("angel_one_then_fyers") }
 
     LaunchedEffect(integrations, settings) {
@@ -670,6 +687,41 @@ private fun IntegrationsTab(viewModel: MainViewModel) {
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilledTonalButton(
+                        onClick = {
+                            val cfg = JSONObject().put("base_url", fyersBaseUrl.trim())
+                            val sec = buildMap {
+                                if (fyersAppId.isNotBlank()) put("app_id", fyersAppId.trim())
+                                if (fyersSecretId.isNotBlank()) put("secret_id", fyersSecretId.trim())
+                                if (fyersRedirectUri.isNotBlank()) put("redirect_uri", fyersRedirectUri.trim())
+                            }
+                            viewModel.prepareFyersWebViewLogin("primary", cfg, sec) { loginUrl, redir ->
+                                fyersWebViewRequest = Triple("primary", loginUrl, redir)
+                            }
+                        },
+                        enabled = !isBusy,
+                        modifier = Modifier.weight(1f).testTag("fyers_webview_login_button")
+                    ) { Text("Login via FYERS WebView") }
+                }
+                OutlinedTextField(
+                    value = fyersAuthCodeInput,
+                    onValueChange = { fyersAuthCodeInput = it },
+                    label = { Text("Redirect URL or auth_code (optional paste)") },
+                    modifier = Modifier.fillMaxWidth().testTag("fyers_auth_code_input"),
+                    singleLine = true
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(
+                        onClick = {
+                            val codeOrUrl = fyersAuthCodeInput.trim()
+                            if (codeOrUrl.isNotEmpty()) {
+                                viewModel.exchangeFyersAuthCode(codeOrUrl, "primary")
+                                fyersAuthCodeInput = ""
+                            }
+                        },
+                        enabled = !isBusy && fyersAuthCodeInput.isNotBlank(),
+                        modifier = Modifier.weight(1f).testTag("fyers_exchange_code_button")
+                    ) { Text("Exchange Auth Code") }
+                    FilledTonalButton(
                         onClick = { viewModel.testFyers("primary") },
                         enabled = !isBusy,
                         modifier = Modifier.weight(1f).testTag("test_fyers_button")
@@ -694,6 +746,117 @@ private fun IntegrationsTab(viewModel: MainViewModel) {
                         ) { Text("Clear Backup") }
                     }
                 }
+            }
+        }
+    }
+
+    fyersWebViewRequest?.let { (slot, loginUrl, redirectUri) ->
+        FyersWebViewLoginDialog(
+            loginUrl = loginUrl,
+            redirectUri = redirectUri,
+            onAuthCodeCaptured = { capturedUrl ->
+                fyersWebViewRequest = null
+                viewModel.exchangeFyersAuthCode(capturedUrl, slot)
+            },
+            onError = { errMsg ->
+                fyersWebViewRequest = null
+                viewModel.reportFyersLoginError(errMsg)
+            },
+            onDismiss = { fyersWebViewRequest = null }
+        )
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun FyersWebViewLoginDialog(
+    loginUrl: String,
+    redirectUri: String,
+    onAuthCodeCaptured: (String) -> Unit,
+    onError: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp)
+                .clip(RoundedCornerShape(16.dp)),
+            tonalElevation = 6.dp
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("FYERS v3 OAuth Login", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Complete login; auth_code will be captured automatically on redirect.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "Close FYERS login")
+                    }
+                }
+                HorizontalDivider(color = NavyBorder)
+                AndroidView(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 460.dp, max = 640.dp),
+                    factory = { ctx ->
+                        var handled = false
+                        fun checkRedirectUrl(view: WebView?, url: String?): Boolean {
+                            if (handled || url.isNullOrBlank()) return false
+                            val authCode = OkHttpMarketDataProviders.extractAuthCodeFromUrl(url)
+                            if (!authCode.isNullOrBlank()) {
+                                handled = true
+                                view?.stopLoading()
+                                onAuthCodeCaptured(url)
+                                return true
+                            }
+                            val matchesRedirect = redirectUri.isNotBlank() &&
+                                url.startsWith(redirectUri.trimEnd('/'), ignoreCase = true)
+                            if (matchesRedirect && ("s=error" in url.lowercase() || "error=" in url.lowercase())) {
+                                handled = true
+                                view?.stopLoading()
+                                onError("FYERS login returned an error redirect.")
+                                return true
+                            }
+                            return false
+                        }
+                        WebView(ctx).apply {
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                    return checkRedirectUrl(view, request?.url?.toString())
+                                }
+
+                                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                    checkRedirectUrl(view, url)
+                                }
+
+                                override fun onReceivedError(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                    error: WebResourceError?
+                                ) {
+                                    checkRedirectUrl(view, request?.url?.toString())
+                                }
+                            }
+                            loadUrl(loginUrl)
+                        }
+                    }
+                )
             }
         }
     }

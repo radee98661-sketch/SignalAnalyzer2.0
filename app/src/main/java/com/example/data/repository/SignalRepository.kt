@@ -28,6 +28,7 @@ import java.time.LocalDate
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.math.abs
 
 data class EnrichedSignal(
     val row: SignalJoinedRow,
@@ -57,6 +58,14 @@ data class EnrichedSignal(
     val tpLevels: List<TargetLevelPnl> = emptyList(),
     val monitoringPhase: String = "unscheduled"
 ) {
+    val closestEntryPct: Double?
+        get() {
+            val gap = row.closestEntryGap ?: return null
+            val entry = row.entryPrice ?: return null
+            if (entry <= 0.0) return null
+            return DefaultRulesEngine.roundValue(100.0 * gap / entry, 2)
+        }
+
     fun pnlForBasis(basis: String): Double {
         val b = basis.trim().lowercase(Locale.US)
         val vStatus = row.verificationStatus
@@ -583,7 +592,9 @@ class SignalRepository(
         notificationFilter: String = "all",
         dateFrom: String = "",
         dateTo: String = "",
-        tpFilter: String = ""
+        tpFilter: String = "",
+        groupId: Long? = null,
+        limit: Int = 500
     ): List<EnrichedSignal> {
         val settings = getSettings()
         val initialWait = settings["verification_initial_wait_minutes"]?.toIntOrNull() ?: 15
@@ -609,8 +620,12 @@ class SignalRepository(
             args.addAll(aliases)
         }
         if (channel.isNotBlank()) {
-            where += "r.channel = ?"
+            where += "LOWER(TRIM(COALESCE(r.channel,''))) = LOWER(TRIM(?))"
             args += channel
+        }
+        if (groupId != null && groupId > 0L) {
+            where += "EXISTS (SELECT 1 FROM channel_group_members cgm WHERE cgm.group_id = ? AND LOWER(TRIM(cgm.channel_name)) = LOWER(TRIM(COALESCE(r.channel,''))))"
+            args += groupId
         }
         if (symbol.isNotBlank()) {
             where += "s.symbol = ?"
@@ -641,15 +656,19 @@ class SignalRepository(
         when (val st = status.trim().lowercase(Locale.US)) {
             "waiting_setup" -> where += "s.parsing_status = 'waiting_setup'"
             "needs_review" -> where += "(s.parsing_status = 'needs_review' OR s.manual_review_status = 'required')"
-            "manual_needed" -> where += "(s.parsing_status = 'needs_review' OR s.manual_review_status = 'required' OR (vs.status = 'manual_required' AND s.verification_status NOT IN ('target_hit','stop_loss_hit','ambiguous','entry_not_hit')))"
+            "manual_needed" -> where += "(s.parsing_status = 'needs_review' OR s.manual_review_status = 'required' OR (vs.status = 'manual_required' AND s.verification_status NOT IN ('target_hit','stop_loss_hit','ambiguous','entry_not_hit','missed_entry_tp','missed_entry_sl')))"
             "scheduled" -> where += "(vs.status IN ('scheduled','processing') OR vs.next_scheduled_at IS NOT NULL)"
             "pending" -> where += "s.verification_status = 'pending' AND s.parsing_status NOT IN ('waiting_setup', 'teaser_linked')"
-            "awaiting_market_data", "historical_data_missing", "entry_hit", "target_hit", "stop_loss_hit", "entry_not_hit", "ambiguous" -> {
+            "verified" -> where += "s.verification_status IN ('entry_hit','target_hit','stop_loss_hit','entry_not_hit','missed_entry_tp','missed_entry_sl','ambiguous')"
+            "decided" -> where += "s.verification_status IN ('target_hit','stop_loss_hit')"
+            "missed_entry_hit" -> where += "s.verification_status IN ('missed_entry_tp','missed_entry_sl')"
+            "awaiting_market_data", "historical_data_missing", "entry_hit", "target_hit", "stop_loss_hit", "entry_not_hit", "missed_entry_tp", "missed_entry_sl", "ambiguous" -> {
                 where += "s.verification_status = ?"
                 args += st
             }
         }
 
+        val safeLimit = limit.coerceIn(1, 10000)
         val sql = buildString {
             append(
                 "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, r.category, r.title, r.message, " +
@@ -660,13 +679,14 @@ class SignalRepository(
                     "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
                     "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
                     "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, " +
-                    "tr.sl_pnl_amount, tr.tp_levels_json " +
+                    "tr.sl_pnl_amount, tr.tp_levels_json, " +
+                    "tr.closest_entry_price, tr.closest_entry_time, tr.closest_entry_gap, tr.missed_tp_level, tr.missed_outcome_time " +
                     "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
                     "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
                     "LEFT JOIN trade_results tr ON tr.signal_id = s.id"
             )
             if (where.isNotEmpty()) append(" WHERE ").append(where.joinToString(" AND "))
-            append(" ORDER BY COALESCE(r.notification_time, r.received_at) DESC, s.id DESC LIMIT 500")
+            append(" ORDER BY COALESCE(r.notification_time, r.received_at) DESC, s.id DESC LIMIT $safeLimit")
         }
 
         val rawRows = db.coreDao().querySignalsJoined(SimpleSQLiteQuery(sql, args.toTypedArray()))
@@ -758,17 +778,31 @@ class SignalRepository(
         channel: String = "",
         dateFrom: String = "",
         dateTo: String = "",
-        pnlBasis: String = "tp1"
+        pnlBasis: String = "tp1",
+        groupId: Long? = null,
+        verificationStatus: String = ""
     ): List<FilteredChannelAnalyticsRow> {
         val normBasis = pnlBasis.trim().lowercase(Locale.US).ifBlank { "tp1" }
         val todayIst = SignalLifecyclePolicy.todayIst()
         val all = getSignals(
             category = category,
             channel = channel,
+            status = verificationStatus,
             notificationFilter = "primary",
             dateFrom = dateFrom,
-            dateTo = dateTo
+            dateTo = dateTo,
+            groupId = groupId,
+            limit = 5000
         )
+        val groupNamesByChannel = mutableMapOf<String, MutableList<String>>()
+        for (grp in listChannelGroups()) {
+            for (member in grp.channels) {
+                val key = member.trim().lowercase(Locale.US)
+                if (key.isNotEmpty()) {
+                    groupNamesByChannel.getOrPut(key) { mutableListOf() }.add(grp.name)
+                }
+            }
+        }
         return all.groupBy { it.row.channel?.ifBlank { "Unknown" } ?: "Unknown" }
             .map { (ch, items) ->
                 var todayTotal = 0
@@ -821,6 +855,11 @@ class SignalRepository(
                 }
                 val decided = targets + stops
                 val winRate = if (decided > 0) DefaultRulesEngine.roundValue(100.0 * targets / decided, 1) else 0.0
+                val chCategories = items.mapNotNull { it.row.category?.trim()?.takeIf { c -> c.isNotEmpty() } }
+                    .map { canonicalCategory(it) }
+                    .distinct()
+                    .sorted()
+                val chGroups = groupNamesByChannel[ch.trim().lowercase(Locale.US)].orEmpty().distinct()
                 FilteredChannelAnalyticsRow(
                     channel = ch,
                     total = items.size,
@@ -842,10 +881,449 @@ class SignalRepository(
                     pnlUsd = DefaultRulesEngine.roundValue(pnlUsd, 2),
                     todayPnlInr = DefaultRulesEngine.roundValue(todayPnlInr, 2),
                     todayPnlUsd = DefaultRulesEngine.roundValue(todayPnlUsd, 2),
-                    pnlBasis = normBasis
+                    pnlBasis = normBasis,
+                    categories = chCategories,
+                    groups = chGroups
                 )
             }
             .sortedWith(compareByDescending<FilteredChannelAnalyticsRow> { it.total }.thenBy { it.channel })
+    }
+
+    // ==================== Channel Groups CRUD & Grouped P&L ====================
+
+    private fun normalizeDistinctChannels(channels: List<String>): List<String> {
+        val dedup = linkedMapOf<String, String>()
+        for (raw in channels) {
+            val clean = raw.trim()
+            if (clean.isEmpty()) continue
+            val key = clean.lowercase(Locale.US)
+            if (key !in dedup) dedup[key] = clean
+        }
+        return dedup.values.toList()
+    }
+
+    suspend fun getAvailableChannels(): List<String> =
+        getAvailableChannelItems().map { it.channel }
+
+    suspend fun getAvailableChannelItems(): List<ChannelDirectoryItem> {
+        val core = db.coreDao()
+        val groupDao = db.channelGroupDao()
+
+        data class Accum(
+            var displayName: String,
+            val categories: MutableSet<String> = linkedSetOf(),
+            var count: Int = 0
+        )
+
+        val map = linkedMapOf<String, Accum>()
+        fun ensureEntry(rawName: String?): Accum? {
+            val clean = rawName?.trim().orEmpty()
+            if (clean.isEmpty()) return null
+            val key = clean.lowercase(Locale.US)
+            return map.getOrPut(key) { Accum(displayName = clean) }
+        }
+
+        for (row in core.getChannelCategoryCounts()) {
+            val acc = ensureEntry(row.channel) ?: continue
+            acc.count += row.signalCount
+            val rawCat = row.category?.trim().orEmpty()
+            if (rawCat.isNotEmpty()) {
+                acc.categories += canonicalCategory(rawCat)
+            }
+        }
+        for (ch in core.getRegisteredChannels()) {
+            val acc = ensureEntry(ch.name) ?: continue
+            val rawCat = ch.category?.trim().orEmpty()
+            if (rawCat.isNotEmpty()) {
+                acc.categories += canonicalCategory(rawCat)
+            }
+        }
+        for (assigned in groupDao.getDistinctAssignedChannelNames()) {
+            ensureEntry(assigned)
+        }
+
+        return map.values
+            .map { acc ->
+                ChannelDirectoryItem(
+                    channel = acc.displayName,
+                    categories = acc.categories.sorted(),
+                    signalCount = acc.count
+                )
+            }
+            .sortedBy { it.channel.lowercase(Locale.US) }
+    }
+
+    suspend fun listChannelGroups(): List<ChannelGroupSummary> {
+        val groupDao = db.channelGroupDao()
+        val summaries = groupDao.getGroupSummaries()
+        val membersByGroup = groupDao.getAllMemberships().groupBy { it.groupId }
+        return summaries.map { row ->
+            val members = membersByGroup[row.id].orEmpty().map { it.channelName }
+            ChannelGroupSummary(
+                id = row.id,
+                name = row.name,
+                description = row.description.orEmpty(),
+                memberCount = members.size,
+                channels = members,
+                createdAt = row.createdAt,
+                updatedAt = row.updatedAt
+            )
+        }
+    }
+
+    suspend fun getChannelGroup(groupId: Long): ChannelGroupSummary? {
+        val groupDao = db.channelGroupDao()
+        val row = groupDao.getGroupById(groupId) ?: return null
+        val members = groupDao.getGroupMemberNames(groupId)
+        return ChannelGroupSummary(
+            id = row.id,
+            name = row.name,
+            description = row.description.orEmpty(),
+            memberCount = members.size,
+            channels = members,
+            createdAt = row.createdAt,
+            updatedAt = row.updatedAt
+        )
+    }
+
+    suspend fun createChannelGroup(
+        name: String,
+        description: String = "",
+        channels: List<String> = emptyList()
+    ): ChannelGroupSummary {
+        val cleanName = name.trim()
+        if (cleanName.isBlank()) throw IllegalArgumentException("Group name cannot be empty.")
+        val cleanDesc = description.trim().ifBlank { null }
+        val normalizedChannels = normalizeDistinctChannels(channels)
+        val now = TimeUtils.utcNowIso()
+
+        val groupId = db.withTransaction {
+            val dao = db.channelGroupDao()
+            if (dao.getGroupByNameIgnoreCase(cleanName) != null) {
+                throw IllegalArgumentException("Channel group '$cleanName' already exists.")
+            }
+            val newId = dao.insertGroup(
+                ChannelGroupEntity(
+                    name = cleanName,
+                    description = cleanDesc,
+                    createdAt = now,
+                    updatedAt = now
+                )
+            )
+            if (normalizedChannels.isNotEmpty()) {
+                dao.insertMembers(
+                    normalizedChannels.map { ch ->
+                        ChannelGroupMemberEntity(groupId = newId, channelName = ch, addedAt = now)
+                    }
+                )
+            }
+            newId
+        }
+        eventBus.emit(AppEvent("channel_group.changed", groupId, "created", cleanName, now))
+        return getChannelGroup(groupId)!!
+    }
+
+    suspend fun renameChannelGroup(
+        groupId: Long,
+        newName: String,
+        description: String? = null
+    ): ChannelGroupSummary {
+        val cleanName = newName.trim()
+        if (cleanName.isBlank()) throw IllegalArgumentException("Group name cannot be empty.")
+        val now = TimeUtils.utcNowIso()
+
+        db.withTransaction {
+            val dao = db.channelGroupDao()
+            val existing = dao.getGroupById(groupId)
+                ?: throw NoSuchElementException("Channel group #$groupId not found.")
+            val conflict = dao.getGroupByNameIgnoreCase(cleanName)
+            if (conflict != null && conflict.id != groupId) {
+                throw IllegalArgumentException("Another channel group named '$cleanName' already exists.")
+            }
+            val finalDesc = if (description != null) description.trim().ifBlank { null } else existing.description
+            dao.updateGroup(groupId, cleanName, finalDesc, now)
+        }
+        eventBus.emit(AppEvent("channel_group.changed", groupId, "updated", cleanName, now))
+        return getChannelGroup(groupId)!!
+    }
+
+    suspend fun deleteChannelGroup(groupId: Long): Boolean {
+        val deleted = db.withTransaction {
+            db.channelGroupDao().deleteGroupById(groupId) > 0
+        }
+        if (deleted) {
+            eventBus.emit(AppEvent("channel_group.changed", groupId, "deleted", null, TimeUtils.utcNowIso()))
+        }
+        return deleted
+    }
+
+    suspend fun addChannelsToGroup(groupId: Long, channels: List<String>): ChannelGroupSummary {
+        val normalized = normalizeDistinctChannels(channels)
+        val now = TimeUtils.utcNowIso()
+        db.withTransaction {
+            val dao = db.channelGroupDao()
+            dao.getGroupById(groupId) ?: throw NoSuchElementException("Channel group #$groupId not found.")
+            if (normalized.isNotEmpty()) {
+                val existingLower = dao.getGroupMemberNames(groupId).map { it.trim().lowercase(Locale.US) }.toSet()
+                val toAdd = normalized.filter { it.lowercase(Locale.US) !in existingLower }
+                if (toAdd.isNotEmpty()) {
+                    dao.insertMembers(toAdd.map { ChannelGroupMemberEntity(groupId, it, now) })
+                    dao.touchGroup(groupId, now)
+                }
+            }
+        }
+        eventBus.emit(AppEvent("channel_group.changed", groupId, "members_updated", "${normalized.size} added", now))
+        return getChannelGroup(groupId)!!
+    }
+
+    suspend fun removeChannelsFromGroup(groupId: Long, channels: List<String>): ChannelGroupSummary {
+        val normToRemove = channels.map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }.distinct()
+        val now = TimeUtils.utcNowIso()
+        db.withTransaction {
+            val dao = db.channelGroupDao()
+            dao.getGroupById(groupId) ?: throw NoSuchElementException("Channel group #$groupId not found.")
+            if (normToRemove.isNotEmpty()) {
+                dao.deleteMembersByNormalizedNames(groupId, normToRemove)
+                dao.touchGroup(groupId, now)
+            }
+        }
+        eventBus.emit(AppEvent("channel_group.changed", groupId, "members_updated", "${normToRemove.size} removed", now))
+        return getChannelGroup(groupId)!!
+    }
+
+    suspend fun setGroupChannels(groupId: Long, channels: List<String>): ChannelGroupSummary {
+        val normalized = normalizeDistinctChannels(channels)
+        val now = TimeUtils.utcNowIso()
+        db.withTransaction {
+            val dao = db.channelGroupDao()
+            dao.getGroupById(groupId) ?: throw NoSuchElementException("Channel group #$groupId not found.")
+            dao.clearGroupMembers(groupId)
+            if (normalized.isNotEmpty()) {
+                dao.insertMembers(normalized.map { ChannelGroupMemberEntity(groupId, it, now) })
+            }
+            dao.touchGroup(groupId, now)
+        }
+        eventBus.emit(AppEvent("channel_group.changed", groupId, "members_replaced", "${normalized.size} members", now))
+        return getChannelGroup(groupId)!!
+    }
+
+    suspend fun assignChannelsToGroups(channels: List<String>, groupIds: List<Long>): Int {
+        val normalized = normalizeDistinctChannels(channels)
+        val distinctGroupIds = groupIds.filter { it > 0L }.distinct()
+        if (normalized.isEmpty() || distinctGroupIds.isEmpty()) return 0
+        val now = TimeUtils.utcNowIso()
+        var updatedGroups = 0
+        db.withTransaction {
+            val dao = db.channelGroupDao()
+            for (gid in distinctGroupIds) {
+                dao.getGroupById(gid) ?: continue
+                val existingLower = dao.getGroupMemberNames(gid).map { it.trim().lowercase(Locale.US) }.toSet()
+                val toAdd = normalized.filter { it.lowercase(Locale.US) !in existingLower }
+                if (toAdd.isNotEmpty()) {
+                    dao.insertMembers(toAdd.map { ChannelGroupMemberEntity(gid, it, now) })
+                    dao.touchGroup(gid, now)
+                }
+                updatedGroups++
+            }
+        }
+        if (updatedGroups > 0) {
+            eventBus.emit(AppEvent("channel_group.changed", null, "bulk_assigned", "$updatedGroups groups", now))
+        }
+        return updatedGroups
+    }
+
+    suspend fun getChannelGroupAnalytics(
+        groupId: Long? = null,
+        category: String = "",
+        dateFrom: String = "",
+        dateTo: String = "",
+        verificationStatus: String = "",
+        pnlBasis: String = "tp1"
+    ): List<ChannelGroupAnalyticsRow> {
+        val normBasis = pnlBasis.trim().lowercase(Locale.US).ifBlank { "tp1" }
+        val todayIst = SignalLifecyclePolicy.todayIst()
+        val groups = if (groupId != null && groupId > 0L) {
+            listOfNotNull(getChannelGroup(groupId))
+        } else {
+            listChannelGroups()
+        }
+        if (groups.isEmpty()) return emptyList()
+
+        // Fetch primary signals matching global filters once; group memberships filter each group's slice without duplicating signals.
+        val signals = getSignals(
+            category = category,
+            status = verificationStatus,
+            notificationFilter = "primary",
+            dateFrom = dateFrom,
+            dateTo = dateTo,
+            groupId = groupId,
+            limit = 5000
+        )
+
+        return groups.map { grp ->
+            val memberKeys = grp.channels.map { it.trim().lowercase(Locale.US) }.toSet()
+            val items = if (memberKeys.isEmpty()) {
+                emptyList()
+            } else {
+                signals.filter { sig ->
+                    val ch = sig.row.channel?.trim()?.lowercase(Locale.US).orEmpty()
+                    ch in memberKeys
+                }
+            }
+            computeGroupAnalyticsRow(grp, items, normBasis, todayIst)
+        }
+    }
+
+    private fun computeGroupAnalyticsRow(
+        group: ChannelGroupSummary,
+        items: List<EnrichedSignal>,
+        normBasis: String,
+        todayIst: LocalDate
+    ): ChannelGroupAnalyticsRow {
+        val activeMemberSet = linkedSetOf<String>()
+        var parsedCount = 0
+        var verifiedCount = 0
+        var tradeCount = 0
+        var targets = 0
+        var slOnlyHits = 0
+        var pendingCount = 0
+        var tp1Hits = 0
+        var tp2Hits = 0
+        var tp3Hits = 0
+        var allTpHits = 0
+        var tpThenSlHits = 0
+        var pnlInr = 0.0
+        var pnlUsd = 0.0
+        var todayPnlInr = 0.0
+        var todayPnlUsd = 0.0
+        var grossProfitInr = 0.0
+        var grossLossInr = 0.0
+        var grossProfitUsd = 0.0
+        var grossLossUsd = 0.0
+        var inrReturnUnits = 0
+        var usdReturnUnits = 0
+        var todayTotal = 0
+        var todayTp = 0
+        var todaySl = 0
+
+        for (s in items) {
+            s.row.channel?.trim()?.takeIf { it.isNotEmpty() }?.let { activeMemberSet.add(it.lowercase(Locale.US)) }
+            val sentAt = TimeUtils.notificationInstant(s.row.notificationTime, s.row.receivedAt)
+            val isToday = SignalLifecyclePolicy.isOnIstDate(sentAt, todayIst)
+            if (isToday) todayTotal++
+            if (s.row.parsingStatus in setOf("parsed", "manually_corrected")) parsedCount++
+            val vStatus = s.row.verificationStatus
+            if (vStatus in setOf("entry_hit", "target_hit", "stop_loss_hit", "entry_not_hit", "missed_entry_tp", "missed_entry_sl", "ambiguous")) {
+                verifiedCount++
+            }
+            tradeCount += s.tradesCount
+            when (vStatus) {
+                "target_hit" -> {
+                    targets++
+                    if (isToday) todayTp++
+                }
+                "stop_loss_hit" -> {
+                    slOnlyHits++
+                    if (isToday) todaySl++
+                }
+                "pending", "awaiting_market_data", "entry_hit" -> pendingCount++
+            }
+            if (s.maxTpHit >= 1) tp1Hits++
+            if (s.maxTpHit >= 2) tp2Hits++
+            if (s.maxTpHit >= 3) tp3Hits++
+            if (s.allTargetsHit || (s.targets.isNotEmpty() && s.maxTpHit >= s.targets.size)) allTpHits++
+            if (s.closedBySlAfterTp) tpThenSlHits++
+
+            val pnl = s.pnlForBasis(normBasis)
+            val isRealized = vStatus in setOf("target_hit", "stop_loss_hit") || pnl != 0.0
+            val units = if (s.tradesCount > 0) s.tradesCount else 1
+            if (s.pnlCurrency.equals("USD", ignoreCase = true)) {
+                pnlUsd += pnl
+                if (isToday) todayPnlUsd += pnl
+                if (pnl > 0.0) grossProfitUsd += pnl else if (pnl < 0.0) grossLossUsd += abs(pnl)
+                if (isRealized) usdReturnUnits += units
+            } else {
+                pnlInr += pnl
+                if (isToday) todayPnlInr += pnl
+                if (pnl > 0.0) grossProfitInr += pnl else if (pnl < 0.0) grossLossInr += abs(pnl)
+                if (isRealized) inrReturnUnits += units
+            }
+        }
+
+        // Chronological peak-to-trough realized drawdown per currency
+        val chronological = items.sortedWith(
+            compareBy<EnrichedSignal> { TimeUtils.notificationInstant(it.row.notificationTime, it.row.receivedAt) }
+                .thenBy { it.row.id }
+        )
+        var eqInr = 0.0
+        var peakInr = 0.0
+        var maxDdInr = 0.0
+        var eqUsd = 0.0
+        var peakUsd = 0.0
+        var maxDdUsd = 0.0
+        for (s in chronological) {
+            val pnl = s.pnlForBasis(normBasis)
+            val isRealized = s.row.verificationStatus in setOf("target_hit", "stop_loss_hit") || pnl != 0.0
+            if (!isRealized) continue
+            if (s.pnlCurrency.equals("USD", ignoreCase = true)) {
+                eqUsd += pnl
+                if (eqUsd > peakUsd) peakUsd = eqUsd
+                val dd = peakUsd - eqUsd
+                if (dd > maxDdUsd) maxDdUsd = dd
+            } else {
+                eqInr += pnl
+                if (eqInr > peakInr) peakInr = eqInr
+                val dd = peakInr - eqInr
+                if (dd > maxDdInr) maxDdInr = dd
+            }
+        }
+
+        val decided = targets + slOnlyHits
+        val winRate = if (decided > 0) DefaultRulesEngine.roundValue(100.0 * targets / decided, 1) else 0.0
+        val coverage = if (items.isNotEmpty()) DefaultRulesEngine.roundValue(100.0 * verifiedCount / items.size, 1) else 0.0
+        val pfInr = if (grossLossInr > 0.0) DefaultRulesEngine.roundValue(grossProfitInr / grossLossInr, 2) else null
+        val pfUsd = if (grossLossUsd > 0.0) DefaultRulesEngine.roundValue(grossProfitUsd / grossLossUsd, 2) else null
+
+        return ChannelGroupAnalyticsRow(
+            groupId = group.id,
+            groupName = group.name,
+            description = group.description,
+            memberCount = group.memberCount,
+            activeMemberChannels = activeMemberSet.size,
+            channels = group.channels,
+            signalCount = items.size,
+            parsedCount = parsedCount,
+            verifiedCount = verifiedCount,
+            verifiedCoveragePct = coverage,
+            tradeCount = tradeCount,
+            decidedTrades = decided,
+            tp1Hits = tp1Hits,
+            tp2Hits = tp2Hits,
+            tp3Hits = tp3Hits,
+            allTpHits = allTpHits,
+            tpThenSlHits = tpThenSlHits,
+            slOnlyHits = slOnlyHits,
+            pendingCount = pendingCount,
+            winRate = winRate,
+            pnlInr = DefaultRulesEngine.roundValue(pnlInr, 2),
+            pnlUsd = DefaultRulesEngine.roundValue(pnlUsd, 2),
+            todayPnlInr = DefaultRulesEngine.roundValue(todayPnlInr, 2),
+            todayPnlUsd = DefaultRulesEngine.roundValue(todayPnlUsd, 2),
+            grossProfitInr = DefaultRulesEngine.roundValue(grossProfitInr, 2),
+            grossLossInr = DefaultRulesEngine.roundValue(grossLossInr, 2),
+            grossProfitUsd = DefaultRulesEngine.roundValue(grossProfitUsd, 2),
+            grossLossUsd = DefaultRulesEngine.roundValue(grossLossUsd, 2),
+            profitFactorInr = pfInr,
+            profitFactorUsd = pfUsd,
+            avgReturnInr = if (inrReturnUnits > 0) DefaultRulesEngine.roundValue(pnlInr / inrReturnUnits, 2) else 0.0,
+            avgReturnUsd = if (usdReturnUnits > 0) DefaultRulesEngine.roundValue(pnlUsd / usdReturnUnits, 2) else 0.0,
+            maxDrawdownInr = DefaultRulesEngine.roundValue(maxDdInr, 2),
+            maxDrawdownUsd = DefaultRulesEngine.roundValue(maxDdUsd, 2),
+            todayTotal = todayTotal,
+            todayTp = todayTp,
+            todaySl = todaySl,
+            pnlBasis = normBasis
+        )
     }
 
     suspend fun getApiHealthSummary(): ApiHealthSummary {
@@ -1539,7 +2017,8 @@ class SignalRepository(
         dateFrom: String = "",
         dateTo: String = "",
         parsingStatus: String = "",
-        notificationFilter: String = "all"
+        notificationFilter: String = "all",
+        groupId: Long? = null
     ): List<NotificationJoinedRow> {
         val clampedLimit = limit.coerceIn(1, 500)
         val where = mutableListOf<String>()
@@ -1555,8 +2034,12 @@ class SignalRepository(
             args.addAll(aliases)
         }
         if (channel.isNotBlank()) {
-            where += "r.channel = ?"
+            where += "LOWER(TRIM(COALESCE(r.channel,''))) = LOWER(TRIM(?))"
             args += channel
+        }
+        if (groupId != null && groupId > 0L) {
+            where += "EXISTS (SELECT 1 FROM channel_group_members cgm WHERE cgm.group_id = ? AND LOWER(TRIM(cgm.channel_name)) = LOWER(TRIM(COALESCE(r.channel,''))))"
+            args += groupId
         }
         if (dateFrom.isNotBlank()) {
             where += "substr(COALESCE(r.notification_time, r.received_at), 1, 10) >= ?"
@@ -2062,6 +2545,55 @@ class SignalRepository(
         return normSlot to generatedAt
     }
 
+    suspend fun getFyersLoginUrl(slot: String = ProviderFailoverManager.SLOT_PRIMARY): Pair<String, String> {
+        val normSlot = if (slot.equals(ProviderFailoverManager.SLOT_BACKUP, ignoreCase = true)) {
+            ProviderFailoverManager.SLOT_BACKUP
+        } else {
+            ProviderFailoverManager.SLOT_PRIMARY
+        }
+        val integration = db.coreDao().getIntegration("fyers")
+        val cfg = integration?.let { jsonToMap(it.configJson) } ?: emptyMap()
+        val baseUrl = (cfg["base_url"] as? String)?.ifBlank { null } ?: "https://api-t1.fyers.in"
+        val secrets = secretStore.getProviderSecrets("fyers")
+        val appId = if (normSlot == ProviderFailoverManager.SLOT_BACKUP) secrets["backup_app_id"].orEmpty() else secrets["app_id"].orEmpty()
+        val redirectUri = if (normSlot == ProviderFailoverManager.SLOT_BACKUP) secrets["backup_redirect_uri"].orEmpty() else secrets["redirect_uri"].orEmpty()
+        val loginUrl = OkHttpMarketDataProviders.buildFyersAuthUrl(
+            appId = appId,
+            redirectUri = redirectUri,
+            baseUrl = baseUrl
+        )
+        return loginUrl to redirectUri.trim()
+    }
+
+    suspend fun exchangeFyersAuthCode(
+        authCodeOrRedirectUrl: String,
+        slot: String = ProviderFailoverManager.SLOT_PRIMARY
+    ): Pair<String, String> {
+        val normSlot = if (slot.equals(ProviderFailoverManager.SLOT_BACKUP, ignoreCase = true)) {
+            ProviderFailoverManager.SLOT_BACKUP
+        } else {
+            ProviderFailoverManager.SLOT_PRIMARY
+        }
+        val integration = db.coreDao().getIntegration("fyers")
+        val cfg = integration?.let { jsonToMap(it.configJson) } ?: emptyMap()
+        val (_, generatedAt) = verificationService.exchangeAndStoreFyersAuthCode(
+            slot = normSlot,
+            authCodeOrRedirectUrl = authCodeOrRedirectUrl,
+            configMap = cfg
+        )
+        val now = TimeUtils.utcNowIso()
+        if (integration == null) {
+            db.coreDao().upsertIntegration("fyers", JSONObject(cfg).toString(), "connected", now)
+        } else {
+            db.coreDao().updateIntegrationStatus("fyers", "connected", now)
+        }
+        db.coreDao().insertSystemLog(
+            SystemLogEntity(createdAt = now, severity = "INFO", source = "fyers", message = "FYERS ($normSlot) daily access token generated via OAuth auth_code exchange.")
+        )
+        eventBus.emit(AppEvent("server.status", null, "integration_updated", "fyers", now))
+        return normSlot to generatedAt
+    }
+
     suspend fun testFyers(slot: String = ProviderFailoverManager.SLOT_PRIMARY): Triple<Int, String, String> {
         val normSlot = if (slot.equals(ProviderFailoverManager.SLOT_BACKUP, ignoreCase = true)) {
             ProviderFailoverManager.SLOT_BACKUP
@@ -2378,9 +2910,9 @@ class SignalRepository(
             }
             "signals" -> {
                 val rows = getSignals(notificationFilter = "all")
-                val header = listOf("id", "raw_notification_id", "channel", "category", "notification_time", "symbol", "direction", "entry_price", "additional_entries", "stop_loss", "targets", "option_type", "strike_price", "expiry_date", "entry_mode", "parsing_status", "verification_status", "max_tp_hit", "closed_by_sl_after_tp", "pnl_amount", "tp1_pnl", "tp2_pnl", "tp3_pnl", "highest_tp_pnl", "sl_pnl", "pnl_currency", "monitoring_phase")
+                val header = listOf("id", "raw_notification_id", "channel", "category", "notification_time", "symbol", "direction", "entry_price", "additional_entries", "stop_loss", "targets", "option_type", "strike_price", "expiry_date", "entry_mode", "parsing_status", "verification_status", "max_tp_hit", "closed_by_sl_after_tp", "pnl_amount", "tp1_pnl", "tp2_pnl", "tp3_pnl", "highest_tp_pnl", "sl_pnl", "pnl_currency", "closest_entry_price", "closest_entry_gap", "closest_entry_pct", "closest_entry_time", "missed_tp_level", "monitoring_phase")
                 val lines = rows.map { s ->
-                    listOf(s.row.id, s.row.rawNotificationId, s.row.channel, s.row.category, s.row.notificationTime, s.row.symbol, s.row.direction, s.row.entryPrice, s.row.additionalEntries, s.row.stopLoss, s.row.targets, s.row.optionType, s.row.strikePrice, s.row.expiryDate, s.row.entryMode, s.row.parsingStatus, s.row.verificationStatus, s.maxTpHit, s.closedBySlAfterTp, s.pnlAmount, s.tp1PnlAmount, s.tp2PnlAmount, s.tp3PnlAmount, s.highestTpPnlAmount, s.slPnlAmount, s.pnlCurrency, s.monitoringPhase)
+                    listOf(s.row.id, s.row.rawNotificationId, s.row.channel, s.row.category, s.row.notificationTime, s.row.symbol, s.row.direction, s.row.entryPrice, s.row.additionalEntries, s.row.stopLoss, s.row.targets, s.row.optionType, s.row.strikePrice, s.row.expiryDate, s.row.entryMode, s.row.parsingStatus, s.row.verificationStatus, s.maxTpHit, s.closedBySlAfterTp, s.pnlAmount, s.tp1PnlAmount, s.tp2PnlAmount, s.tp3PnlAmount, s.highestTpPnlAmount, s.slPnlAmount, s.pnlCurrency, s.row.closestEntryPrice, s.row.closestEntryGap, s.closestEntryPct, s.row.closestEntryTime, s.row.missedTpLevel, s.monitoringPhase)
                 }
                 "signals.csv" to buildCsv(header, lines)
             }
@@ -2508,7 +3040,7 @@ class SignalRepository(
         val closedBySlAfterTp = (row.closedBySlAfterTp ?: 0) == 1
         val allTargetsHit = (row.allTargetsHit ?: 0) == 1
         val maxTpHit = row.maxTpHit ?: 0
-        val isTerminalStatus = row.verificationStatus in setOf("stop_loss_hit", "ambiguous", "entry_not_hit") ||
+        val isTerminalStatus = row.verificationStatus in setOf("stop_loss_hit", "ambiguous", "entry_not_hit", "missed_entry_tp", "missed_entry_sl") ||
             allTargetsHit || closedBySlAfterTp
         val isAutoScheduled = !isWaitingTeaser && !isLinkedTeaser && !isTerminalStatus && sStatus != "expired" && sStatus != "completed" &&
             (sStatus in setOf("scheduled", "processing") || !row.nextScheduledAt.isNullOrBlank())
@@ -2672,8 +3204,27 @@ class SignalRepository(
         if (vStatus == "stop_loss_hit") {
             return "${tradeDetail ?: "Stop loss hit."} Monitoring automatically stopped."
         }
+        if (vStatus == "missed_entry_tp" || vStatus == "missed_entry_sl") {
+            val outcomeLbl = if (vStatus == "missed_entry_tp") {
+                val tpLvl = row.missedTpLevel ?: 1
+                "TP$tpLvl touched"
+            } else "SL touched"
+            val nearStr = row.closestEntryPrice?.let { cp ->
+                val gapStr = row.closestEntryGap?.let { DefaultRulesEngine.formatG(it) } ?: ""
+                " Closest candle: ${DefaultRulesEngine.formatG(cp)}${if (gapStr.isNotEmpty()) " (Δ$gapStr)" else ""}."
+            }.orEmpty()
+            return tradeDetail ?: "Entry not hit within validity window (${entryExpiryHours}h); $outcomeLbl without fill (not counted in P&L).$nearStr"
+        }
         if (vStatus == "entry_not_hit") {
-            return tradeDetail ?: "Entry not hit within the validity window (${entryExpiryHours}h / same-day cutoff). Trade automatically closed."
+            val nearStr = row.closestEntryPrice?.let { cp ->
+                val nearGap = row.closestEntryGap
+                val gapStr = nearGap?.let { DefaultRulesEngine.formatG(it) } ?: "0"
+                val pctStr = row.entryPrice?.takeIf { it > 0.0 && nearGap != null }?.let { ep ->
+                    " (${DefaultRulesEngine.roundValue(100.0 * nearGap!! / ep, 2)}%)"
+                }.orEmpty()
+                " Closest candle: ${DefaultRulesEngine.formatG(cp)} (Δ$gapStr pts$pctStr away)."
+            }.orEmpty()
+            return tradeDetail ?: "Entry not hit within the validity window (${entryExpiryHours}h / same-day cutoff). Trade automatically closed.$nearStr"
         }
         if (monitoringPhase == "expired") {
             return when (vStatus) {

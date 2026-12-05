@@ -21,6 +21,7 @@ import com.example.domain.model.AppEvent
 import com.example.domain.model.Candle
 import com.example.domain.model.DefaultSlCategoryRule
 import com.example.domain.model.LegResult
+import com.example.domain.model.NearEntryInfo
 import com.example.domain.model.ParsedSignal
 import com.example.domain.model.TargetLevelPnl
 import com.example.domain.model.VerificationTimeline
@@ -1016,19 +1017,7 @@ class VerificationService(
 
             try {
                 val (newToken, generatedAt) = providers.authenticateFyers(latestAcc.toSecretsMap(), configMap)
-                val updates = if (acc.slot == ProviderFailoverManager.SLOT_BACKUP) {
-                    mapOf(
-                        "backup_access_token" to newToken,
-                        "backup_access_token_generated_at" to generatedAt
-                    )
-                } else {
-                    mapOf(
-                        "access_token" to newToken,
-                        "access_token_generated_at" to generatedAt
-                    )
-                }
-                secretStore.putProviderSecrets("fyers", updates)
-                failover.recordFyersAuthSuccess(acc.slot)
+                persistFyersTokenAndClearCooldown(acc.slot, newToken, generatedAt)
                 recordApiCall("fyers", "/api/v3/validate-authcode", "success", 200, "ok", 0.0, 0, null, "auth [${acc.slot}]")
                 newToken to generatedAt
             } catch (e: ProviderError) {
@@ -1042,6 +1031,75 @@ class VerificationService(
                 throw ProviderError(e.message ?: "FYERS auto-login failed", null, cat)
             }
         }
+    }
+
+    /**
+     * Exchanges an OAuth `auth_code` (or full redirect URL containing `auth_code=`) directly
+     * via `POST /api/v3/validate-authcode`, persists the resulting daily `access_token` and
+     * `access_token_generated_at` in [SecretStore], and resets FYERS slot cooldowns.
+     */
+    suspend fun exchangeAndStoreFyersAuthCode(
+        slot: String,
+        authCodeOrRedirectUrl: String,
+        configMap: Map<String, Any?> = emptyMap()
+    ): Pair<String, String> {
+        val normSlot = if (slot.equals(ProviderFailoverManager.SLOT_BACKUP, ignoreCase = true)) {
+            ProviderFailoverManager.SLOT_BACKUP
+        } else {
+            ProviderFailoverManager.SLOT_PRIMARY
+        }
+        val secrets = secretStore.getProviderSecrets("fyers")
+        val appId = if (normSlot == ProviderFailoverManager.SLOT_BACKUP) {
+            secrets["backup_app_id"].orEmpty()
+        } else {
+            secrets["app_id"].orEmpty()
+        }
+        val secretId = if (normSlot == ProviderFailoverManager.SLOT_BACKUP) {
+            secrets["backup_secret_id"].orEmpty()
+        } else {
+            secrets["secret_id"].orEmpty()
+        }
+        if (appId.isBlank() || secretId.isBlank()) {
+            val label = if (normSlot == ProviderFailoverManager.SLOT_BACKUP) "Backup" else "Primary"
+            throw ProviderError("FYERS $label App ID and Secret ID are required before exchanging auth_code.", null, "auth_error")
+        }
+
+        return fyersAuthMutex.withLock {
+            try {
+                val (newToken, generatedAt) = providers.exchangeFyersAuthCode(
+                    appId = appId,
+                    secretId = secretId,
+                    authCodeOrRedirectUrl = authCodeOrRedirectUrl,
+                    config = configMap
+                )
+                persistFyersTokenAndClearCooldown(normSlot, newToken, generatedAt)
+                recordApiCall("fyers", "/api/v3/validate-authcode", "success", 200, "ok", 0.0, 0, null, "oauth [$normSlot]")
+                newToken to generatedAt
+            } catch (e: ProviderError) {
+                recordApiCall("fyers", "/api/v3/validate-authcode", "error", e.httpCode, e.category, 0.0, 0, "[$normSlot] ${e.message}", "oauth [$normSlot]")
+                throw e
+            } catch (e: Exception) {
+                val cat = ProviderErrorClassifier.classify(null, e.message, e is java.io.IOException, isAuthEndpoint = true)
+                recordApiCall("fyers", "/api/v3/validate-authcode", "error", null, cat, 0.0, 0, "[$normSlot] ${e.message}", "oauth [$normSlot]")
+                throw ProviderError(e.message ?: "FYERS auth_code exchange failed", null, cat)
+            }
+        }
+    }
+
+    private fun persistFyersTokenAndClearCooldown(slot: String, newToken: String, generatedAt: String) {
+        val updates = if (slot == ProviderFailoverManager.SLOT_BACKUP) {
+            mapOf(
+                "backup_access_token" to newToken,
+                "backup_access_token_generated_at" to generatedAt
+            )
+        } else {
+            mapOf(
+                "access_token" to newToken,
+                "access_token_generated_at" to generatedAt
+            )
+        }
+        secretStore.putProviderSecrets("fyers", updates)
+        failover.recordFyersAuthSuccess(slot)
     }
 
     /**
@@ -1690,11 +1748,45 @@ class VerificationService(
         var status = vRes.status
         var detail = vRes.detail
         var candleTime = vRes.decisionTime
+        var finalEvents = vRes.timeline.events
+        var closestEntryPrice: Double? = null
+        var closestEntryTime: String? = null
+        var closestEntryGap: Double? = null
+        var missedTpLevel: Int? = null
+        var missedOutcomeTime: String? = null
         val evalNow = Instant.now()
         if (status == "pending" && candles.isNotEmpty() && !evalNow.isBefore(entryValidUntil)) {
-            status = "entry_not_hit"
-            detail = "Entry not hit within ${entryExpiryHours}h / same-day window (valid until ${SignalLifecyclePolicy.formatIstCutoff(entryValidUntil)}). Trade automatically closed."
-            candleTime = candles.lastOrNull()?.candleTimestamp ?: entryValidUntil.toString()
+            val near = vRes.timeline.nearEntry
+            if (near != null) {
+                closestEntryPrice = near.closestPrice
+                closestEntryTime = near.closestTime
+                closestEntryGap = near.gap
+                val entryStartBound = entryStartTimesIso.filterNotNull().minOrNull() ?: fullStartIso
+                finalEvents = VerificationEngine.buildNearEntryEvents(
+                    near = near,
+                    targets = targets,
+                    stopLoss = stopLoss,
+                    candles = candles,
+                    tolerance = tolerance,
+                    entryStartIso = entryStartBound,
+                    entryCutoffIso = entryValidUntil.toString()
+                )
+                if (near.missedOutcome in setOf("missed_entry_tp", "missed_entry_sl")) {
+                    status = near.missedOutcome
+                    missedTpLevel = if (near.maxTpTouched > 0) near.maxTpTouched else null
+                    missedOutcomeTime = near.firstOutcomeTime
+                    detail = formatNearEntryDetail(near, status, entryExpiryHours, entryValidUntil)
+                    candleTime = near.firstOutcomeTime ?: near.closestTime
+                } else {
+                    status = "entry_not_hit"
+                    detail = formatNearEntryDetail(near, status, entryExpiryHours, entryValidUntil)
+                    candleTime = near.closestTime
+                }
+            } else {
+                status = "entry_not_hit"
+                detail = "Entry not hit within ${entryExpiryHours}h / same-day window (valid until ${SignalLifecyclePolicy.formatIstCutoff(entryValidUntil)}). Trade automatically closed."
+                candleTime = candles.lastOrNull()?.candleTimestamp ?: entryValidUntil.toString()
+            }
         }
 
         // Calculate per-level TP1/TP2/TP3 & SL money P&L and TP1-focused realized headline P&L
@@ -1848,7 +1940,10 @@ class VerificationService(
             }
         }
 
-        val enrichedTimeline = vRes.timeline.copy(legs = enrichedLegs)
+        val enrichedTimeline = vRes.timeline.copy(
+            events = finalEvents,
+            legs = enrichedLegs
+        )
         val now = TimeUtils.utcNowIso()
 
         core.updateSignalVerificationStatus(signalId, status, status, now)
@@ -1876,7 +1971,12 @@ class VerificationService(
             highestTpPnlAmount = highestTpTotalPnl,
             slPnlAmount = slPnlAmount,
             tpLevelsJson = JsonUtils.tpLevelsToJson(tpLevels),
-            updatedAt = now
+            updatedAt = now,
+            closestEntryPrice = closestEntryPrice,
+            closestEntryTime = closestEntryTime,
+            closestEntryGap = closestEntryGap,
+            missedTpLevel = missedTpLevel,
+            missedOutcomeTime = missedOutcomeTime
         )
         verDao.finishVerificationRun(runId, now, status, detail, candleTime)
 
@@ -2253,16 +2353,21 @@ class VerificationService(
                 val checkedAfterCutoff = rec.verificationStatus == "pending" && !sched.lastVerifiedAt.isNullOrBlank() &&
                     TimeUtils.parseUtcInstant(sched.lastVerifiedAt)?.let { !it.isBefore(entryValidUntil) } == true
                 if (checkedAfterCutoff) {
-                    val closeDetail = "Entry not hit within ${entryExpiryHours}h / same-day window (valid until ${SignalLifecyclePolicy.formatIstCutoff(entryValidUntil)}). Trade automatically closed."
-                    core.updateSignalVerificationStatus(rec.id, "entry_not_hit", "entry_not_hit", nowIso)
+                    val (reconciledStatus, reconciledDetail, reconciledEvents, nearMeta) = evaluateCachedNearEntryForReconcile(
+                        rec = rec,
+                        sigStart = sigStart,
+                        entryValidUntil = entryValidUntil,
+                        entryExpiryHours = entryExpiryHours
+                    )
+                    core.updateSignalVerificationStatus(rec.id, reconciledStatus, reconciledStatus, nowIso)
                     verDao.upsertTradeResult(
                         signalId = rec.id,
                         entryHitAt = null,
                         targetHitAt = null,
                         stopLossHitAt = null,
-                        eventsJson = rec.eventsJson ?: "[]",
-                        result = "entry_not_hit",
-                        detail = closeDetail,
+                        eventsJson = reconciledEvents,
+                        result = reconciledStatus,
+                        detail = reconciledDetail,
                         pnlAmount = 0.0,
                         pnlCurrency = rec.pnlCurrency ?: "INR",
                         tradesCount = 0,
@@ -2276,9 +2381,14 @@ class VerificationService(
                         highestTpPnlAmount = 0.0,
                         slPnlAmount = rec.slPnlAmount ?: 0.0,
                         tpLevelsJson = rec.tpLevelsJson ?: "[]",
-                        updatedAt = nowIso
+                        updatedAt = nowIso,
+                        closestEntryPrice = nearMeta?.closestPrice,
+                        closestEntryTime = nearMeta?.closestTime,
+                        closestEntryGap = nearMeta?.gap,
+                        missedTpLevel = nearMeta?.maxTpTouched?.takeIf { it > 0 },
+                        missedOutcomeTime = nearMeta?.firstOutcomeTime
                     )
-                    verDao.completeScheduleCycle(sched.id, "completed", nowIso, null, "entry_not_hit", nowIso)
+                    verDao.completeScheduleCycle(sched.id, "completed", nowIso, null, reconciledStatus, nowIso)
                     changed++
                     continue
                 }
@@ -2310,6 +2420,125 @@ class VerificationService(
             }
         }
         return changed
+    }
+
+    private data class ReconcileNearOutcome(
+        val status: String,
+        val detail: String,
+        val eventsJson: String,
+        val nearMeta: NearEntryInfo?
+    )
+
+    private fun formatNearEntryDetail(
+        near: NearEntryInfo,
+        status: String,
+        entryExpiryHours: Long,
+        entryValidUntil: Instant
+    ): String {
+        val targetStr = DefaultRulesEngine.formatG(near.targetEntry)
+        val closestStr = DefaultRulesEngine.formatG(near.closestPrice)
+        val gapStr = DefaultRulesEngine.formatG(near.gap)
+        val gapPct = if (near.targetEntry > 0.0) {
+            DefaultRulesEngine.roundValue(100.0 * near.gap / near.targetEntry, 2)
+        } else 0.0
+        val closestIst = SignalLifecyclePolicy.formatIstTime(
+            TimeUtils.parseUtcInstant(near.closestTime) ?: entryValidUntil
+        )
+        val outcomeTag = when (status) {
+            "missed_entry_tp" -> "TP${maxOf(1, near.maxTpTouched)}${if (near.slTouched) " (and SL)" else ""} touched without fill — excluded from P&L."
+            "missed_entry_sl" -> "SL${if (near.maxTpTouched > 0) " (and TP${near.maxTpTouched})" else ""} touched without fill — excluded from P&L."
+            else -> "Trade automatically closed."
+        }
+        return "Entry not hit ($targetStr) within ${entryExpiryHours}h / same-day window; closest candle reached $closestStr ($gapStr pts / $gapPct% away at $closestIst). $outcomeTag"
+    }
+
+    private suspend fun evaluateCachedNearEntryForReconcile(
+        rec: SignalJoinedRow,
+        sigStart: Instant,
+        entryValidUntil: Instant,
+        entryExpiryHours: Long
+    ): ReconcileNearOutcome {
+        val defaultCloseDetail = "Entry not hit within ${entryExpiryHours}h / same-day window (valid until ${SignalLifecyclePolicy.formatIstCutoff(entryValidUntil)}). Trade automatically closed."
+        val defaultEvents = rec.eventsJson ?: "[]"
+        val entryPrice = rec.entryPrice
+            ?: return ReconcileNearOutcome("entry_not_hit", defaultCloseDetail, defaultEvents, null)
+        val direction = rec.direction?.trim()?.uppercase(Locale.US)
+            ?.takeIf { it in setOf("BUY", "SELL") }
+            ?: return ReconcileNearOutcome("entry_not_hit", defaultCloseDetail, defaultEvents, null)
+
+        val additionalEntries = JsonUtils.jsonToDoubleList(rec.additionalEntries)
+        val targets = JsonUtils.jsonToDoubleList(rec.targets)
+        val tolerance = db.coreDao().getSetting("entry_tolerance")?.toDoubleOrNull() ?: 0.0
+        val (provider, resolvedSym) = resolveSignalProvider(rec, allowNetworkResolution = false)
+        if (resolvedSym.startsWith(FYERS_UNRESOLVED_PREFIX)) {
+            return ReconcileNearOutcome("entry_not_hit", defaultCloseDetail, defaultEvents, null)
+        }
+        val rawSym = if (":" in resolvedSym) resolvedSym.substringAfter(":") else resolvedSym
+        val cacheSym = normalizeCacheSymbol(provider, rawSym)
+        val candleStart = effectiveCandleStart(rec)
+        val cachedCandles = db.marketDao().getCandlesSince(
+            provider = provider,
+            symbol = cacheSym,
+            startIso = candleStart.toString(),
+            limit = VERIFICATION_CANDLE_LIMIT,
+            intervals = MarketDao.ONE_MINUTE_INTERVALS
+        ).map {
+            Candle(it.provider, it.symbol, it.exchange, it.interval, it.candleTimestamp, it.open, it.high, it.low, it.close, it.volume ?: 0.0)
+        }
+        if (cachedCandles.isEmpty()) {
+            return ReconcileNearOutcome("entry_not_hit", defaultCloseDetail, defaultEvents, null)
+        }
+
+        val allEntries = buildList {
+            add(entryPrice)
+            for (extra in additionalEntries) {
+                if (extra !in this) add(extra)
+            }
+        }
+        val refStartIso = rec.referenceSignalTime
+            ?.let { TimeUtils.parseUtcInstant(it) }
+            ?.let { TimeUtils.truncateToMinute(it).toString() }
+        val startIso = refStartIso ?: sigStart.toString()
+        val entryStarts = allEntries.map { startIso }
+
+        val vRes = VerificationEngine.verifyDetailed(
+            signal = VerifiableSignal(
+                direction = direction,
+                entryPrice = entryPrice,
+                additionalEntries = additionalEntries,
+                stopLoss = rec.stopLoss,
+                targets = targets,
+                entryMode = rec.entryMode,
+                entryStartTimesIso = entryStarts
+            ),
+            candles = cachedCandles,
+            tolerance = tolerance,
+            entryCutoffIso = entryValidUntil.toString()
+        )
+        val near = vRes.timeline.nearEntry
+        if (vRes.status == "pending" && near != null) {
+            val resolvedStatus = if (near.missedOutcome in setOf("missed_entry_tp", "missed_entry_sl")) {
+                near.missedOutcome
+            } else {
+                "entry_not_hit"
+            }
+            val events = VerificationEngine.buildNearEntryEvents(
+                near = near,
+                targets = targets,
+                stopLoss = rec.stopLoss,
+                candles = cachedCandles,
+                tolerance = tolerance,
+                entryStartIso = startIso,
+                entryCutoffIso = entryValidUntil.toString()
+            )
+            return ReconcileNearOutcome(
+                status = resolvedStatus,
+                detail = formatNearEntryDetail(near, resolvedStatus, entryExpiryHours, entryValidUntil),
+                eventsJson = JsonUtils.eventsToJson(events),
+                nearMeta = near
+            )
+        }
+        return ReconcileNearOutcome("entry_not_hit", defaultCloseDetail, defaultEvents, null)
     }
 
     suspend fun runDueSchedules(): Int {
@@ -2768,7 +2997,7 @@ class VerificationService(
             return out
         }
 
-        val TERMINAL_STATUSES = setOf("stop_loss_hit", "ambiguous", "entry_not_hit")
+        val TERMINAL_STATUSES = setOf("stop_loss_hit", "ambiguous", "entry_not_hit", "missed_entry_tp", "missed_entry_sl")
         val INDEX_BFO = setOf("SENSEX", "BANKEX")
         val INDEX_NFO = setOf("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50")
         val MCX_SYMBOLS = setOf(

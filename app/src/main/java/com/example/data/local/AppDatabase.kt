@@ -16,6 +16,8 @@ import com.example.util.TimeUtils
         SchemaVersionEntity::class,
         CategoryEntity::class,
         ChannelEntity::class,
+        ChannelGroupEntity::class,
+        ChannelGroupMemberEntity::class,
         RawNotificationEntity::class,
         SignalEntity::class,
         IntegrationEntity::class,
@@ -32,13 +34,14 @@ import com.example.util.TimeUtils
         ParsingRunEntity::class,
         SystemLogEntity::class
     ],
-    version = 5,
+    version = 7,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun coreDao(): CoreDao
     abstract fun marketDao(): MarketDao
     abstract fun verificationDao(): VerificationDao
+    abstract fun channelGroupDao(): ChannelGroupDao
 
     suspend fun initializeDefaults() {
         val dao = coreDao()
@@ -189,6 +192,52 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `channel_groups` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `description` TEXT,
+                        `created_at` TEXT NOT NULL,
+                        `updated_at` TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `idx_channel_groups_name` ON `channel_groups` (`name`)"
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `channel_group_members` (
+                        `group_id` INTEGER NOT NULL,
+                        `channel_name` TEXT NOT NULL,
+                        `added_at` TEXT NOT NULL,
+                        PRIMARY KEY(`group_id`, `channel_name`),
+                        FOREIGN KEY(`group_id`) REFERENCES `channel_groups`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `idx_group_member_channel` ON `channel_group_members` (`channel_name`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `idx_group_member_group` ON `channel_group_members` (`group_id`)"
+                )
+            }
+        }
+
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE trade_results ADD COLUMN closest_entry_price REAL")
+                db.execSQL("ALTER TABLE trade_results ADD COLUMN closest_entry_time TEXT")
+                db.execSQL("ALTER TABLE trade_results ADD COLUMN closest_entry_gap REAL")
+                db.execSQL("ALTER TABLE trade_results ADD COLUMN missed_tp_level INTEGER")
+                db.execSQL("ALTER TABLE trade_results ADD COLUMN missed_outcome_time TEXT")
+            }
+        }
+
         @Volatile
         private var instance: AppDatabase? = null
 
@@ -199,7 +248,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     DB_NAME
                 )
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                     .fallbackToDestructiveMigration(false)
                     .build()
                     .also { instance = it }

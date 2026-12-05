@@ -110,6 +110,17 @@ data class LegResult(
     val slPnl: Double = 0.0
 )
 
+data class NearEntryInfo(
+    val closestPrice: Double,
+    val closestTime: String,
+    val gap: Double,
+    val targetEntry: Double,
+    val missedOutcome: String = "none", // "missed_entry_tp", "missed_entry_sl", or "none"
+    val maxTpTouched: Int = 0,
+    val slTouched: Boolean = false,
+    val firstOutcomeTime: String? = null
+)
+
 data class VerificationTimeline(
     val entryHitAt: String?,
     val firstTargetHitAt: String?,
@@ -118,7 +129,8 @@ data class VerificationTimeline(
     val events: List<TradeEvent>,
     val legs: List<LegResult>,
     val closedBySlAfterTp: Boolean = false,
-    val maxTpHit: Int = 0
+    val maxTpHit: Int = 0,
+    val nearEntry: NearEntryInfo? = null
 )
 
 data class VerificationResult(
@@ -164,6 +176,65 @@ data class FilteredChannelAnalyticsRow(
     val pnlUsd: Double = 0.0,
     val todayPnlInr: Double = 0.0,
     val todayPnlUsd: Double = 0.0,
+    val pnlBasis: String = "tp1",
+    val categories: List<String> = emptyList(),
+    val groups: List<String> = emptyList()
+)
+
+data class ChannelDirectoryItem(
+    val channel: String,
+    val categories: List<String> = emptyList(),
+    val signalCount: Int = 0
+)
+
+data class ChannelGroupSummary(
+    val id: Long,
+    val name: String,
+    val description: String = "",
+    val memberCount: Int = 0,
+    val channels: List<String> = emptyList(),
+    val createdAt: String = "",
+    val updatedAt: String = ""
+)
+
+data class ChannelGroupAnalyticsRow(
+    val groupId: Long,
+    val groupName: String,
+    val description: String = "",
+    val memberCount: Int = 0,
+    val activeMemberChannels: Int = 0,
+    val channels: List<String> = emptyList(),
+    val signalCount: Int = 0,
+    val parsedCount: Int = 0,
+    val verifiedCount: Int = 0,
+    val verifiedCoveragePct: Double = 0.0,
+    val tradeCount: Int = 0,
+    val decidedTrades: Int = 0,
+    val tp1Hits: Int = 0,
+    val tp2Hits: Int = 0,
+    val tp3Hits: Int = 0,
+    val allTpHits: Int = 0,
+    val tpThenSlHits: Int = 0,
+    val slOnlyHits: Int = 0,
+    val pendingCount: Int = 0,
+    val winRate: Double = 0.0,
+    val pnlInr: Double = 0.0,
+    val pnlUsd: Double = 0.0,
+    val todayPnlInr: Double = 0.0,
+    val todayPnlUsd: Double = 0.0,
+    val grossProfitInr: Double = 0.0,
+    val grossLossInr: Double = 0.0,
+    val grossProfitUsd: Double = 0.0,
+    val grossLossUsd: Double = 0.0,
+    val profitFactorInr: Double? = null,
+    val profitFactorUsd: Double? = null,
+    val avgReturnInr: Double = 0.0,
+    val avgReturnUsd: Double = 0.0,
+    val maxDrawdownInr: Double = 0.0,
+    val maxDrawdownUsd: Double = 0.0,
+    val todayTotal: Int = 0,
+    val todayTp: Int = 0,
+    val todaySl: Int = 0,
     val pnlBasis: String = "tp1"
 )
 

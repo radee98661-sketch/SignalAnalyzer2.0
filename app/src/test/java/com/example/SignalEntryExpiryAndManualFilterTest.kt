@@ -2,6 +2,9 @@ package com.example
 
 import android.content.Context
 import androidx.room.Room
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.AppDatabase
 import com.example.data.local.InMemorySecretStore
@@ -245,12 +248,12 @@ class SignalEntryExpiryAndManualFilterTest {
         )
         val sigId = db.coreDao().getSignalsByRawId(rawId!!).first().id
 
-        // Candles within the 6h window stay above 160 (never touch 150).
+        // Candles within the 6h window stay between Entry (150) and TP (165) — neither Entry nor TP/SL touched.
         // A candle at +7h dips to 150 — MUST BE IGNORED because it is after the 6h entry cutoff!
         binanceHandler = { sym, _, _ ->
             listOf(
-                Candle("binance", sym, "USD-M", "1m", sigTime.plus(Duration.ofHours(1)).toString(), 162.0, 165.0, 160.0, 163.0, 10.0),
-                Candle("binance", sym, "USD-M", "1m", sigTime.plus(Duration.ofHours(5)).toString(), 161.0, 164.0, 159.0, 162.0, 10.0),
+                Candle("binance", sym, "USD-M", "1m", sigTime.plus(Duration.ofHours(1)).toString(), 161.0, 163.5, 159.0, 162.0, 10.0),
+                Candle("binance", sym, "USD-M", "1m", sigTime.plus(Duration.ofHours(5)).toString(), 161.0, 163.0, 158.0, 162.0, 10.0),
                 Candle("binance", sym, "USD-M", "1m", sigTime.plus(Duration.ofHours(7)).toString(), 155.0, 156.0, 149.0, 151.0, 10.0)
             )
         }
@@ -266,8 +269,20 @@ class SignalEntryExpiryAndManualFilterTest {
         assertTrue(repo.getSignals(status = "manual_needed").none { it.row.id == sigId })
         val noEntryList = repo.getSignals(status = "entry_not_hit")
         assertEquals(1, noEntryList.size)
-        assertEquals("completed", noEntryList.single().monitoringPhase)
-        assertFalse(noEntryList.single().isAutoScheduled)
+        val noEntrySig = noEntryList.single()
+        assertEquals("completed", noEntrySig.monitoringPhase)
+        assertFalse(noEntrySig.isAutoScheduled)
+        // Proximity is persisted even for plain entry_not_hit (Entry 150 vs closest low 158.0 -> Δ8.0 / 5.33%)
+        assertEquals(158.0, noEntrySig.row.closestEntryPrice!!, 0.01)
+        assertEquals(8.0, noEntrySig.row.closestEntryGap!!, 0.01)
+        assertEquals(5.33, noEntrySig.closestEntryPct!!, 0.01)
+        assertEquals(0, noEntrySig.tradesCount)
+        assertEquals(0.0, noEntrySig.pnlAmount, 0.01)
+        assertTrue(noEntrySig.events.any { it.type == "near_entry" })
+        assertTrue(noEntrySig.statusReason.contains("158"))
+        val (_, sigCsv) = repo.exportCsv("signals")
+        assertTrue(sigCsv.contains("closest_entry_pct"))
+        assertTrue(sigCsv.contains("5.33"))
     }
 
     @Test
@@ -519,6 +534,165 @@ class SignalEntryExpiryAndManualFilterTest {
         val sched30hAfter = db.verificationDao().getScheduleForSignal(id30h)!!
         assertEquals("expired", sched30hAfter.status)
         assertNull(sched30hAfter.nextScheduledAt)
+    }
+
+    @Test
+    fun `MIGRATION_6_7 adds near-entry columns cleanly without losing trade_results rows`() {
+        val helper = FrameworkSQLiteOpenHelperFactory().create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(null)
+                .callback(object : SupportSQLiteOpenHelper.Callback(6) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS trade_results (
+                                id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                                signal_id INTEGER NOT NULL,
+                                result TEXT NOT NULL,
+                                pnl_amount REAL NOT NULL DEFAULT 0.0,
+                                updated_at TEXT NOT NULL
+                            )
+                            """.trimIndent()
+                        )
+                        db.execSQL("INSERT INTO trade_results(signal_id, result, pnl_amount, updated_at) VALUES (1, 'target_hit', 1500.0, '2026-12-01T00:00:00Z')")
+                    }
+
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+                })
+                .build()
+        )
+        val sqlite = helper.writableDatabase
+        AppDatabase.MIGRATION_6_7.migrate(sqlite)
+
+        val cursor = sqlite.query(
+            "SELECT result, pnl_amount, closest_entry_price, closest_entry_time, closest_entry_gap, missed_tp_level, missed_outcome_time FROM trade_results WHERE signal_id = 1"
+        )
+        assertTrue(cursor.moveToFirst())
+        assertEquals("target_hit", cursor.getString(0))
+        assertEquals(1500.0, cursor.getDouble(1), 0.01)
+        assertTrue(cursor.isNull(2))
+        assertTrue(cursor.isNull(3))
+        assertTrue(cursor.isNull(4))
+        assertTrue(cursor.isNull(5))
+        assertTrue(cursor.isNull(6))
+        cursor.close()
+        helper.close()
+    }
+
+    @Test
+    fun `near-entry TP and SL wait for 6h cutoff classify distinctly record closest price and stay excluded from PnL`() = runBlocking {
+        val now = Instant.now()
+        val twoHoursAgo = TimeUtils.truncateToMinute(now.minus(Duration.ofHours(2)))
+        val eightHoursAgo = TimeUtils.truncateToMinute(now.minus(Duration.ofHours(8)))
+
+        // 1. Mid-window Crypto signal (2h old < 6h cutoff): hits TP 120 without touching BUY entry 100 -> MUST stay pending!
+        val (rawMid, _) = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = twoHoursAgo.toString(),
+                notificationTime = twoHoursAgo.toString(),
+                channel = "NearDesk",
+                category = "Crypto",
+                message = "#SOL/USDT LONG\nEntry: 100\nTP: 120\nSL: 90",
+                notificationId = "near-mid-1"
+            )
+        )
+        val midId = db.coreDao().getSignalsByRawId(rawMid!!).first().id
+
+        // 2. Past 6h cutoff (8h old) BUY near-miss hitting TP 120 (closest candle low = 101.5)
+        val (rawTp, _) = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = eightHoursAgo.toString(),
+                notificationTime = eightHoursAgo.toString(),
+                channel = "NearDesk",
+                category = "Crypto",
+                message = "#BTC/USDT LONG\nEntry: 100\nTP1: 120\nTP2: 130\nSL: 90",
+                notificationId = "near-tp-1"
+            )
+        )
+        val tpId = db.coreDao().getSignalsByRawId(rawTp!!).first().id
+
+        // 3. Past 6h cutoff (8h old) BUY near-miss hitting SL 90 via gap candle (high=97.0, low=89.0)
+        val (rawSl, _) = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = eightHoursAgo.toString(),
+                notificationTime = eightHoursAgo.toString(),
+                channel = "NearDesk",
+                category = "Crypto",
+                message = "#ETH/USDT LONG\nEntry: 100\nTP: 120\nSL: 90",
+                notificationId = "near-sl-1"
+            )
+        )
+        val slId = db.coreDao().getSignalsByRawId(rawSl!!).first().id
+
+        binanceHandler = { sym, _, _ ->
+            when {
+                sym.startsWith("SOL") -> listOf(
+                    Candle("binance", sym, "USD-M", "1m", twoHoursAgo.plus(Duration.ofMinutes(20)).toString(), 103.0, 122.0, 102.0, 121.0, 5.0)
+                )
+                sym.startsWith("BTC") -> listOf(
+                    Candle("binance", sym, "USD-M", "1m", eightHoursAgo.plus(Duration.ofMinutes(15)).toString(), 105.0, 121.0, 104.0, 118.0, 5.0),
+                    Candle("binance", sym, "USD-M", "1m", eightHoursAgo.plus(Duration.ofHours(3)).toString(), 103.0, 106.0, 101.5, 105.0, 5.0)
+                )
+                else -> listOf(
+                    Candle("binance", sym, "USD-M", "1m", eightHoursAgo.plus(Duration.ofMinutes(25)).toString(), 96.0, 97.0, 89.0, 91.0, 5.0)
+                )
+            }
+        }
+
+        val midOut = verificationService.processSignal(midId, runType = "manual")
+        assertEquals("pending", midOut.status)
+
+        val tpOut = verificationService.processSignal(tpId, runType = "manual")
+        assertEquals("missed_entry_tp", tpOut.status)
+        assertEquals(0, tpOut.tradesCount)
+        assertEquals(0.0, tpOut.pnlAmount, 0.01)
+
+        val slOut = verificationService.processSignal(slId, runType = "manual")
+        assertEquals("missed_entry_sl", slOut.status)
+        assertEquals(0, slOut.tradesCount)
+        assertEquals(0.0, slOut.pnlAmount, 0.01)
+
+        // Check persisted near-entry metadata and terminal schedule state
+        val signalsById = repo.getSignals(notificationFilter = "all").associateBy { it.row.id }
+        val tpRow = signalsById[tpId]!!.row
+        assertEquals("missed_entry_tp", tpRow.verificationStatus)
+        assertEquals(101.5, tpRow.closestEntryPrice!!, 0.01)
+        assertEquals(1.5, tpRow.closestEntryGap!!, 0.01)
+        assertEquals(1, tpRow.missedTpLevel)
+        assertTrue(signalsById[tpId]!!.events.any { it.type == "near_entry" })
+        assertTrue(signalsById[tpId]!!.events.any { it.type == "missed_tp_hit" })
+        assertEquals("completed", db.verificationDao().getScheduleForSignal(tpId)!!.status)
+
+        val slRow = signalsById[slId]!!.row
+        assertEquals("missed_entry_sl", slRow.verificationStatus)
+        assertEquals(97.0, slRow.closestEntryPrice!!, 0.01)
+        assertEquals(3.0, slRow.closestEntryGap!!, 0.01)
+        assertEquals("completed", db.verificationDao().getScheduleForSignal(slId)!!.status)
+
+        // Filters match both distinct and combined near-entry statuses
+        assertEquals(listOf(tpId), repo.getSignals(status = "missed_entry_tp").map { it.row.id })
+        assertEquals(listOf(slId), repo.getSignals(status = "missed_entry_sl").map { it.row.id })
+        assertEquals(setOf(tpId, slId), repo.getSignals(status = "missed_entry_hit").map { it.row.id }.toSet())
+
+        // Zero contamination of P&L, win rate, targets, or stops in Summary, Channel Analytics, and Channel Groups
+        val grp = repo.createChannelGroup("Near Group", channels = listOf("NearDesk"))
+        val summary = repo.computeFilteredPnlSummary(repo.getSignals())
+        assertEquals(0.0, summary.pnlUsd, 0.01)
+        assertEquals(0.0, summary.winRate, 0.01)
+        assertEquals(0, summary.tp1Hits)
+        assertEquals(0, summary.slOnlyHits)
+
+        val chanRow = repo.getFilteredChannelAnalytics(channel = "NearDesk").single()
+        assertEquals(0.0, chanRow.pnlUsd, 0.01)
+        assertEquals(0, chanRow.tradesTriggered)
+        assertEquals(0, chanRow.targets)
+        assertEquals(0, chanRow.stops)
+
+        val grpRow = repo.getChannelGroupAnalytics(groupId = grp.id).single()
+        assertEquals(0.0, grpRow.pnlUsd, 0.01)
+        assertEquals(0, grpRow.tradeCount)
+        assertEquals(0, grpRow.decidedTrades)
+        assertEquals(2, grpRow.verifiedCount) // tpId and slId are verified; midId is pending
     }
 }
 

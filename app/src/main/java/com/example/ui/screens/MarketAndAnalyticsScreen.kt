@@ -1,26 +1,37 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -28,10 +39,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -46,6 +59,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.domain.model.ChannelDirectoryItem
+import com.example.domain.model.ChannelGroupSummary
 import com.example.ui.components.SectionCard
 import com.example.ui.components.StatusPill
 import com.example.ui.components.formatPnl
@@ -62,10 +77,12 @@ import com.example.ui.theme.NavyBorder
 import com.example.ui.theme.NavyCardElevated
 import com.example.ui.theme.NavyInput
 import com.example.ui.theme.SignalBlue
+import com.example.ui.theme.SignalBlueContainer
 import com.example.ui.theme.TextSecondary
 import com.example.ui.viewmodel.MainViewModel
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import java.util.Locale
 
 @Composable
 fun MarketAndAnalyticsScreen(viewModel: MainViewModel) {
@@ -94,15 +111,50 @@ fun MarketAndAnalyticsScreen(viewModel: MainViewModel) {
 @Composable
 private fun AnalyticsTab(viewModel: MainViewModel) {
     val rows by viewModel.filteredAnalytics.collectAsStateWithLifecycle()
+    val groupRows by viewModel.groupAnalytics.collectAsStateWithLifecycle()
+    val channelGroups by viewModel.channelGroups.collectAsStateWithLifecycle()
+    val availableChannelItems by viewModel.availableChannelItems.collectAsStateWithLifecycle()
     val filter by viewModel.analyticsFilter.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val channels by viewModel.analyticsChannels.collectAsStateWithLifecycle()
+
+    var showGroupDialog by remember { mutableStateOf(false) }
+    var editingGroup by remember { mutableStateOf<ChannelGroupSummary?>(null) }
+    var analyticsSearch by remember { mutableStateOf("") }
+    var analyticsSort by remember { mutableStateOf("total") }
 
     val basisLabel = when (filter.pnlBasis) {
         "tp2" -> "TP2"
         "tp3" -> "TP3"
         "highest_tp" -> "Highest TP"
         else -> "TP1"
+    }
+
+    val displayedChannels = remember(rows, analyticsSearch, analyticsSort) {
+        val q = analyticsSearch.trim().lowercase(Locale.US)
+        val filtered = if (q.isEmpty()) rows else rows.filter { it.channel.lowercase(Locale.US).contains(q) }
+        when (analyticsSort) {
+            "win_rate" -> filtered.sortedWith(compareByDescending<com.example.domain.model.FilteredChannelAnalyticsRow> { it.winRate }.thenByDescending { it.total })
+            "pnl_inr" -> filtered.sortedWith(compareByDescending<com.example.domain.model.FilteredChannelAnalyticsRow> { it.pnlInr }.thenByDescending { it.total })
+            "pnl_usd" -> filtered.sortedWith(compareByDescending<com.example.domain.model.FilteredChannelAnalyticsRow> { it.pnlUsd }.thenByDescending { it.total })
+            else -> filtered
+        }
+    }
+
+    if (showGroupDialog) {
+        ChannelGroupEditorDialog(
+            initialGroup = editingGroup,
+            availableChannelItems = availableChannelItems,
+            onDismiss = { showGroupDialog = false },
+            onSave = { id, name, desc, selectedChannels ->
+                viewModel.saveChannelGroup(id, name, desc, selectedChannels)
+                showGroupDialog = false
+            },
+            onDelete = { id ->
+                viewModel.deleteChannelGroup(id)
+                showGroupDialog = false
+            }
+        )
     }
 
     LazyColumn(
@@ -112,14 +164,54 @@ private fun AnalyticsTab(viewModel: MainViewModel) {
     ) {
         item {
             SectionCard(
-                title = "Channel Analytics & Filter-Driven P&L",
-                subtitle = "Filter by category, channel, date window, and P&L basis (TP1 default, TP2, TP3, Highest TP).",
+                title = "Channel Analytics & Grouped P&L",
+                subtitle = "Compare custom channel groups and individual channels across category, verification status, date window, and P&L basis.",
                 action = {
-                    FilledTonalButton(onClick = { viewModel.refreshAnalytics() }, modifier = Modifier.testTag("analytics_refresh")) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh analytics", modifier = Modifier.size(16.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Button(
+                            onClick = {
+                                editingGroup = null
+                                showGroupDialog = true
+                            },
+                            modifier = Modifier.testTag("new_channel_group_button")
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Group")
+                        }
+                        FilledTonalButton(onClick = { viewModel.refreshAnalytics() }, modifier = Modifier.testTag("analytics_refresh")) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Refresh analytics", modifier = Modifier.size(16.dp))
+                        }
                     }
                 }
             ) {
+                // Channel Group filter chips
+                if (channelGroups.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FilterChip(
+                            selected = filter.groupId == null,
+                            onClick = { viewModel.updateAnalyticsFilter { it.copy(groupId = null, channel = "") } },
+                            label = { Text("All Groups (${channelGroups.size})") },
+                            modifier = Modifier.testTag("analytics_group_all")
+                        )
+                        channelGroups.forEach { grp ->
+                            FilterChip(
+                                selected = filter.groupId == grp.id,
+                                onClick = {
+                                    viewModel.updateAnalyticsFilter {
+                                        it.copy(groupId = if (it.groupId == grp.id) null else grp.id, channel = "")
+                                    }
+                                },
+                                label = { Text("${grp.name} (${grp.memberCount})") },
+                                modifier = Modifier.testTag("analytics_group_${grp.id}")
+                            )
+                        }
+                    }
+                }
+
                 // Category chips
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -139,6 +231,51 @@ private fun AnalyticsTab(viewModel: MainViewModel) {
                                 }
                             },
                             label = { Text(cat) }
+                        )
+                    }
+                }
+
+                // Verification filter chips
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        "" to "Status: All",
+                        "verified" to "Verified Only",
+                        "decided" to "Decided (TP/SL)",
+                        "target_hit" to "TP Hit",
+                        "stop_loss_hit" to "SL Hit",
+                        "pending" to "Pending"
+                    ).forEach { (st, lbl) ->
+                        FilterChip(
+                            selected = filter.verificationStatus == st,
+                            onClick = { viewModel.updateAnalyticsFilter { it.copy(verificationStatus = st) } },
+                            label = { Text(lbl) },
+                            modifier = Modifier.testTag("analytics_status_${st.ifBlank { "all" }}")
+                        )
+                    }
+                }
+
+                // Date window + P&L Basis chips
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("all" to "All Time", "today" to "Today", "7d" to "7d", "30d" to "30d").forEach { (k, lbl) ->
+                        FilterChip(
+                            selected = filter.datePreset == k,
+                            onClick = { viewModel.updateAnalyticsFilter { it.copy(datePreset = k) } },
+                            label = { Text(lbl) },
+                            modifier = Modifier.testTag("analytics_date_$k")
+                        )
+                    }
+                    listOf("tp1" to "Basis: TP1", "tp2" to "Basis: TP2", "tp3" to "Basis: TP3", "highest_tp" to "Basis: Best").forEach { (k, lbl) ->
+                        FilterChip(
+                            selected = filter.pnlBasis == k,
+                            onClick = { viewModel.updateAnalyticsFilter { it.copy(pnlBasis = k) } },
+                            label = { Text(lbl) },
+                            modifier = Modifier.testTag("analytics_basis_$k")
                         )
                     }
                 }
@@ -167,44 +304,194 @@ private fun AnalyticsTab(viewModel: MainViewModel) {
                         }
                     }
                 }
+            }
+        }
 
-                // Date window + P&L Basis chips
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+        // Channel Groups comparison section
+        if (channelGroups.isEmpty()) {
+            item {
+                SectionCard(
+                    title = "Channel Groups",
+                    subtitle = "Create custom groups (many-to-many) to track combined P&L, profit factor, drawdown, and verified coverage without duplicating signals.",
+                    action = {
+                        FilledTonalButton(
+                            onClick = {
+                                editingGroup = null
+                                showGroupDialog = true
+                            }
+                        ) {
+                            Text("+ Create Group")
+                        }
+                    }
                 ) {
-                    listOf("all" to "All Time", "today" to "Today", "7d" to "7d", "30d" to "30d").forEach { (k, lbl) ->
-                        FilterChip(
-                            selected = filter.datePreset == k,
-                            onClick = { viewModel.updateAnalyticsFilter { it.copy(datePreset = k) } },
-                            label = { Text(lbl) },
-                            modifier = Modifier.testTag("analytics_date_$k")
-                        )
-                    }
-                    listOf("tp1" to "Basis: TP1", "tp2" to "Basis: TP2", "tp3" to "Basis: TP3", "highest_tp" to "Basis: Best").forEach { (k, lbl) ->
-                        FilterChip(
-                            selected = filter.pnlBasis == k,
-                            onClick = { viewModel.updateAnalyticsFilter { it.copy(pnlBasis = k) } },
-                            label = { Text(lbl) },
-                            modifier = Modifier.testTag("analytics_basis_$k")
-                        )
-                    }
+                    Text(
+                        "No channel groups created yet.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
                 }
-
-                if (rows.isEmpty()) {
-                    Text("No channel analytics match the selected filters.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            }
+        } else {
+            items(groupRows, key = { "grp_${it.groupId}" }) { grp ->
+                val pfInrStr = when {
+                    grp.profitFactorInr != null -> String.format(Locale.US, "%.2f", grp.profitFactorInr)
+                    grp.grossProfitInr > 0.0 -> "∞"
+                    else -> "—"
+                }
+                val pfUsdStr = when {
+                    grp.profitFactorUsd != null -> String.format(Locale.US, "%.2f", grp.profitFactorUsd)
+                    grp.grossProfitUsd > 0.0 -> "∞"
+                    else -> "—"
+                }
+                SectionCard(
+                    title = grp.groupName,
+                    subtitle = grp.description.ifBlank {
+                        val preview = grp.channels.take(4).joinToString(", ")
+                        val extra = if (grp.channels.size > 4) " +${grp.channels.size - 4} more" else ""
+                        if (grp.channels.isEmpty()) "No member channels assigned" else "$preview$extra"
+                    },
+                    action = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            StatusPill(
+                                text = "${grp.memberCount} ch",
+                                bg = SignalBlueContainer,
+                                fg = SignalBlue
+                            )
+                            StatusPill(
+                                text = "Win ${grp.winRate}%",
+                                bg = if (grp.winRate >= 50.0) EmeraldContainer else AmberContainer,
+                                fg = if (grp.winRate >= 50.0) EmeraldAccent else AmberWarn
+                            )
+                            IconButton(
+                                onClick = {
+                                    editingGroup = channelGroups.firstOrNull { it.id == grp.groupId }
+                                    showGroupDialog = true
+                                },
+                                modifier = Modifier.size(28.dp).testTag("edit_group_${grp.groupId}")
+                            ) {
+                                Icon(Icons.Default.Edit, contentDescription = "Edit group", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(
+                            "Signals: ${grp.signalCount} • Trades: ${grp.tradeCount} (Decided: ${grp.decidedTrades})",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                        Text(
+                            "Verified: ${grp.verifiedCount}/${grp.signalCount} (${grp.verifiedCoveragePct}%)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SignalBlue
+                        )
+                    }
+                    Text(
+                        "TP1: ${grp.tp1Hits}  •  TP2: ${grp.tp2Hits}  •  TP3: ${grp.tp3Hits}  •  SL: ${grp.slOnlyHits}  •  Pending: ${grp.pendingCount}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                        color = EmeraldAccent
+                    )
+                    HorizontalDivider(color = NavyBorder)
+                    val hasInrGrp = grp.pnlInr != 0.0 || grp.grossProfitInr > 0.0 || grp.grossLossInr > 0.0
+                    val hasUsdGrp = grp.pnlUsd != 0.0 || grp.grossProfitUsd > 0.0 || grp.grossLossUsd > 0.0
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("$basisLabel Net P&L (INR)", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                            Text(
+                                if (!hasInrGrp && grp.pnlInr == 0.0) "—" else formatPnl(grp.pnlInr, "INR"),
+                                style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+                                color = if (!hasInrGrp && grp.pnlInr == 0.0) TextSecondary else if (grp.pnlInr >= 0.0) EmeraldAccent else CoralRed
+                            )
+                            Text(
+                                if (!hasInrGrp) "PF: — • Avg: — • DD: —"
+                                else "PF: $pfInrStr • Avg: ${formatPnl(grp.avgReturnInr, "INR")} • DD: ${if (grp.maxDrawdownInr > 0.0) formatPnl(-grp.maxDrawdownInr, "INR") else "—"}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                color = TextSecondary
+                            )
+                        }
+                        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("$basisLabel Net P&L (USD)", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                            Text(
+                                if (!hasUsdGrp && grp.pnlUsd == 0.0) "—" else formatPnl(grp.pnlUsd, "USD"),
+                                style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+                                color = if (!hasUsdGrp && grp.pnlUsd == 0.0) TextSecondary else if (grp.pnlUsd >= 0.0) EmeraldAccent else CoralRed
+                            )
+                            Text(
+                                if (!hasUsdGrp) "PF: — • Avg: — • DD: —"
+                                else "PF: $pfUsdStr • Avg: ${formatPnl(grp.avgReturnUsd, "USD")} • DD: ${if (grp.maxDrawdownUsd > 0.0) formatPnl(-grp.maxDrawdownUsd, "USD") else "—"}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                color = TextSecondary
+                            )
+                        }
+                    }
                 }
             }
         }
 
-        items(rows, key = { it.channel }) { ch ->
+        // Calm summary strip & quick channel search/sort
+        item {
+            val totSigs = displayedChannels.sumOf { it.total }
+            val totTp = displayedChannels.sumOf { it.targets }
+            val totSl = displayedChannels.sumOf { it.stops }
+            val totDec = totTp + totSl
+            val ovWin = if (totDec > 0) String.format(Locale.US, "%.1f%%", 100.0 * totTp / totDec) else "—"
+            val totInr = displayedChannels.sumOf { it.pnlInr }
+            val totUsd = displayedChannels.sumOf { it.pnlUsd }
+            SectionCard(
+                title = "Per-Channel Breakdown (${displayedChannels.size})",
+                subtitle = "Signals: $totSigs • Win Rate: $ovWin • Net INR: ${if (totInr == 0.0) "—" else formatPnl(totInr, "INR")} • Net USD: ${if (totUsd == 0.0) "—" else formatPnl(totUsd, "USD")}"
+            ) {
+                OutlinedTextField(
+                    value = analyticsSearch,
+                    onValueChange = { analyticsSearch = it },
+                    label = { Text("Search channel analytics...") },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("analytics_search_input")
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        "total" to "Sort: Signals",
+                        "win_rate" to "Sort: Win %",
+                        "pnl_inr" to "Sort: INR P&L",
+                        "pnl_usd" to "Sort: USD P&L"
+                    ).forEach { (k, lbl) ->
+                        FilterChip(
+                            selected = analyticsSort == k,
+                            onClick = { analyticsSort = k },
+                            label = { Text(lbl) }
+                        )
+                    }
+                }
+                if (displayedChannels.isEmpty()) {
+                    Text(
+                        "No individual channel analytics match the selected filters.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                }
+            }
+        }
+
+        items(displayedChannels, key = { "ch_${it.channel}" }) { ch ->
+            val hasInr = ch.pnlInr != 0.0 || ch.todayPnlInr != 0.0 || ch.categories.any { it in setOf("Index Options", "Stock Options", "MCX") }
+            val hasUsd = ch.pnlUsd != 0.0 || ch.todayPnlUsd != 0.0 || ch.categories.any { it in setOf("Forex", "Crypto") }
+            val chSubtitle = buildList {
+                if (ch.categories.isNotEmpty()) add(ch.categories.joinToString(", "))
+                if (ch.groups.isNotEmpty()) add("Groups: ${ch.groups.joinToString(", ")}")
+            }.joinToString(" • ")
             SectionCard(
                 title = ch.channel,
+                subtitle = chSubtitle.ifBlank { null },
                 action = {
+                    val decided = ch.targets + ch.stops
                     StatusPill(
-                        text = "Win ${ch.winRate}%",
-                        bg = if (ch.winRate >= 50.0) EmeraldContainer else AmberContainer,
-                        fg = if (ch.winRate >= 50.0) EmeraldAccent else AmberWarn
+                        text = if (decided > 0) "Win ${ch.winRate}%" else "No Decided",
+                        bg = if (decided == 0) NavyCardElevated else if (ch.winRate >= 50.0) EmeraldContainer else AmberContainer,
+                        fg = if (decided == 0) TextSecondary else if (ch.winRate >= 50.0) EmeraldAccent else AmberWarn
                     )
                 }
             ) {
@@ -228,23 +515,269 @@ private fun AnalyticsTab(viewModel: MainViewModel) {
                     Column {
                         Text("$basisLabel P&L (INR)", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
                         Text(
-                            formatPnl(ch.pnlInr, "INR"),
+                            if (!hasInr && ch.pnlInr == 0.0) "—" else formatPnl(ch.pnlInr, "INR"),
                             style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
-                            color = if (ch.pnlInr >= 0.0) EmeraldAccent else CoralRed
+                            color = if (!hasInr && ch.pnlInr == 0.0) TextSecondary else if (ch.pnlInr >= 0.0) EmeraldAccent else CoralRed
                         )
                     }
                     Column(horizontalAlignment = Alignment.End) {
                         Text("$basisLabel P&L (USD)", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
                         Text(
-                            formatPnl(ch.pnlUsd, "USD"),
+                            if (!hasUsd && ch.pnlUsd == 0.0) "—" else formatPnl(ch.pnlUsd, "USD"),
                             style = MaterialTheme.typography.titleMedium.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
-                            color = if (ch.pnlUsd >= 0.0) EmeraldAccent else CoralRed
+                            color = if (!hasUsd && ch.pnlUsd == 0.0) TextSecondary else if (ch.pnlUsd >= 0.0) EmeraldAccent else CoralRed
                         )
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun ChannelGroupEditorDialog(
+    initialGroup: ChannelGroupSummary?,
+    availableChannelItems: List<ChannelDirectoryItem>,
+    onDismiss: () -> Unit,
+    onSave: (id: Long?, name: String, description: String, channels: List<String>) -> Unit,
+    onDelete: (id: Long) -> Unit
+) {
+    var name by remember(initialGroup?.id) { mutableStateOf(initialGroup?.name ?: "") }
+    var description by remember(initialGroup?.id) { mutableStateOf(initialGroup?.description ?: "") }
+    var activeCategory by remember(initialGroup?.id) { mutableStateOf("") }
+    var channelSearch by remember(initialGroup?.id) { mutableStateOf("") }
+    var customChannel by remember(initialGroup?.id) { mutableStateOf("") }
+    var selectedChannels by remember(initialGroup?.id) {
+        mutableStateOf(initialGroup?.channels.orEmpty().toSet())
+    }
+    var customAdded by remember(initialGroup?.id) { mutableStateOf(listOf<String>()) }
+
+    val allCandidateItems = remember(availableChannelItems, selectedChannels, customAdded) {
+        val byKey = linkedMapOf<String, ChannelDirectoryItem>()
+        for (it in availableChannelItems) {
+            val clean = it.channel.trim()
+            if (clean.isNotEmpty()) byKey[clean.lowercase(Locale.US)] = it
+        }
+        for (extra in (selectedChannels + customAdded)) {
+            val clean = extra.trim()
+            if (clean.isNotEmpty()) {
+                val key = clean.lowercase(Locale.US)
+                if (key !in byKey) byKey[key] = ChannelDirectoryItem(clean, emptyList(), 0)
+            }
+        }
+        byKey.values.sortedBy { it.channel.lowercase(Locale.US) }
+    }
+
+    val categoryCounts = remember(allCandidateItems) {
+        val counts = linkedMapOf<String, Int>()
+        for (it in allCandidateItems) {
+            val cats = it.categories.ifEmpty { listOf("Uncategorized") }
+            for (c in cats) counts[c] = (counts[c] ?: 0) + 1
+        }
+        val preferred = listOf("Index Options", "Stock Options", "MCX", "Forex", "Crypto")
+        (preferred.filter { it in counts } + counts.keys.filter { it !in preferred }.sorted()).map { it to (counts[it] ?: 0) }
+    }
+
+    val visibleItems = remember(allCandidateItems, activeCategory, channelSearch, selectedChannels) {
+        val q = channelSearch.trim().lowercase(Locale.US)
+        val selLower = selectedChannels.map { it.lowercase(Locale.US) }.toSet()
+        allCandidateItems.filter { it ->
+            val catOk = when (activeCategory) {
+                "" -> true
+                "__SELECTED__" -> it.channel.lowercase(Locale.US) in selLower
+                else -> {
+                    val cats = it.categories.ifEmpty { listOf("Uncategorized") }
+                    cats.any { c -> c.equals(activeCategory, ignoreCase = true) }
+                }
+            }
+            catOk && (q.isEmpty() || it.channel.lowercase(Locale.US).contains(q))
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(if (initialGroup == null) "Create Channel Group" else "Edit '${initialGroup.name}'")
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 500.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Group Name *") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("cg_dialog_name")
+                )
+                OutlinedTextField(
+                    value = description,
+                    onValueChange = { description = it },
+                    label = { Text("Description (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("cg_dialog_desc")
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = customChannel,
+                        onValueChange = { customChannel = it },
+                        label = { Text("Add channel name") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f).testTag("cg_dialog_custom_channel")
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            val clean = customChannel.trim()
+                            if (clean.isNotEmpty()) {
+                                customAdded = customAdded + clean
+                                selectedChannels = selectedChannels + clean
+                                customChannel = ""
+                            }
+                        }
+                    ) {
+                        Text("Add")
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterChip(
+                        selected = activeCategory == "",
+                        onClick = { activeCategory = "" },
+                        label = { Text("All (${allCandidateItems.size})") }
+                    )
+                    categoryCounts.forEach { (cat, cnt) ->
+                        FilterChip(
+                            selected = activeCategory == cat,
+                            onClick = { activeCategory = if (activeCategory == cat) "" else cat },
+                            label = { Text("$cat ($cnt)") }
+                        )
+                    }
+                    FilterChip(
+                        selected = activeCategory == "__SELECTED__",
+                        onClick = { activeCategory = if (activeCategory == "__SELECTED__") "" else "__SELECTED__" },
+                        label = { Text("Selected (${selectedChannels.size})") }
+                    )
+                }
+                OutlinedTextField(
+                    value = channelSearch,
+                    onValueChange = { channelSearch = it },
+                    label = { Text("Filter channels (${visibleItems.size} shown • ${selectedChannels.size} selected)") },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("cg_dialog_search")
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(onClick = {
+                        selectedChannels = selectedChannels + visibleItems.map { it.channel }
+                    }) {
+                        Text("Select visible")
+                    }
+                    TextButton(onClick = {
+                        val visLower = visibleItems.map { it.channel.lowercase(Locale.US) }.toSet()
+                        selectedChannels = selectedChannels.filterNot { it.lowercase(Locale.US) in visLower }.toSet()
+                    }) {
+                        Text("Clear visible")
+                    }
+                    TextButton(onClick = { selectedChannels = emptySet() }) {
+                        Text("Clear all")
+                    }
+                }
+                if (visibleItems.isEmpty()) {
+                    Text(
+                        "No channels match the current category and search filter.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                } else {
+                    visibleItems.forEach { item ->
+                        val ch = item.channel
+                        val isChecked = selectedChannels.any { it.equals(ch, ignoreCase = true) }
+                        val meta = buildList {
+                            if (item.categories.isNotEmpty()) add(item.categories.joinToString(", "))
+                            if (item.signalCount > 0) add("${item.signalCount} sig")
+                        }.joinToString(" • ")
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(NavyInput)
+                                .clickable {
+                                    selectedChannels = if (isChecked) {
+                                        selectedChannels.filterNot { it.equals(ch, ignoreCase = true) }.toSet()
+                                    } else {
+                                        selectedChannels + ch
+                                    }
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = isChecked,
+                                onCheckedChange = { checked ->
+                                    selectedChannels = if (checked) {
+                                        selectedChannels + ch
+                                    } else {
+                                        selectedChannels.filterNot { it.equals(ch, ignoreCase = true) }.toSet()
+                                    }
+                                }
+                            )
+                            Column {
+                                Text(ch, style = MaterialTheme.typography.bodySmall)
+                                if (meta.isNotEmpty()) {
+                                    Text(meta, style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                                }
+                            }
+                        }
+                    }
+                }
+                if (initialGroup != null) {
+                    Text(
+                        "Removing channels or deleting this group keeps all signal & trade history intact.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary
+                    )
+                    OutlinedButton(
+                        onClick = { onDelete(initialGroup.id) },
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = CoralRed),
+                        modifier = Modifier.fillMaxWidth().testTag("cg_dialog_delete")
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Delete Group")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val trimmed = name.trim()
+                    if (trimmed.isNotEmpty()) {
+                        onSave(initialGroup?.id, trimmed, description.trim(), selectedChannels.toList())
+                    }
+                },
+                enabled = name.trim().isNotEmpty(),
+                modifier = Modifier.testTag("cg_dialog_save")
+            ) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
 }
 
 @Composable

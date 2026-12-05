@@ -2,11 +2,13 @@ package com.example.domain.verification
 
 import com.example.domain.model.Candle
 import com.example.domain.model.LegResult
+import com.example.domain.model.NearEntryInfo
 import com.example.domain.model.TradeEvent
 import com.example.domain.model.VerificationResult
 import com.example.domain.model.VerificationTimeline
 import com.example.domain.parser.DefaultRulesEngine
 import java.util.Locale
+import kotlin.math.abs
 
 data class VerifiableSignal(
     val direction: String?,
@@ -315,11 +317,21 @@ object VerificationEngine {
 
         val enteredLegs = legs.filter { it.entered }
         if (enteredLegs.isEmpty()) {
+            val nearEntry = evaluateNearEntryMissedOutcome(
+                entries = entries,
+                entryStartTimesIso = signal.entryStartTimesIso,
+                direction = direction,
+                stopLoss = stopLoss,
+                targets = targets,
+                candles = candles,
+                tolerance = tol,
+                entryCutoffIso = entryCutoffIso
+            )
             return VerificationResult(
                 status = "pending",
                 detail = "Candles checked; entry price not touched yet.",
                 decisionTime = null,
-                timeline = emptyTimeline.copy(legs = legs)
+                timeline = emptyTimeline.copy(legs = legs, nearEntry = nearEntry)
             )
         }
 
@@ -388,6 +400,159 @@ object VerificationEngine {
                 maxTpHit = maxTpHit
             )
         )
+    }
+
+    /**
+     * Scans the `[entryStart, entryCutoff]` window when no entry was filled:
+     * 1. Finds the candle that came closest to entry using direction-aware extremum
+     *    (`candle.low` when BUY stays above entry; `candle.high` when SELL stays below entry;
+     *    otherwise closer of `low`/`high`).
+     * 2. Scans all candles in the window to see whether any TP or SL was touched despite no fill.
+     * 3. If both TP and SL touched in the window, classifies by whichever touched first chronologically.
+     */
+    fun evaluateNearEntryMissedOutcome(
+        entries: List<Double>,
+        entryStartTimesIso: List<String?>,
+        direction: String,
+        stopLoss: Double?,
+        targets: List<Double>,
+        candles: List<Candle>,
+        tolerance: Double,
+        entryCutoffIso: String?
+    ): NearEntryInfo? {
+        if (entries.isEmpty() || candles.isEmpty()) return null
+        val globalStartIso = entryStartTimesIso.filterNotNull().minOrNull()
+        val windowCandles = candles.filter { c ->
+            (globalStartIso == null || c.candleTimestamp >= globalStartIso) &&
+                (entryCutoffIso == null || c.candleTimestamp <= entryCutoffIso)
+        }
+        if (windowCandles.isEmpty()) return null
+
+        var bestPrice: Double? = null
+        var bestTime: String? = null
+        var bestGap: Double? = null
+        var bestTargetEntry = entries.first()
+
+        entries.forEachIndexed { idx, entryVal ->
+            val legStart = entryStartTimesIso.getOrNull(idx) ?: globalStartIso
+            for (c in windowCandles) {
+                if (legStart != null && c.candleTimestamp < legStart) continue
+                val candidate = when {
+                    direction == "BUY" && c.low > entryVal -> c.low
+                    direction == "SELL" && c.high < entryVal -> c.high
+                    else -> {
+                        val dLow = abs(c.low - entryVal)
+                        val dHigh = abs(c.high - entryVal)
+                        if (dLow <= dHigh) c.low else c.high
+                    }
+                }
+                val gap = DefaultRulesEngine.roundValue(abs(candidate - entryVal), 6)
+                if (bestGap == null || gap < bestGap) {
+                    bestGap = gap
+                    bestPrice = candidate
+                    bestTime = c.candleTimestamp
+                    bestTargetEntry = entryVal
+                }
+            }
+        }
+        if (bestPrice == null || bestTime == null || bestGap == null) return null
+
+        val hitTpIndices = linkedSetOf<Int>()
+        var firstTpTime: String? = null
+        var firstSlTime: String? = null
+
+        for (c in windowCandles) {
+            val ts = c.candleTimestamp
+            if (stopLoss != null && firstSlTime == null && touched(c, stopLoss, tolerance)) {
+                firstSlTime = ts
+            }
+            targets.forEachIndexed { tIdx, tVal ->
+                if (tIdx !in hitTpIndices && touched(c, tVal, tolerance)) {
+                    hitTpIndices.add(tIdx)
+                    if (firstTpTime == null) firstTpTime = ts
+                }
+            }
+        }
+
+        val maxTp = hitTpIndices.map { it + 1 }.maxOrNull() ?: 0
+        val slTouched = firstSlTime != null
+        val (missedOutcome, firstOutcomeTime) = when {
+            maxTp > 0 && slTouched -> {
+                if (firstTpTime!! < firstSlTime!!) {
+                    "missed_entry_tp" to firstTpTime
+                } else {
+                    "missed_entry_sl" to firstSlTime
+                }
+            }
+            maxTp > 0 -> "missed_entry_tp" to firstTpTime
+            slTouched -> "missed_entry_sl" to firstSlTime
+            else -> "none" to null
+        }
+
+        return NearEntryInfo(
+            closestPrice = bestPrice,
+            closestTime = bestTime,
+            gap = bestGap,
+            targetEntry = bestTargetEntry,
+            missedOutcome = missedOutcome,
+            maxTpTouched = maxTp,
+            slTouched = slTouched,
+            firstOutcomeTime = firstOutcomeTime
+        )
+    }
+
+    /**
+     * Builds informational timeline/chart events when finalizing a missed-entry TP/SL outcome.
+     * Never used for P&L or leg entry tracking.
+     */
+    fun buildNearEntryEvents(
+        near: NearEntryInfo,
+        targets: List<Double>,
+        stopLoss: Double?,
+        candles: List<Candle>,
+        tolerance: Double,
+        entryStartIso: String?,
+        entryCutoffIso: String?
+    ): List<TradeEvent> {
+        val out = mutableListOf<TradeEvent>()
+        out += TradeEvent(
+            type = "near_entry",
+            label = "Closest to Entry (${DefaultRulesEngine.formatG(near.closestPrice)}, Δ${DefaultRulesEngine.formatG(near.gap)})",
+            price = near.closestPrice,
+            candleTime = near.closestTime,
+            leg = 1
+        )
+        val hitTpIndices = linkedSetOf<Int>()
+        var slRecorded = false
+        for (c in candles) {
+            val ts = c.candleTimestamp
+            if (entryStartIso != null && ts < entryStartIso) continue
+            if (entryCutoffIso != null && ts > entryCutoffIso) break
+            targets.forEachIndexed { tIdx, tVal ->
+                if (tIdx !in hitTpIndices && touched(c, tVal, tolerance)) {
+                    hitTpIndices.add(tIdx)
+                    out += TradeEvent(
+                        type = "missed_tp_hit",
+                        label = "Missed TP${tIdx + 1} (No Entry)",
+                        price = tVal,
+                        candleTime = ts,
+                        leg = 1
+                    )
+                }
+            }
+            if (!slRecorded && stopLoss != null && touched(c, stopLoss, tolerance)) {
+                slRecorded = true
+                out += TradeEvent(
+                    type = "missed_sl_hit",
+                    label = "Missed SL (No Entry)",
+                    price = stopLoss,
+                    candleTime = ts,
+                    leg = 1
+                )
+            }
+        }
+        out.sortBy { it.candleTime }
+        return out
     }
 
     /** Compatibility wrapper matching legacy test_app.py imports (`verify`). */

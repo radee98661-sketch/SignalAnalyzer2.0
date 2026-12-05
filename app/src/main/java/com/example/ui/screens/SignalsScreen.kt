@@ -77,6 +77,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.repository.EnrichedSignal
 import com.example.data.repository.SignalChartData
 import com.example.domain.model.FilteredPnlSummary
+import com.example.domain.parser.DefaultRulesEngine
 import com.example.ui.components.ApiHealthAlertBanner
 import com.example.ui.components.DirectionPill
 import com.example.ui.components.FullscreenOhlcDialog
@@ -150,6 +151,9 @@ fun SignalsScreen(
             if (filter.status.isNotEmpty()) {
                 val statusLabel = when (filter.status) {
                     "manual_needed" -> "Manual Needed"
+                    "missed_entry_hit" -> "Near Entry (TP/SL)"
+                    "missed_entry_tp" -> "Near Entry → TP"
+                    "missed_entry_sl" -> "Near Entry → SL"
                     "entry_not_hit" -> "No Entry (Closed)"
                     "needs_review" -> "Needs Review"
                     "scheduled" -> "Monitoring"
@@ -822,6 +826,14 @@ private fun SignalAccordionCard(
                 // Visual TP/SL Price Journey Ladder Rail
                 SignalLadderRail(sig = sig)
 
+                val nearPrice = r.closestEntryPrice
+                val nearGap = r.closestEntryGap
+                val nearPctVal = sig.closestEntryPct
+                val nearDeltaLabel = if (nearGap != null) {
+                    val pts = DefaultRulesEngine.formatG(nearGap)
+                    if (nearPctVal != null) "Δ$pts / $nearPctVal%" else "Δ$pts"
+                } else null
+
                 // Status Pills + Quick Fix trigger for needs_review
                 Row(
                     modifier = Modifier
@@ -837,7 +849,8 @@ private fun SignalAccordionCard(
                         closedBySlAfterTp = sig.closedBySlAfterTp,
                         maxTpHit = sig.maxTpHit,
                         monitoringPhase = sig.monitoringPhase,
-                        parsingStatus = r.parsingStatus
+                        parsingStatus = r.parsingStatus,
+                        nearDeltaLabel = nearDeltaLabel
                     )
                     MonitoringPhasePill(sig.monitoringPhase)
                     if (r.parsingStatus == "needs_review") {
@@ -859,6 +872,17 @@ private fun SignalAccordionCard(
                 }
 
                 LevelPnlStrip(sig = sig, activeBasis = activePnlBasis)
+
+                if (r.verificationStatus in setOf("entry_not_hit", "missed_entry_tp", "missed_entry_sl") && nearPrice != null) {
+                    val gapStr = nearGap?.let { DefaultRulesEngine.formatG(it) } ?: "0"
+                    val pctStr = nearPctVal?.let { " ($it%)" } ?: ""
+                    val entryLbl = r.entryPrice?.let { DefaultRulesEngine.formatG(it) } ?: "—"
+                    Text(
+                        text = "Closest Candle: ${DefaultRulesEngine.formatG(nearPrice)} • Δ$gapStr pts$pctStr from Entry $entryLbl • 0 P&L",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                        color = if (r.verificationStatus == "entry_not_hit") TextSecondary else AmberWarn
+                    )
+                }
             }
 
             // Spring-animated Expandable Detail Section

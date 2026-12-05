@@ -84,7 +84,12 @@ data class SignalJoinedRow(
     @ColumnInfo(name = "tp3_pnl_amount") val tp3PnlAmount: Double? = 0.0,
     @ColumnInfo(name = "highest_tp_pnl_amount") val highestTpPnlAmount: Double? = 0.0,
     @ColumnInfo(name = "sl_pnl_amount") val slPnlAmount: Double? = 0.0,
-    @ColumnInfo(name = "tp_levels_json") val tpLevelsJson: String? = null
+    @ColumnInfo(name = "tp_levels_json") val tpLevelsJson: String? = null,
+    @ColumnInfo(name = "closest_entry_price") val closestEntryPrice: Double? = null,
+    @ColumnInfo(name = "closest_entry_time") val closestEntryTime: String? = null,
+    @ColumnInfo(name = "closest_entry_gap") val closestEntryGap: Double? = null,
+    @ColumnInfo(name = "missed_tp_level") val missedTpLevel: Int? = null,
+    @ColumnInfo(name = "missed_outcome_time") val missedOutcomeTime: String? = null
 )
 
 data class NotificationJoinedRow(
@@ -175,6 +180,21 @@ data class DistinctSignalSymbol(
     val category: String?,
     val symbol: String?,
     @ColumnInfo(name = "option_type") val optionType: String?
+)
+
+data class ChannelCategoryCountRow(
+    val channel: String?,
+    val category: String?,
+    @ColumnInfo(name = "signal_count") val signalCount: Int
+)
+
+data class ChannelGroupSummaryRow(
+    val id: Long,
+    val name: String,
+    val description: String?,
+    @ColumnInfo(name = "created_at") val createdAt: String,
+    @ColumnInfo(name = "updated_at") val updatedAt: String,
+    @ColumnInfo(name = "member_count") val memberCount: Int
 )
 
 @Dao
@@ -298,6 +318,20 @@ interface CoreDao {
     @Query("SELECT DISTINCT channel FROM raw_notifications WHERE channel IS NOT NULL AND channel <> '' ORDER BY channel")
     suspend fun getDistinctChannels(): List<String>
 
+    @Query(
+        "SELECT TRIM(channel) AS channel, TRIM(COALESCE(category, '')) AS category, COUNT(*) AS signal_count " +
+            "FROM raw_notifications " +
+            "WHERE channel IS NOT NULL AND TRIM(channel) <> '' " +
+            "GROUP BY LOWER(TRIM(channel)), LOWER(TRIM(COALESCE(category, '')))"
+    )
+    suspend fun getChannelCategoryCounts(): List<ChannelCategoryCountRow>
+
+    @Query("SELECT * FROM channels WHERE name IS NOT NULL AND TRIM(name) <> '' ORDER BY name")
+    suspend fun getRegisteredChannels(): List<ChannelEntity>
+
+    @Query("SELECT name FROM channels WHERE name IS NOT NULL AND TRIM(name) <> '' ORDER BY name")
+    suspend fun getRegisteredChannelNames(): List<String>
+
     @Query("SELECT DISTINCT channel FROM raw_notifications WHERE channel IS NOT NULL AND channel <> '' AND LOWER(category) IN (:aliases) ORDER BY channel")
     suspend fun getDistinctChannelsByCategoryAliases(aliases: List<String>): List<String>
 
@@ -391,7 +425,8 @@ interface CoreDao {
             "tr.entry_hit_at, tr.target_hit_at, tr.stop_loss_hit_at, tr.events_json, tr.detail AS trade_detail, " +
             "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
             "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
-            "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json " +
+            "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json, " +
+            "tr.closest_entry_price, tr.closest_entry_time, tr.closest_entry_gap, tr.missed_tp_level, tr.missed_outcome_time " +
             "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
             "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
             "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
@@ -421,7 +456,8 @@ interface CoreDao {
             "tr.entry_hit_at, tr.target_hit_at, tr.stop_loss_hit_at, tr.events_json, tr.detail AS trade_detail, " +
             "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
             "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
-            "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json " +
+            "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json, " +
+            "tr.closest_entry_price, tr.closest_entry_time, tr.closest_entry_gap, tr.missed_tp_level, tr.missed_outcome_time " +
             "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
             "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
             "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
@@ -497,7 +533,8 @@ interface CoreDao {
             "tr.entry_hit_at, tr.target_hit_at, tr.stop_loss_hit_at, tr.events_json, tr.detail AS trade_detail, " +
             "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
             "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
-            "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json " +
+            "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json, " +
+            "tr.closest_entry_price, tr.closest_entry_time, tr.closest_entry_gap, tr.missed_tp_level, tr.missed_outcome_time " +
             "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
             "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
             "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
@@ -513,7 +550,8 @@ interface CoreDao {
             "tr.entry_hit_at, tr.target_hit_at, tr.stop_loss_hit_at, tr.events_json, tr.detail AS trade_detail, " +
             "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
             "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
-            "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json " +
+            "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json, " +
+            "tr.closest_entry_price, tr.closest_entry_time, tr.closest_entry_gap, tr.missed_tp_level, tr.missed_outcome_time " +
             "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
             "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
             "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
@@ -532,7 +570,8 @@ interface CoreDao {
             "tr.entry_hit_at, tr.target_hit_at, tr.stop_loss_hit_at, tr.events_json, tr.detail AS trade_detail, " +
             "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
             "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
-            "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json " +
+            "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json, " +
+            "tr.closest_entry_price, tr.closest_entry_time, tr.closest_entry_gap, tr.missed_tp_level, tr.missed_outcome_time " +
             "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
             "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
             "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
@@ -969,10 +1008,12 @@ interface VerificationDao {
     @Query(
         "INSERT INTO trade_results(signal_id, entry_hit_at, target_hit_at, stop_loss_hit_at, events_json, result, detail, " +
             "pnl_amount, pnl_currency, trades_count, legs_json, max_tp_hit, all_targets_hit, closed_by_sl_after_tp, " +
-            "tp1_pnl_amount, tp2_pnl_amount, tp3_pnl_amount, highest_tp_pnl_amount, sl_pnl_amount, tp_levels_json, updated_at) " +
+            "tp1_pnl_amount, tp2_pnl_amount, tp3_pnl_amount, highest_tp_pnl_amount, sl_pnl_amount, tp_levels_json, " +
+            "closest_entry_price, closest_entry_time, closest_entry_gap, missed_tp_level, missed_outcome_time, updated_at) " +
             "VALUES(:signalId, :entryHitAt, :targetHitAt, :stopLossHitAt, :eventsJson, :result, :detail, " +
             ":pnlAmount, :pnlCurrency, :tradesCount, :legsJson, :maxTpHit, :allTargetsHit, :closedBySlAfterTp, " +
-            ":tp1PnlAmount, :tp2PnlAmount, :tp3PnlAmount, :highestTpPnlAmount, :slPnlAmount, :tpLevelsJson, :updatedAt) " +
+            ":tp1PnlAmount, :tp2PnlAmount, :tp3PnlAmount, :highestTpPnlAmount, :slPnlAmount, :tpLevelsJson, " +
+            ":closestEntryPrice, :closestEntryTime, :closestEntryGap, :missedTpLevel, :missedOutcomeTime, :updatedAt) " +
             "ON CONFLICT(signal_id) DO UPDATE SET entry_hit_at=excluded.entry_hit_at, target_hit_at=excluded.target_hit_at, " +
             "stop_loss_hit_at=excluded.stop_loss_hit_at, events_json=excluded.events_json, result=excluded.result, detail=excluded.detail, " +
             "pnl_amount=excluded.pnl_amount, pnl_currency=excluded.pnl_currency, trades_count=excluded.trades_count, " +
@@ -980,7 +1021,9 @@ interface VerificationDao {
             "closed_by_sl_after_tp=excluded.closed_by_sl_after_tp, tp1_pnl_amount=excluded.tp1_pnl_amount, " +
             "tp2_pnl_amount=excluded.tp2_pnl_amount, tp3_pnl_amount=excluded.tp3_pnl_amount, " +
             "highest_tp_pnl_amount=excluded.highest_tp_pnl_amount, sl_pnl_amount=excluded.sl_pnl_amount, " +
-            "tp_levels_json=excluded.tp_levels_json, updated_at=excluded.updated_at"
+            "tp_levels_json=excluded.tp_levels_json, closest_entry_price=excluded.closest_entry_price, " +
+            "closest_entry_time=excluded.closest_entry_time, closest_entry_gap=excluded.closest_entry_gap, " +
+            "missed_tp_level=excluded.missed_tp_level, missed_outcome_time=excluded.missed_outcome_time, updated_at=excluded.updated_at"
     )
     suspend fun upsertTradeResult(
         signalId: Long,
@@ -1003,7 +1046,12 @@ interface VerificationDao {
         highestTpPnlAmount: Double,
         slPnlAmount: Double,
         tpLevelsJson: String,
-        updatedAt: String
+        updatedAt: String,
+        closestEntryPrice: Double? = null,
+        closestEntryTime: String? = null,
+        closestEntryGap: Double? = null,
+        missedTpLevel: Int? = null,
+        missedOutcomeTime: String? = null
     )
 
     @Query("SELECT * FROM trade_results")
@@ -1028,4 +1076,54 @@ interface VerificationDao {
         tpLevelsJson: String,
         updatedAt: String
     )
+}
+
+@Dao
+interface ChannelGroupDao {
+
+    @Query(
+        "SELECT g.id, g.name, g.description, g.created_at, g.updated_at, " +
+            "COUNT(m.channel_name) AS member_count " +
+            "FROM channel_groups g " +
+            "LEFT JOIN channel_group_members m ON m.group_id = g.id " +
+            "GROUP BY g.id " +
+            "ORDER BY LOWER(g.name) ASC, g.id ASC"
+    )
+    suspend fun getGroupSummaries(): List<ChannelGroupSummaryRow>
+
+    @Query("SELECT * FROM channel_groups WHERE id = :id LIMIT 1")
+    suspend fun getGroupById(id: Long): ChannelGroupEntity?
+
+    @Query("SELECT * FROM channel_groups WHERE LOWER(TRIM(name)) = LOWER(TRIM(:name)) LIMIT 1")
+    suspend fun getGroupByNameIgnoreCase(name: String): ChannelGroupEntity?
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertGroup(group: ChannelGroupEntity): Long
+
+    @Query("UPDATE channel_groups SET name = :name, description = :description, updated_at = :updatedAt WHERE id = :id")
+    suspend fun updateGroup(id: Long, name: String, description: String?, updatedAt: String): Int
+
+    @Query("UPDATE channel_groups SET updated_at = :updatedAt WHERE id = :id")
+    suspend fun touchGroup(id: Long, updatedAt: String): Int
+
+    @Query("DELETE FROM channel_groups WHERE id = :id")
+    suspend fun deleteGroupById(id: Long): Int
+
+    @Query("SELECT channel_name FROM channel_group_members WHERE group_id = :groupId ORDER BY LOWER(channel_name) ASC")
+    suspend fun getGroupMemberNames(groupId: Long): List<String>
+
+    @Query("SELECT * FROM channel_group_members ORDER BY group_id ASC, LOWER(channel_name) ASC")
+    suspend fun getAllMemberships(): List<ChannelGroupMemberEntity>
+
+    @Query("SELECT DISTINCT channel_name FROM channel_group_members WHERE TRIM(channel_name) <> '' ORDER BY LOWER(channel_name) ASC")
+    suspend fun getDistinctAssignedChannelNames(): List<String>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertMembers(members: List<ChannelGroupMemberEntity>)
+
+    @Query("DELETE FROM channel_group_members WHERE group_id = :groupId AND LOWER(TRIM(channel_name)) IN (:normalizedChannels)")
+    suspend fun deleteMembersByNormalizedNames(groupId: Long, normalizedChannels: List<String>): Int
+
+    @Query("DELETE FROM channel_group_members WHERE group_id = :groupId")
+    suspend fun clearGroupMembers(groupId: Long): Int
 }

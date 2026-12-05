@@ -33,6 +33,40 @@ data class ChannelEntity(
 )
 
 @Entity(
+    tableName = "channel_groups",
+    indices = [Index(value = ["name"], unique = true, name = "idx_channel_groups_name")]
+)
+data class ChannelGroupEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val name: String,
+    val description: String? = null,
+    @ColumnInfo(name = "created_at") val createdAt: String,
+    @ColumnInfo(name = "updated_at") val updatedAt: String
+)
+
+@Entity(
+    tableName = "channel_group_members",
+    primaryKeys = ["group_id", "channel_name"],
+    foreignKeys = [
+        ForeignKey(
+            entity = ChannelGroupEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["group_id"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [
+        Index(value = ["channel_name"], name = "idx_group_member_channel"),
+        Index(value = ["group_id"], name = "idx_group_member_group")
+    ]
+)
+data class ChannelGroupMemberEntity(
+    @ColumnInfo(name = "group_id") val groupId: Long,
+    @ColumnInfo(name = "channel_name") val channelName: String,
+    @ColumnInfo(name = "added_at") val addedAt: String
+)
+
+@Entity(
     tableName = "raw_notifications",
     indices = [
         Index(value = ["notification_id"], unique = true),
@@ -278,6 +312,11 @@ data class TradeResultEntity(
     @ColumnInfo(name = "highest_tp_pnl_amount", defaultValue = "0.0") val highestTpPnlAmount: Double = 0.0,
     @ColumnInfo(name = "sl_pnl_amount", defaultValue = "0.0") val slPnlAmount: Double = 0.0,
     @ColumnInfo(name = "tp_levels_json", defaultValue = "'[]'") val tpLevelsJson: String = "[]",
+    @ColumnInfo(name = "closest_entry_price") val closestEntryPrice: Double? = null,
+    @ColumnInfo(name = "closest_entry_time") val closestEntryTime: String? = null,
+    @ColumnInfo(name = "closest_entry_gap") val closestEntryGap: Double? = null,
+    @ColumnInfo(name = "missed_tp_level") val missedTpLevel: Int? = null,
+    @ColumnInfo(name = "missed_outcome_time") val missedOutcomeTime: String? = null,
     @ColumnInfo(name = "updated_at") val updatedAt: String
 )
 

@@ -213,4 +213,78 @@ class VerificationEngineTest {
         assertEquals(102.0, marketRes.timeline.legs.first().entryPrice, 0.0001)
         assertEquals(8.0, marketRes.timeline.legs.first().pointsPnl, 0.0001)
     }
+
+    @Test
+    fun `near-entry BUY pullback detects closest candle low across full window and classifies TP touch`() {
+        val sig = VerifiableSignal(
+            direction = "BUY",
+            entryPrice = 100.0,
+            stopLoss = 90.0,
+            targets = listOf(110.0, 120.0)
+        )
+        val candles = listOf(
+            candle("2026-01-01T00:10:00Z", 106.0, 111.0, 104.0, 110.5), // TP1 touched first, low=104
+            candle("2026-01-01T02:00:00Z", 105.0, 108.0, 101.2, 106.0), // Even closer later in 6h window (low=101.2)
+            candle("2026-01-01T07:00:00Z", 102.0, 125.0, 99.0, 122.0)   // Past 6h cutoff -> ignored
+        )
+        val res = VerificationEngine.verifyDetailed(sig, candles, entryCutoffIso = "2026-01-01T06:00:00Z")
+        // Never fills or closes early inside engine
+        assertEquals("pending", res.status)
+        assertTrue(res.timeline.legs.none { it.entered })
+
+        val near = res.timeline.nearEntry!!
+        assertEquals("missed_entry_tp", near.missedOutcome)
+        assertEquals(101.2, near.closestPrice, 0.0001)
+        assertEquals("2026-01-01T02:00:00Z", near.closestTime)
+        assertEquals(1.2, near.gap, 0.0001)
+        assertEquals(1, near.maxTpTouched)
+        assertFalse(near.slTouched)
+        assertEquals("2026-01-01T00:10:00Z", near.firstOutcomeTime)
+    }
+
+    @Test
+    fun `near-entry SELL bounce picks candle high and classifies chronological first touch when both TP and SL touch`() {
+        val sellSig = VerifiableSignal(
+            direction = "SELL",
+            entryPrice = 200.0,
+            stopLoss = 210.0,
+            targets = listOf(180.0)
+        )
+        // SELL candles stay below 200 (near bounce up to 198.5) and hit TP 180
+        val sellCandles = listOf(
+            candle("2026-01-01T01:00:00Z", 195.0, 198.5, 194.0, 196.0),
+            candle("2026-01-01T02:00:00Z", 196.0, 197.0, 179.0, 181.0)
+        )
+        val sellRes = VerificationEngine.verifyDetailed(sellSig, sellCandles, entryCutoffIso = "2026-01-01T06:00:00Z")
+        val sellNear = sellRes.timeline.nearEntry!!
+        assertEquals("missed_entry_tp", sellNear.missedOutcome)
+        assertEquals(198.5, sellNear.closestPrice, 0.0001)
+        assertEquals(1.5, sellNear.gap, 0.0001)
+
+        // BUY signal where price gaps without touching 100: SL hits first at 01:00, TP hits later at 03:00 -> missed_entry_sl
+        val buySig = VerifiableSignal(direction = "BUY", entryPrice = 100.0, stopLoss = 90.0, targets = listOf(110.0))
+        val slFirstCandles = listOf(
+            candle("2026-01-01T01:00:00Z", 95.0, 96.0, 89.0, 91.0),    // SL touched (high 96 < 100)
+            candle("2026-01-01T03:00:00Z", 104.0, 112.0, 103.0, 111.0) // TP touched later (low 103 > 100)
+        )
+        val slFirstRes = VerificationEngine.verifyDetailed(buySig, slFirstCandles, entryCutoffIso = "2026-01-01T06:00:00Z")
+        val slNear = slFirstRes.timeline.nearEntry!!
+        assertEquals("missed_entry_sl", slNear.missedOutcome)
+        assertEquals("2026-01-01T01:00:00Z", slNear.firstOutcomeTime)
+        assertEquals(1, slNear.maxTpTouched)
+        assertTrue(slNear.slTouched)
+
+        val events = VerificationEngine.buildNearEntryEvents(
+            near = slNear,
+            targets = buySig.targets,
+            stopLoss = buySig.stopLoss,
+            candles = slFirstCandles,
+            tolerance = 0.0,
+            entryStartIso = "2026-01-01T00:00:00Z",
+            entryCutoffIso = "2026-01-01T06:00:00Z"
+        )
+        assertTrue(events.any { it.type == "near_entry" })
+        assertTrue(events.any { it.type == "missed_sl_hit" })
+        assertTrue(events.any { it.type == "missed_tp_hit" })
+    }
 }

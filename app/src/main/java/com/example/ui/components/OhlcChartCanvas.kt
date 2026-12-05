@@ -182,8 +182,12 @@ fun OhlcChartCanvas(
             val isTp = ev.type == "tp_hit"
             val isSlAfterTp = ev.type == "sl_after_tp"
             val isSl = ev.type == "sl_hit" || ev.type == "ambiguous"
+            val isNearMiss = ev.type in setOf("near_entry", "missed_tp_hit", "missed_sl_hit")
             val lbl = when {
                 ev.type == "entry_hit" -> ev.leg?.let { "E$it" } ?: "ENTRY"
+                ev.type == "near_entry" -> "NEAR"
+                ev.type == "missed_tp_hit" -> "~TP"
+                ev.type == "missed_sl_hit" -> "~SL"
                 isTp -> ev.label.substringBefore(" ")
                 isSlAfterTp -> "SL*"
                 isSl -> "SL"
@@ -194,7 +198,7 @@ fun OhlcChartCanvas(
                 label = lbl,
                 color = when {
                     isTp -> EmeraldAccent
-                    isSlAfterTp -> AmberWarn
+                    isSlAfterTp || isNearMiss -> AmberWarn
                     isSl -> CoralRed
                     else -> SignalBlue
                 },

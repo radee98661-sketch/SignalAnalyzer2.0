@@ -537,3 +537,51 @@ pre{white-space:pre-wrap;color:#b9cbef;background:#0b1324;padding:12px;border-ra
   .inbox-back-btn{display:inline-flex}
   .inbox-chat-search{width:130px}
 }
+
+.cg-editor{background:var(--well);border:1px solid var(--line-active);border-radius:12px;padding:15px;margin-bottom:16px}
+.cg-cat-pills{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+.cg-cat-pill{display:inline-flex;align-items:center;gap:5px;padding:5px 11px;border-radius:999px;border:1px solid #26385d;background:#0c1427;color:var(--muted);font-size:11.5px;font-weight:600;cursor:pointer;transition:all .14s}
+.cg-cat-pill:hover{border-color:var(--line-active);color:var(--text);background:#121e38}
+.cg-cat-pill.active{background:#142d4c;border-color:#60a5fa;color:#e7edf9}
+.cg-cat-pill span{font-family:var(--mono);font-size:10.5px;opacity:.8}
+.cg-checklist{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:7px;max-height:260px;overflow-y:auto;padding:9px;background:#091020;border:1px solid var(--line);border-radius:9px}
+.cg-check-item{display:flex;align-items:flex-start;gap:8px;padding:7px 9px;border-radius:8px;background:#101a32;border:1px solid #203152;cursor:pointer;font-size:12px;color:var(--text);transition:border-color .12s,background .12s}
+.cg-check-item:hover{border-color:var(--line-active);background:#152240}
+.cg-check-item.is-checked{background:#122a44;border-color:#3b82f6}
+.cg-check-item input{width:auto;margin:2px 0 0;flex-shrink:0}
+.cg-item-body{min-width:0;display:grid;gap:2px}
+.cg-item-name{font-weight:600;word-break:break-word}
+.cg-item-meta{font-size:10.5px;color:var(--muted);font-family:var(--mono)}
+.cg-member-pills{display:flex;flex-wrap:wrap;gap:4px;max-width:280px;margin-top:4px}
+.cg-pill{display:inline-block;padding:2px 7px;border-radius:999px;background:#14223d;border:1px solid #293e68;color:#cbd5e1;font-size:10.5px;white-space:nowrap}
+
+/* Eye-friendly Analytics KPI strip & calm table */
+.analytics-kpi-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin-bottom:14px}
+.akpi-card{background:linear-gradient(180deg,rgba(22,33,58,0.6) 0%,var(--well) 100%);border:1px solid #223354;border-radius:10px;padding:11px 13px}
+.akpi-card .akpi-lbl{font-size:11px;color:var(--muted);letter-spacing:.2px}
+.akpi-card .akpi-val{margin-top:4px;font-size:18px;font-weight:700;font-family:var(--mono);font-variant-numeric:tabular-nums;color:var(--text)}
+.akpi-card .akpi-val.green-txt{color:var(--accent)}
+.akpi-card .akpi-val.red{color:var(--red)}
+.analytics-table-wrap{max-height:540px;overflow:auto;border:1px solid #1e2d4a;border-radius:9px;background:#0b1222}
+.analytics-table-wrap table{margin:0}
+.analytics-table-wrap thead th{position:sticky;top:0;z-index:2;background:#10192e;border-bottom:1px solid #2a3e64;color:#a5b4cf;font-size:11.5px;padding:10px 12px}
+.analytics-table-wrap tbody tr:nth-child(even){background:rgba(255,255,255,0.016)}
+.analytics-table-wrap tbody tr:hover{background:rgba(96,165,250,0.06)}
+.analytics-table-wrap td{padding:10px 12px;font-size:12.5px}
+th.num,td.num{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums}
+th.sortable{cursor:pointer;user-select:none}
+th.sortable:hover{color:#fff}
+th.sortable.sort-active{color:var(--blue)}
+.val-dim{color:var(--dim)}
+.val-pos{color:var(--accent);font-weight:700}
+.val-neg{color:var(--red);font-weight:700}
+.win-pill{display:inline-block;padding:2px 8px;border-radius:999px;font-family:var(--mono);font-size:11.5px;font-weight:700}
+.win-pill.w-hi{background:rgba(98,214,165,0.14);color:#7ae0b5;border:1px solid rgba(98,214,165,0.35)}
+.win-pill.w-mid{background:rgba(96,165,250,0.14);color:#8ec0fc;border:1px solid rgba(96,165,250,0.35)}
+.win-pill.w-low{background:rgba(255,114,133,0.14);color:#ff8ea0;border:1px solid rgba(255,114,133,0.32)}
+.win-pill.w-none{background:rgba(107,124,157,0.14);color:var(--muted);border:1px solid rgba(107,124,157,0.28)}
+.ch-cell-title{font-weight:600;color:var(--text)}
+.ch-cell-tags{display:flex;flex-wrap:wrap;gap:4px;margin-top:3px}
+.ch-cat-tag{font-size:10px;padding:1px 6px;border-radius:5px;background:#13213c;color:#93c5fd;border:1px solid #243b66}
+.ch-grp-tag{font-size:10px;padding:1px 6px;border-radius:5px;background:#132c28;color:#7ae0b5;border:1px solid #215147}
+.near-entry-line{margin-top:4px;font-size:11px;font-family:var(--mono);color:#ffcf86}

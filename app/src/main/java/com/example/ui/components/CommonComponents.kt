@@ -261,7 +261,8 @@ fun VerificationStatusPill(
     closedBySlAfterTp: Boolean = false,
     maxTpHit: Int = 0,
     monitoringPhase: String = "",
-    parsingStatus: String = ""
+    parsingStatus: String = "",
+    nearDeltaLabel: String? = null
 ) {
     val (label, bg, fg) = when {
         parsingStatus == "waiting_setup" -> Triple("Waiting for Setup", AmberContainer, AmberWarn)
@@ -276,7 +277,21 @@ fun VerificationStatusPill(
             Triple("TP$maxTpHit Hit", EmeraldContainer, EmeraldAccent)
         status == "target_hit" -> Triple("TP Hit", EmeraldContainer, EmeraldAccent)
         status == "stop_loss_hit" -> Triple("SL Hit", CoralContainer, CoralRed)
-        status == "entry_not_hit" -> Triple("No Entry (Closed)", NavyCardElevated, TextSecondary)
+        status == "missed_entry_tp" -> Triple(
+            if (nearDeltaLabel != null) "Near $nearDeltaLabel → TP" else "Near Entry → TP",
+            AmberContainer,
+            AmberWarn
+        )
+        status == "missed_entry_sl" -> Triple(
+            if (nearDeltaLabel != null) "Near $nearDeltaLabel → SL" else "Near Entry → SL",
+            AmberContainer,
+            AmberWarn
+        )
+        status == "entry_not_hit" -> Triple(
+            if (nearDeltaLabel != null) "No Entry ($nearDeltaLabel)" else "No Entry (Closed)",
+            NavyCardElevated,
+            TextSecondary
+        )
         status == "entry_hit" && monitoringPhase == "expired" ->
             Triple("Entry Hit · Closed", NavyCardElevated, TextSecondary)
         status == "entry_hit" -> Triple("Entry Hit", SignalBlueContainer, SignalBlue)

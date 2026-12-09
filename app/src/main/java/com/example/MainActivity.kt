@@ -18,6 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CandlestickChart
+import androidx.compose.material.icons.filled.CompareArrows
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
@@ -46,6 +47,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.screens.MarketAndAnalyticsScreen
+import com.example.ui.screens.MultiStrikeComparisonScreen
 import com.example.ui.screens.OverviewScreen
 import com.example.ui.screens.SettingsAndServerScreen
 import com.example.ui.screens.SignalsScreen
@@ -63,6 +65,7 @@ private data class NavDestination(
 private val TopDestinations = listOf(
     NavDestination("overview", "Overview", Icons.Default.Dashboard),
     NavDestination("signals", "Signals", Icons.Default.CandlestickChart),
+    NavDestination("multistrike", "Compare", Icons.Default.CompareArrows),
     NavDestination("markets", "Markets", Icons.Default.Analytics),
     NavDestination("tools", "Tools", Icons.Default.Build),
     NavDestination("server", "Server", Icons.Default.Settings)
@@ -156,16 +159,17 @@ fun SignalAnalyzerRoot(viewModel: MainViewModel = viewModel()) {
                     when (currentIndex) {
                         0 -> OverviewScreen(
                             viewModel = viewModel,
-                            onNavigateToServer = { currentIndex = 4 },
+                            onNavigateToServer = { currentIndex = 5 },
                             onNavigateToSignals = { currentIndex = 1 },
-                            onNavigateToMarkets = { currentIndex = 2 }
+                            onNavigateToMarkets = { currentIndex = 3 }
                         )
                         1 -> SignalsScreen(
                             viewModel = viewModel,
-                            onNavigateToMarkets = { currentIndex = 2 }
+                            onNavigateToMarkets = { currentIndex = 3 }
                         )
-                        2 -> MarketAndAnalyticsScreen(viewModel = viewModel)
-                        3 -> ToolsScreen(viewModel = viewModel)
+                        2 -> MultiStrikeComparisonScreen(viewModel = viewModel)
+                        3 -> MarketAndAnalyticsScreen(viewModel = viewModel)
+                        4 -> ToolsScreen(viewModel = viewModel)
                         else -> SettingsAndServerScreen(
                             viewModel = viewModel,
                             onRequestNotificationPermission = ::requestNotifPermissionThen

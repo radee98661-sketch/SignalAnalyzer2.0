@@ -398,8 +398,8 @@ class ProviderFailoverManager(
     }
 
     fun shouldFailover(category: String, httpCode: Int?): Boolean {
-        if (category in setOf("quota_exceeded", "rate_limited", "auth_error")) return true
-        if (httpCode != null && (httpCode == 429 || httpCode == 401 || httpCode == 403 || httpCode >= 500)) return true
+        if (category in setOf("quota_exceeded", "rate_limited", "auth_error", "plan_restricted")) return true
+        if (httpCode != null && httpCode != 404 && (httpCode == 429 || httpCode == 401 || httpCode == 403 || httpCode >= 500)) return true
         return false
     }
 
@@ -460,7 +460,8 @@ class ProviderFailoverManager(
                     }
                 }
             }
-            category == "auth_error" || httpCode == 401 || httpCode == 403 -> {
+            category !in setOf("plan_restricted", "invalid_symbol") &&
+                (category == "auth_error" || httpCode == 401 || httpCode == 403) -> {
                 // Broken API key/login — pause this slot for 15m so backup takes traffic cleanly
                 now.plus(Duration.ofMinutes(15))
             }

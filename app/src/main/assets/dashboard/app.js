@@ -7,6 +7,7 @@ let wsReconnectTimer = null;
 let wsRefreshTimer = null;
 let wsHealthTimer = null;
 let currentView = 'overview';
+let activeBatchOp = null;
 const pendingWsBatch = {
   types: new Set(),
   signalIds: new Set(),
@@ -87,6 +88,13 @@ function connectWebSocket() {
         showAuthModal('WebSocket authorization failed.');
         return;
       }
+      if (msg.type === 'batch.progress') {
+        try {
+          const p = typeof msg.detail === 'string' ? JSON.parse(msg.detail) : (msg.detail || {});
+          updateBatchProgressUi(p);
+        } catch (_) {}
+        return;
+      }
       // API health updates should NEVER force a Signals list/chart refresh
       if (msg.type === 'api.health.changed') {
         clearTimeout(wsHealthTimer);
@@ -94,6 +102,9 @@ function connectWebSocket() {
           loadApiHealth().catch(() => {});
           if (currentView === 'logs') loadLogs().catch(() => {});
         }, 500);
+        return;
+      }
+      if (activeBatchOp && (msg.type === 'signal.changed' || msg.type === 'schedule.changed' || msg.type === 'market.cache.changed')) {
         return;
       }
       // Coalesce data events and preserve which signal IDs / cache keys changed
@@ -195,12 +206,13 @@ function bars(d) {
     : '<p class="muted">No data yet.</p>';
 }
 
-let sf = { category: '', channel: '', status: '', tp_filter: '', pnl_basis: 'tp1', date_from: '', date_to: '', notification_filter: 'primary' };
+let sf = { group_id: '', category: '', channel: '', status: '', tp_filter: '', pnl_basis: 'tp1', entry_mode: 'combined', execution_mode: 'standard', date_from: '', date_to: '', notification_filter: 'primary' };
+let signalGroupsCache = [];
 let signalSearchQuery = '';
-let af = { group_id: '', category: '', channel: '', date_from: '', date_to: '', pnl_basis: 'tp1' };
-let gf = { group_id: '', category: '', verification_status: '', date_from: '', date_to: '', pnl_basis: 'tp1' };
+let af = { group_id: '', category: '', channel: '', date_from: '', date_to: '', pnl_basis: 'tp1', entry_mode: 'combined', execution_mode: 'standard' };
+let gf = { group_id: '', category: '', verification_status: '', date_from: '', date_to: '', pnl_basis: 'tp1', entry_mode: 'combined', execution_mode: 'standard' };
 let cgState = { editingId: null, groups: [], availableChannels: [], channelItems: [], activeCategory: '', selectedChannels: new Set(), visibleChannels: [] };
-let analyticsTableState = { rows: [], basisLbl: 'TP1', search: '', sortBy: 'total', sortDir: 'desc' };
+let analyticsTableState = { rows: [], basisLbl: 'TP1', entryLbl: 'Default', search: '', sortBy: 'total', sortDir: 'desc' };
 let selectedSignals = new Set();
 let expandedSignals = new Set();
 let chartCache = new Map();
@@ -374,7 +386,11 @@ function statusBadge(status, isManualNeeded, isAutoScheduled, closedBySlAfterTp 
     target_hit: ['TP Hit', 'badge-green'],
     stop_loss_hit: ['SL Hit', 'badge-red'],
     entry_hit: ['Entry Hit', 'badge-blue'],
+    breakeven_closed: ['BE Closed (0 P&L)', 'badge-green'],
+    missed_reentry: ['Missed Re-entry (Flat)', 'badge-muted'],
+    breakeven_waiting: ['Flat · Wait Re-entry', 'badge-blue'],
     ambiguous: ['Ambiguous', 'badge-orange'],
+    manual_review: ['Manual Review (Pre-Entry)', 'badge-orange'],
     awaiting_market_data: ['Awaiting Data', 'badge-orange'],
     historical_data_missing: ['No Historical Data', 'badge-muted'],
     pending: [
@@ -428,38 +444,61 @@ function pnlBadge(amount, currency, tradesCount) {
 
 function buildLegsHtml(r) {
   const legs = Array.isArray(r.legs) ? r.legs : [];
-  if (!legs.length) return '';
+  const avgLeg = r.average_leg || null;
+  if (!legs.length && !avgLeg) return '';
+  const fmtLegCard = (lg, labelText, isAvgMain = false) => {
+    const entered = Boolean(lg.entered);
+    const isManualRev = lg.outcome === 'manual_review';
+    const isAnalysisOnly = Boolean(lg.analysis_only);
+    const countsInPnl = entered && !isManualRev && !isAnalysisOnly;
+    const showMoney = entered && !isManualRev;
+    const mPnl = Number(lg.money_pnl || 0);
+    const pnlCls = !countsInPnl ? 'muted' : mPnl > 0 ? 'green-txt' : mPnl < 0 ? 'red' : 'muted';
+    const baseStatusLbl = !entered
+      ? 'Not triggered'
+      : isManualRev
+        ? 'Manual Review (Pre-Entry TP/SL · 0 P&L)'
+      : lg.outcome === 'target_hit'
+        ? `TP${Math.max(...(lg.targets_hit || [1]))} Hit @ ${lg.exit_price}`
+        : lg.outcome === 'stop_loss_hit'
+          ? `SL Hit @ ${lg.exit_price}`
+          : lg.outcome === 'breakeven_closed'
+            ? `BE Closed @ ${lg.exit_price ?? lg.entry_price} (0 P&L)`
+            : lg.outcome === 'missed_reentry'
+              ? `Missed Re-entry while flat (0 P&L)`
+              : lg.outcome === 'breakeven_waiting'
+                ? 'Flat (Waiting Re-entry)'
+          : lg.outcome === 'ambiguous'
+            ? 'Ambiguous candle'
+            : 'Open (Monitoring)';
+    const showBeMeta = (r.execution_mode || sf.execution_mode || 'standard') !== 'standard';
+    const beMeta = (showBeMeta && lg.breakeven_confidence_score != null)
+      ? `<div class="leg-meta" style="margin-top:4px"><span style="color:${lg.breakeven_confidence_tier === 'HIGH' ? '#62d6a5' : lg.breakeven_confidence_tier === 'MEDIUM' ? '#60a5fa' : '#f59e0b'}">${lg.breakeven_cycles > 0 ? `BE&times;${esc(lg.breakeven_cycles)}` : 'BE Skipped (Strict)'} &bull; ${esc(lg.breakeven_confidence_tier || '')} (${esc(lg.breakeven_confidence_score)}/100) &bull; Dwell ${esc(lg.breakeven_dwell_bars || 0)}m, Buf ${esc(lg.breakeven_peak_buffer_pts || 0)}, Pullback ${esc(lg.breakeven_pullback_bars || 0)}m</span></div>`
+      : '';
+    const statusLbl = isAnalysisOnly ? `${baseStatusLbl} · Analysis Only (Post-TP)` : baseStatusLbl;
+    return `
+      <div class="leg-item ${countsInPnl ? 'leg-active' : 'leg-idle'}" ${isAvgMain ? 'style="border-color:rgba(245,158,11,0.55)"' : ''}>
+        <div class="leg-head">
+          <b ${isAvgMain ? 'style="color:#f59e0b"' : ''}>${esc(labelText)}: ${esc(lg.entry_price)}</b>
+          <span class="${pnlCls}"><b>${showMoney ? esc(fmtPnl(mPnl, lg.currency || r.pnl_currency)) : '—'}</b></span>
+        </div>
+        <div class="leg-meta">
+          <span>${esc(statusLbl)}</span>
+          ${lg.position_label ? `<span>Size: ${esc(lg.position_label)}</span>` : ''}
+        </div>${beMeta}
+      </div>`;
+  };
+  const avgCard = avgLeg ? fmtLegCard(avgLeg, 'Average Entry (Analysis)', true) : '';
+  const legCards = legs.map(lg => {
+    const isRefLeg = Number(lg.leg) === 1 && r.reference_entry_price != null && Math.abs(Number(lg.entry_price) - Number(r.reference_entry_price)) < 1e-8;
+    const legLabel = isRefLeg ? 'Entry 1 (Ref)' : `Entry ${lg.leg}`;
+    return fmtLegCard(lg, legLabel, false);
+  }).join('');
   return `
     <div class="legs-box">
-      <div class="legs-title">Entry Legs &amp; Position P&amp;L (${r.trades_count || 0} of ${legs.length} triggered)</div>
+      <div class="legs-title">Entry Breakdown — Entry 1, Entry 2 &amp; Average Entry (Analysis)</div>
       <div class="legs-grid">
-        ${legs.map(lg => {
-          const entered = Boolean(lg.entered);
-          const mPnl = Number(lg.money_pnl || 0);
-          const pnlCls = !entered ? 'muted' : mPnl > 0 ? 'green-txt' : mPnl < 0 ? 'red' : 'muted';
-          const statusLbl = !entered
-            ? 'Not triggered'
-            : lg.outcome === 'target_hit'
-              ? `TP${Math.max(...(lg.targets_hit || [1]))} Hit @ ${lg.exit_price}`
-              : lg.outcome === 'stop_loss_hit'
-                ? `SL Hit @ ${lg.exit_price}`
-                : lg.outcome === 'ambiguous'
-                  ? 'Ambiguous candle'
-                  : 'Open (Monitoring)';
-          const isRefLeg = Number(lg.leg) === 1 && r.reference_entry_price != null && Math.abs(Number(lg.entry_price) - Number(r.reference_entry_price)) < 1e-8;
-          const legLabel = isRefLeg ? 'Entry 1 (Ref)' : `Entry ${lg.leg}`;
-          return `
-            <div class="leg-item ${entered ? 'leg-active' : 'leg-idle'}">
-              <div class="leg-head">
-                <b>${esc(legLabel)}: ${esc(lg.entry_price)}</b>
-                <span class="${pnlCls}"><b>${entered ? esc(fmtPnl(mPnl, lg.currency || r.pnl_currency)) : '—'}</b></span>
-              </div>
-              <div class="leg-meta">
-                <span>${esc(statusLbl)}</span>
-                ${lg.position_label ? `<span>Size: ${esc(lg.position_label)}</span>` : ''}
-              </div>
-            </div>`;
-        }).join('')}
+        ${legCards}${avgCard}
       </div>
     </div>`;
 }
@@ -472,7 +511,9 @@ function buildTimelineHtml(r) {
   let slEvent = null;
   let slAfterTpEvent = null;
   let ambEvent = null;
+  const preEntryEvents = [];
   for (const ev of events) {
+    if (ev.type === 'pre_entry_tp' || ev.type === 'pre_entry_sl') preEntryEvents.push(ev);
     if (ev.type === 'entry_hit') entryEvents.push(ev);
     if (ev.type === 'tp_hit') {
       const m = String(ev.label || '').match(/TP(\d+)/i);
@@ -524,6 +565,13 @@ function buildTimelineHtml(r) {
     steps.push({ state: slEvent ? 'loss' : 'wait', title: 'Stop Loss (SL)', price: r.stop_loss != null ? `${r.stop_loss}` : 'None parsed', time: slEvent ? fmtDateTime(slEvent.candle_time) : 'Not hit' });
   }
   if (ambEvent) steps.push({ state: 'warn', title: 'Ambiguous Candle', price: 'TP & SL in same 1m bar', time: fmtDateTime(ambEvent.candle_time) });
+  preEntryEvents.forEach(ev => {
+    steps.push({ state: 'warn', title: `${ev.label || 'Pre-Entry Touch'} (Before Entry)`, price: ev.price != null ? `${ev.price}` : '—', time: fmtDateTime(ev.candle_time) });
+  });
+  events.filter(ev => ['breakeven_armed', 'breakeven_exit', 'reentry_hit', 'breakeven_closed', 'breakeven_rejected'].includes(ev.type)).forEach(ev => {
+    const st = ev.type === 'breakeven_rejected' ? 'warn' : (ev.type === 'reentry_hit' ? 'done' : 'win');
+    steps.push({ state: st, title: ev.label || ev.type, price: ev.price != null ? `${ev.price}` : '—', time: fmtDateTime(ev.candle_time) });
+  });
   return `<div class="timeline-track">${steps.map(st => `
     <div class="tl-step tl-${st.state}">
       <div class="tl-dot"></div>
@@ -547,7 +595,7 @@ function computeChartSignature(chartData, signalObj = null) {
     .map(e => `${e.type || ''}:${e.candle_time || ''}:${e.price ?? ''}:${e.label || ''}:${e.leg ?? ''}`)
     .join(';');
   const lvlSig = `${chartData.entry_price ?? ''}|${(chartData.additional_entries || []).join(',')}|${chartData.stop_loss ?? ''}|${(chartData.targets || []).join(',')}|${chartData.direction || ''}|${chartData.notification_time || ''}|${chartData.reference_signal_time || ''}|${chartData.reference_entry_price ?? ''}`;
-  const metaSig = `${chartData.provider || ''}|${chartData.trading_symbol || ''}|${chartData.resolved_symbol || ''}`;
+  const metaSig = `${chartData.provider || ''}|${chartData.trading_symbol || ''}|${chartData.resolved_symbol || ''}|${chartData.expired_notice || ''}`;
   const hdrSig = signalObj
     ? `${signalObj.symbol || ''}|${signalObj.direction || ''}|${signalObj.verification_status || ''}|${signalObj.max_tp_hit || 0}|${signalObj.closed_by_sl_after_tp ? 1 : 0}|${signalObj.is_manual_needed ? 1 : 0}|${signalObj.is_auto_scheduled ? 1 : 0}|${signalObj.trades_count || 0}`
     : '';
@@ -781,7 +829,7 @@ class CandlestickChartController {
       const isTp = ev.type === 'tp_hit';
       const isSlAfterTp = ev.type === 'sl_after_tp';
       const isSl = ev.type === 'sl_hit' || ev.type === 'ambiguous';
-      const isNearMiss = ev.type === 'near_entry' || ev.type === 'missed_tp_hit' || ev.type === 'missed_sl_hit';
+      const isNearMiss = ev.type === 'near_entry' || ev.type === 'missed_tp_hit' || ev.type === 'missed_sl_hit' || ev.type === 'pre_entry_tp' || ev.type === 'pre_entry_sl';
       const shortLbl = ev.type === 'entry_hit'
         ? (ev.leg ? `E${ev.leg}` : 'ENTRY')
         : ev.type === 'near_entry'
@@ -790,14 +838,28 @@ class CandlestickChartController {
             ? '~TP'
             : ev.type === 'missed_sl_hit'
               ? '~SL'
+              : ev.type === 'pre_entry_tp'
+                ? 'PRE-TP'
+                : ev.type === 'pre_entry_sl'
+                  ? 'PRE-SL'
               : isTp
                 ? String(ev.label || 'TP').split(' ')[0]
                 : isSlAfterTp
                   ? 'SL*'
+                  : ev.type === 'breakeven_armed'
+                    ? 'BE+'
+                    : ev.type === 'breakeven_exit'
+                      ? 'BE0'
+                      : ev.type === 'reentry_hit'
+                        ? 'RE2'
+                        : ev.type === 'breakeven_closed'
+                          ? 'BEx'
+                          : ev.type === 'breakeven_rejected'
+                            ? '!BE'
                   : isSl
                     ? 'SL'
                     : ev.label;
-      const col = isTp ? '#62d6a5' : (isSlAfterTp || isNearMiss) ? '#f59e0b' : isSl ? '#ff7285' : '#60a5fa';
+      const col = (isTp || ev.type === 'breakeven_exit' || ev.type === 'breakeven_closed') ? '#62d6a5' : (isSlAfterTp || isNearMiss || ev.type === 'breakeven_rejected') ? '#f59e0b' : isSl ? '#ff7285' : '#60a5fa';
       addMarker(idx, shortLbl, col, ev.price ?? this.candles[idx].close, `${ev.label} @ ${ev.price ?? ''} (${fmtDateTime(ev.candle_time)})`);
     }
   }
@@ -841,16 +903,29 @@ class CandlestickChartController {
 
     if (!this.candles.length) {
       const label = chartData.trading_symbol ? `${chartData.trading_symbol} (token ${chartData.resolved_symbol})` : (chartData.resolved_symbol || chartData.symbol || '');
-      const reasonHtml = chartData.detail ? `<div style="margin-top:6px;color:#ffbb66">${esc(chartData.detail)}</div>` : '';
+      const noticeTxt = chartData.expired_notice || chartData.detail || '';
+      const noticeColor = chartData.expired_notice ? '#f87171' : '#ffbb66';
+      const reasonHtml = noticeTxt ? `<div style="margin-top:6px;color:${noticeColor}">${esc(noticeTxt)}</div>` : '';
       this.emptyBox.innerHTML = `No cached 1m candles yet for <b>${esc(label)}</b> (${esc(chartData.provider)}).${reasonHtml}`;
       this.emptyBox.style.display = 'block';
       this.holder.style.display = 'none';
-      if (this.hoverOut) this.hoverOut.textContent = `No cached 1m candles yet (${chartData.provider || ''})`;
+      if (this.hoverOut) this.hoverOut.textContent = chartData.expired_notice ? chartData.expired_notice : `No cached 1m candles yet (${chartData.provider || ''})`;
       return true;
     }
 
     this.emptyBox.style.display = 'none';
     this.holder.style.display = '';
+    let expBanner = this.container.querySelector('.expired-chart-banner');
+    if (chartData.expired_notice) {
+      if (!expBanner) {
+        expBanner = document.createElement('div');
+        expBanner.className = 'expired-chart-banner';
+        this.container.insertBefore(expBanner, this.holder);
+      }
+      expBanner.textContent = chartData.expired_notice;
+    } else if (expBanner) {
+      expBanner.remove();
+    }
 
     this._rebuildDerivedSeries();
     this.minVisible = Math.min(8, this.candles.length);
@@ -1088,6 +1163,9 @@ class CandlestickChartController {
       Math.abs(Number(chartData.entry_price) - Number(chartData.reference_entry_price)) < 1e-8;
     drawLevel(chartData.entry_price, e1IsRef ? 'E1 (Ref)' : 'E1', e1IsRef ? '#f59e0b' : '#60a5fa');
     (chartData.additional_entries || []).forEach((eVal, i) => drawLevel(eVal, `E${i + 2}`, '#60a5fa'));
+    if ((chartData.additional_entries || []).length > 0 && chartData.average_entry_price != null) {
+      drawLevel(chartData.average_entry_price, 'AVG', '#f59e0b');
+    }
     drawLevel(chartData.stop_loss, 'SL', '#ff7285');
     (chartData.targets || []).forEach((tVal, i) => drawLevel(tVal, `TP${i + 1}`, '#62d6a5'));
     for (let i = startIdx; i <= endIdx; i++) {
@@ -1242,7 +1320,7 @@ function computeCardChartSignature(r) {
   const evSig = (r.events || []).map(e => `${e.type}:${e.candle_time}:${e.price}:${e.label}`).join(';');
   return [
     r.id, r.updated_at || '', r.symbol || '', r.direction || '', r.entry_mode || '',
-    r.entry_price ?? '', (r.additional_entries || []).join(','), r.stop_loss ?? '', (r.targets || []).join(','),
+    r.entry_price ?? '', r.average_entry_price ?? '', (r.additional_entries || []).join(','), r.stop_loss ?? '', (r.targets || []).join(','),
     r.option_type || '', r.strike_price ?? '', r.expiry_date || '',
     r.verification_status || '', r.max_tp_hit || 0, r.closed_by_sl_after_tp ? 1 : 0,
     r.notification_time || '', evSig
@@ -1250,29 +1328,52 @@ function computeCardChartSignature(r) {
 }
 
 function computeCardSignature(r, pnlBasis) {
-  const legsSig = (r.legs || []).map(l => `${l.leg}:${l.outcome}:${l.money_pnl}:${(l.targets_hit || []).join(',')}`).join(';');
+  const avgLeg = r.average_leg || {};
+  const legsSig = (r.legs || []).map(l => `${l.leg}:${l.outcome}:${l.money_pnl}:${(l.targets_hit || []).join(',')}:${l.breakeven_cycles || 0}:${l.breakeven_confidence_score ?? ''}`).join(';');
+  const avgSig = `${avgLeg.entry_price ?? ''}:${avgLeg.outcome || ''}:${avgLeg.money_pnl ?? ''}:${(avgLeg.targets_hit || []).join(',')}:${avgLeg.breakeven_cycles || 0}`;
   const evSig = (r.events || []).map(e => `${e.type}:${e.candle_time}:${e.price}:${e.label}`).join(';');
   const tpSig = (r.tp_levels || []).map(t => `${t.index}:${t.hit ? 1 : 0}:${t.money_pnl}`).join(';');
   return [
     r.id, r.updated_at || '', r.symbol || '', r.direction || '', r.entry_mode || '',
-    r.entry_price ?? '', (r.additional_entries || []).join(','), r.stop_loss ?? '', (r.targets || []).join(','),
+    r.entry_price ?? '', r.average_entry_price ?? '', (r.additional_entries || []).join(','), r.stop_loss ?? '', (r.targets || []).join(','),
     r.option_type || '', r.strike_price ?? '', r.expiry_date || '',
     r.parsing_status || '', r.parsing_explanation || '', r.verification_status || '',
-    r.final_result || '', r.basis_pnl_amount ?? '', r.pnl_amount ?? '', r.pnl_currency || '',
+    r.final_result || '', r.basis_pnl_amount ?? '', r.pnl_amount ?? '', r.entry1_pnl_amount ?? '', r.entry2_pnl_amount ?? '', r.avg_entry_pnl_amount ?? '', r.pnl_currency || '',
+    r.entry_mode_filter || 'combined', r.execution_mode || sf.execution_mode || 'standard',
+    r.breakeven_cycles || 0, r.breakeven_confidence_score ?? '', r.breakeven_confidence_tier || '',
     r.trades_count || 0, r.max_tp_hit || 0, r.all_targets_hit ? 1 : 0, r.closed_by_sl_after_tp ? 1 : 0,
     r.monitoring_phase || '', r.age_minutes ?? '', r.is_manual_needed ? 1 : 0, r.is_auto_scheduled ? 1 : 0,
     r.is_historical ? 1 : 0, r.next_scheduled_at || '', r.status_reason || '',
     r.channel || '', r.category || '', r.notification_time || '', r.reference_signal_time || '', r.reference_entry_price ?? '',
     r.closest_entry_price ?? '', r.closest_entry_gap ?? '', r.closest_entry_pct ?? '', r.missed_tp_level ?? '', r.message || '',
-    pnlBasis || 'tp1', legsSig, evSig, tpSig
+    pnlBasis || 'tp1', avgSig, legsSig, evSig, tpSig
   ].join('|');
+}
+
+function formatScaleLabel(factor) {
+  if (factor == null || !isFinite(factor) || factor <= 0) return '';
+  const exp = Math.round(Math.log10(factor));
+  if (exp < 0) return `÷${Math.pow(10, -exp).toLocaleString('en-US')}`;
+  if (exp > 0) return `×${Math.pow(10, exp).toLocaleString('en-US')}`;
+  return '×1';
+}
+
+function formatRawLevelsSummary(raw) {
+  if (!raw || typeof raw !== 'object') return '';
+  const entries = [raw.entry_price, ...(Array.isArray(raw.additional_entries) ? raw.additional_entries : [])].filter(v => v != null);
+  const tps = Array.isArray(raw.targets) ? raw.targets : [];
+  const parts = [];
+  if (entries.length) parts.push(`E: ${entries.join(', ')}`);
+  if (raw.stop_loss != null) parts.push(`SL: ${raw.stop_loss}`);
+  if (tps.length) parts.push(`TP: ${tps.join(' / ')}`);
+  return parts.join(' | ');
 }
 
 function buildCardHeaderInnerHtml(r, isExpanded, isChecked) {
   const dirClass = r.direction === 'BUY' ? 'dir-buy' : r.direction === 'SELL' ? 'dir-sell' : 'dir-none';
   const isMarketNow = r.entry_mode === 'market_now';
   const isEdited = isEditedSignal(r);
-  const needsReview = r.parsing_status === 'needs_review';
+  const needsReview = r.parsing_status === 'needs_review' || r.manual_review_status === 'required' || r.verification_status === 'manual_review';
   const optionMeta = (r.strike_price || r.option_type) ? ` ${r.strike_price || ''} ${r.option_type || ''}` : '';
   const showNearLine = ['entry_not_hit', 'missed_entry_tp', 'missed_entry_sl'].includes(r.verification_status) && r.closest_entry_price != null;
   const nearPct = r.closest_entry_pct != null
@@ -1281,6 +1382,8 @@ function buildCardHeaderInnerHtml(r, isExpanded, isChecked) {
   const nearHtml = showNearLine
     ? `<div class="near-entry-line">Closest Candle: ${esc(fmtCompactPrice(r.closest_entry_price))} (&Delta;${esc(fmtCompactPrice(r.closest_entry_gap))} pts${esc(nearPct)} from Entry ${esc(fmtCompactPrice(r.entry_price))}) &bull; 0 P&amp;L</div>`
     : '';
+  const dteCls = r.is_expired_contract ? 'dte-expired' : (r.is_expiry_day || (r.dte_days != null && r.dte_days <= 1) ? 'dte-expiry-day' : 'dte-active');
+  const dteBadgeHtml = r.dte_label ? `<span class="dte-pill ${dteCls}" title="Resolved expiry: ${esc(r.resolved_expiry_date || r.expiry_date || '')}">${esc(r.dte_label)}</span>` : '';
   return `
       <label class="card-check" onclick="event.stopPropagation()">
         <input class="signal-select" data-id="${r.id}" type="checkbox" ${isChecked ? 'checked' : ''}>
@@ -1290,8 +1393,10 @@ function buildCardHeaderInnerHtml(r, isExpanded, isChecked) {
           <span class="card-id">#${r.id}</span>
           <strong class="card-symbol">${esc(r.symbol || 'UNPARSED')}${esc(optionMeta)}</strong>
           ${r.direction ? `<span class="dir-pill ${dirClass}">${esc(r.direction)}</span>` : ''}
+          ${dteBadgeHtml}
           ${isMarketNow ? '<span class="micro-badge micro-mkt">MKT</span>' : ''}
           ${r.reference_signal_time ? '<span class="micro-badge micro-edited">REF</span>' : ''}
+          ${r.price_scale_factor != null ? `<span class="micro-badge micro-mkt" title="Auto decimal scaled vs market candles">SCALED ${esc(formatScaleLabel(r.price_scale_factor))}</span>` : ''}
           ${isEdited ? '<span class="micro-badge micro-edited">EDITED</span>' : ''}
           <span class="cat-pill">${esc(r.category || '')}</span>
           <span class="card-channel">${esc(r.channel || '')}</span>
@@ -1302,8 +1407,17 @@ function buildCardHeaderInnerHtml(r, isExpanded, isChecked) {
         ${nearHtml}
       </div>
       <div class="card-right-badges">
-        ${pnlBadge(r.basis_pnl_amount ?? r.pnl_amount, r.pnl_currency, r.trades_count)}
+        ${(() => {
+          const mode = r.entry_mode_filter || 'combined';
+          const modeTrades = mode === 'combined'
+            ? r.trades_count
+            : (mode === 'avg'
+              ? (r.average_leg?.entered ? 1 : 0)
+              : ((r.legs || []).find(l => Number(l.leg) === (mode === 'entry1' ? 1 : 2))?.entered ? 1 : 0));
+          return pnlBadge(r.basis_pnl_amount ?? r.pnl_amount, r.pnl_currency, modeTrades);
+        })()}
         ${phaseBadge(r.monitoring_phase)}
+        ${(r.execution_mode || sf.execution_mode || 'standard') !== 'standard' && r.breakeven_cycles > 0 ? `<span class="pill ${r.breakeven_confidence_tier === 'HIGH' ? 'badge-green' : r.breakeven_confidence_tier === 'MEDIUM' ? 'badge-blue' : 'badge-orange'}">BE&times;${esc(r.breakeven_cycles)}${r.breakeven_confidence_score != null ? ` ${esc(r.breakeven_confidence_tier || '')} ${esc(r.breakeven_confidence_score)}` : ''}</span>` : ''}
         ${needsReview ? `<button type="button" class="quick-fix-chip" data-quick-fix="${r.id}">Quick Fix &#x270E;</button>` : ''}
         ${statusBadge(r.verification_status, r.is_manual_needed, r.is_auto_scheduled, r.closed_by_sl_after_tp, r.max_tp_hit, r.monitoring_phase, r.parsing_status, r)}
         <span class="chevron">${isExpanded ? '▲' : '▼'}</span>
@@ -1317,7 +1431,7 @@ function buildCardStatusHtml(r) {
   const nearStrip = r.closest_entry_price != null
     ? `<div style="margin-top:4px;color:#ffbb66"><b>Near Entry (No Fill):</b> Closest candle ${esc(fmtCompactPrice(r.closest_entry_price))}${r.closest_entry_gap != null ? ` (&Delta;${esc(fmtCompactPrice(r.closest_entry_gap))} pts${r.entry_price ? ` / ${((Number(r.closest_entry_gap) / Number(r.entry_price)) * 100).toFixed(2)}%` : ''} from Entry ${esc(fmtCompactPrice(r.entry_price))})` : ''}${r.closest_entry_time ? ` at ${esc(fmtShortTime(r.closest_entry_time))}` : ''} &bull; Not counted in P&amp;L</div>`
     : '';
-  const isWarn = r.is_manual_needed || r.parsing_status === 'waiting_setup' || r.verification_status === 'missed_entry_tp' || r.verification_status === 'missed_entry_sl';
+  const isWarn = r.is_manual_needed || r.parsing_status === 'waiting_setup' || r.verification_status === 'missed_entry_tp' || r.verification_status === 'missed_entry_sl' || r.verification_status === 'manual_review';
   return `
       <div class="status-banner ${isWarn ? 'banner-warn' : 'banner-info'}">
         <b>Status &amp; Schedule:</b> ${esc(r.status_reason)}
@@ -1336,11 +1450,14 @@ function buildCardParsedHtml(r) {
             <div><span>Direction</span><b>${esc(r.direction || '—')}</b></div>
             <div><span>Entry 1</span><b>${esc(r.entry_price ?? (isMarketNow ? 'Market Now' : '—'))}</b></div>
             <div><span>Extra Entries</span><b>${esc((r.additional_entries || []).join(', ') || '—')}</b></div>
+            <div><span>Average Entry</span><b>${esc(r.average_entry_price ?? r.entry_price ?? '—')}</b></div>
             <div><span>Stop Loss</span><b>${esc(r.stop_loss ?? '—')}</b></div>
             <div><span>Targets</span><b>${esc(targetsText)}</b></div>
             <div><span>Realized P&amp;L</span><b>${r.trades_count ? esc(fmtPnl(r.pnl_amount, r.pnl_currency)) : '—'}</b></div>
-            <div><span>Option</span><b>${esc([r.option_type, r.strike_price, r.expiry_date].filter(Boolean).join(' ') || '—')}</b></div>
+            <div><span>Option &amp; DTE</span><b>${esc([r.option_type, r.strike_price, r.resolved_expiry_date || r.expiry_date, r.dte_label].filter(Boolean).join(' • ') || '—')}</b></div>
+            <div><span>Lot Size</span><b>${r.lot_size != null ? esc(`${r.lot_size} (${r.lot_size_source || 'default'})`) : '—'}</b></div>
           </div>
+          ${r.price_scale_factor != null && r.raw_levels ? `<p style="font-size:11px;margin:8px 0 0;color:#60a5fa"><b>Decimal Scaled (${esc(formatScaleLabel(r.price_scale_factor))}):</b> Raw (${esc(formatRawLevelsSummary(r.raw_levels))})</p>` : ''}
           <p class="muted" style="font-size:11px;margin:8px 0 0">${esc(r.parsing_explanation || '')}</p>`;
 }
 
@@ -1354,7 +1471,7 @@ function buildCardRawHtml(r) {
 function createSignalCardElement(r) {
   const isExpanded = expandedSignals.has(r.id);
   const isChecked = selectedSignals.has(r.id);
-  const needsReview = r.parsing_status === 'needs_review';
+  const needsReview = r.parsing_status === 'needs_review' || r.manual_review_status === 'required' || r.verification_status === 'manual_review';
   const card = document.createElement('div');
   card.className = `signal-card ${isExpanded ? 'open' : ''} ${needsReview ? 'card-needs-review' : ''}`;
   card.dataset.cardId = String(r.id);
@@ -1698,7 +1815,7 @@ function renderSignalTable(data, options = {}) {
 }
 
 async function openSignalInManagement(signalId) {
-  sf = { category: '', channel: '', status: '', tp_filter: '', pnl_basis: 'tp1', date_from: '', date_to: '', notification_filter: 'all' };
+  sf = { group_id: '', category: '', channel: '', status: '', tp_filter: '', pnl_basis: 'tp1', entry_mode: 'avg', date_from: '', date_to: '', notification_filter: 'all' };
   signalSearchQuery = '';
   if ($('#signal-search')) $('#signal-search').value = '';
   expandedSignals.add(Number(signalId));
@@ -1714,7 +1831,7 @@ function closeReviewDrawer() {
 }
 
 function openReviewQueue() {
-  const queue = lastSignalsData.filter(r => r.parsing_status === 'needs_review').map(r => r.id);
+  const queue = lastSignalsData.filter(r => r.parsing_status === 'needs_review' || r.manual_review_status === 'required' || r.verification_status === 'manual_review').map(r => r.id);
   reviewQueueMode = true;
   reviewQueueIds = queue;
   reviewQueueIdx = 0;
@@ -1802,6 +1919,7 @@ async function reviewParse(id, queueIds = null) {
           </div>
         </div>
         <pre class="raw-msg-box" style="max-height:150px">${esc(s.message || '')}</pre>
+        ${s.price_scale_factor != null && s.raw_levels ? `<div style="font-size:11px;color:#60a5fa;background:rgba(59,130,246,0.1);padding:6px 8px;border-radius:6px"><b>Decimal Scaled (${esc(formatScaleLabel(s.price_scale_factor))}):</b> Raw (${esc(formatRawLevelsSummary(s.raw_levels))})</div>` : ''}
         ${s.parsing_explanation ? `<div style="font-size:11px;color:var(--orange)"><b>Parser:</b> ${esc(s.parsing_explanation)}</div>` : ''}
       </div>
 
@@ -1844,6 +1962,7 @@ async function reviewParse(id, queueIds = null) {
 
         <div class="review-drawer-foot">
           <button type="button" id="modal-reparse-btn">&#x2728; Re-parse Auto</button>
+          ${s.price_scale_factor != null && s.raw_levels ? `<button type="button" id="modal-revert-scale-btn">Revert to Raw</button>` : ''}
           <button type="submit" class="primary" id="qf-save-verify-btn">${reviewQueueMode && reviewQueueIds.length > 1 ? 'Save, Verify &amp; Next &rarr;' : 'Save &amp; Verify Now'}</button>
         </div>
       </form>
@@ -1889,6 +2008,15 @@ async function reviewParse(id, queueIds = null) {
       await reviewParse(s.id, reviewQueueMode ? reviewQueueIds : null);
       refreshActiveView();
     });
+    const revertBtn = $('#modal-revert-scale-btn');
+    if (revertBtn) {
+      revertBtn.onclick = () => busy(revertBtn, 'Reverting...', async () => {
+        await api(`/api/v1/signals/${s.id}`, { method: 'PUT', body: JSON.stringify({ revert_to_raw_scale: true, manual_review_status: 'resolved' }) });
+        await api(`/api/v1/signals/${s.id}/verify`, { method: 'POST' }).catch(() => {});
+        await reviewParse(s.id, reviewQueueMode ? reviewQueueIds : null);
+        refreshActiveView();
+      });
+    }
     $('#modal-fix-form').onsubmit = async e => {
       e.preventDefault();
       const saveBtn = $('#qf-save-verify-btn');
@@ -2438,6 +2566,11 @@ $('#inbox-refresh-btn')?.addEventListener('click', () => refreshInboxView().catc
 
 function renderActiveFilterChips() {
   const chips = [];
+  if (sf.group_id) {
+    const gObj = signalGroupsCache.find(g => String(g.id) === String(sf.group_id))
+      || (cgState.groups || []).find(g => String(g.id) === String(sf.group_id));
+    chips.push({ lbl: `Group: ${gObj ? gObj.name : '#' + sf.group_id}`, clear: () => { sf.group_id = ''; } });
+  }
   if (sf.channel) chips.push({ lbl: `Channel: ${sf.channel}`, clear: () => { sf.channel = ''; } });
   if (sf.status) chips.push({ lbl: `Status: ${sf.status}`, clear: () => { sf.status = ''; } });
   if (sf.tp_filter) chips.push({ lbl: `TP: ${sf.tp_filter}`, clear: () => { sf.tp_filter = ''; } });
@@ -2445,6 +2578,8 @@ function renderActiveFilterChips() {
   if (sf.date_to) chips.push({ lbl: `To: ${sf.date_to}`, clear: () => { sf.date_to = ''; } });
   if (sf.notification_filter && sf.notification_filter !== 'primary') chips.push({ lbl: `Type: ${sf.notification_filter}`, clear: () => { sf.notification_filter = 'primary'; } });
   if (sf.pnl_basis && sf.pnl_basis !== 'tp1') chips.push({ lbl: `Basis: ${sf.pnl_basis.toUpperCase()}`, clear: () => { sf.pnl_basis = 'tp1'; } });
+  if (sf.entry_mode && sf.entry_mode !== 'combined') chips.push({ lbl: `Entry: ${sf.entry_mode === 'avg' ? 'AVG' : sf.entry_mode.toUpperCase()}`, clear: () => { sf.entry_mode = 'combined'; } });
+  if (sf.execution_mode && sf.execution_mode !== 'standard') chips.push({ lbl: `Mode: ${sf.execution_mode === 'breakeven_strict_manual' ? 'Strict Manual BE' : 'BE + Re-Entry'}`, clear: () => { sf.execution_mode = 'standard'; } });
 
   const badge = $('#active-filter-badge');
   const toggleBtn = $('#toggle-signal-filters');
@@ -2469,7 +2604,9 @@ async function loadSignals(options = {}) {
   let f = await api('/api/v1/signals/filters' + (sf.category ? '?category=' + encodeURIComponent(sf.category) : ''));
   if (seq !== signalsLoadSeq) return;
 
-  const filtersSig = `${sf.category}|${(f.categories || []).join(',')}|${(f.channels || []).join(',')}`;
+  signalGroupsCache = Array.isArray(f.groups) ? f.groups : [];
+  const groupsSig = signalGroupsCache.map(g => `${g.id}:${g.name}:${g.member_count ?? g.channel_count ?? 0}`).join(',');
+  const filtersSig = `${sf.category}|${sf.group_id}|${(f.categories || []).join(',')}|${(f.channels || []).join(',')}|${groupsSig}`;
   if (filtersSig !== lastFiltersSignature) {
     lastFiltersSignature = filtersSig;
     const catButtons = [
@@ -2477,14 +2614,43 @@ async function loadSignals(options = {}) {
       ...f.categories.map(c => `<button class="category-filter ${c === sf.category ? 'active' : ''}" data-cat="${esc(c)}">${esc(c)}</button>`)
     ];
     $('#category-filters').innerHTML = catButtons.join('');
+    const gfHost = $('#group-filters');
+    if (gfHost) {
+      if (signalGroupsCache.length > 0) {
+        gfHost.style.display = 'flex';
+        const groupButtons = [
+          `<button class="category-filter ${sf.group_id === '' ? 'active' : ''}" data-sig-group="">All Groups</button>`,
+          ...signalGroupsCache.map(g => `<button class="category-filter ${String(g.id) === String(sf.group_id) ? 'active' : ''}" data-sig-group="${esc(g.id)}">${esc(g.name)} (${esc(g.member_count ?? (g.channels || []).length ?? 0)})</button>`)
+        ];
+        gfHost.innerHTML = groupButtons.join('');
+        gfHost.querySelectorAll('[data-sig-group]').forEach(b => {
+          b.onclick = () => {
+            const val = b.dataset.sigGroup || '';
+            sf.group_id = (val && String(sf.group_id) === String(val)) ? '' : val;
+            loadSignals();
+          };
+        });
+      } else {
+        gfHost.style.display = 'none';
+        gfHost.innerHTML = '';
+      }
+    }
+    const gSel = $('#group-filter');
+    if (gSel) {
+      gSel.innerHTML = '<option value="">All groups</option>' +
+        signalGroupsCache.map(g => `<option value="${esc(g.id)}">${esc(g.name)} (${esc(g.member_count ?? (g.channels || []).length ?? 0)} ch)</option>`).join('');
+    }
     let s = $('#channel-filter');
     s.innerHTML = '<option value="">All channels</option>' + f.channels.map(c => `<option>${esc(c)}</option>`).join('');
     document.querySelectorAll('[data-cat]').forEach(b => b.onclick = () => { sf.category = b.dataset.cat; sf.channel = ''; loadSignals(); });
   }
+  if ($('#group-filter')) $('#group-filter').value = String(sf.group_id || '');
   $('#channel-filter').value = sf.channel;
   $('#verification-filter').value = sf.status;
   if ($('#tp-filter')) $('#tp-filter').value = sf.tp_filter;
   if ($('#pnl-basis-filter')) $('#pnl-basis-filter').value = sf.pnl_basis;
+  if ($('#entry-mode-filter')) $('#entry-mode-filter').value = sf.entry_mode;
+  if ($('#execution-mode-filter')) $('#execution-mode-filter').value = sf.execution_mode;
   if ($('#signal-date-from')) $('#signal-date-from').value = sf.date_from;
   if ($('#signal-date-to')) $('#signal-date-to').value = sf.date_to;
   $('#notification-type-filter').value = sf.notification_filter;
@@ -2503,7 +2669,7 @@ async function loadSignals(options = {}) {
   lastSignalsSummary = summary;
 
   // Update Needs-Review queue badge
-  const reviewCount = data.filter(r => r.parsing_status === 'needs_review').length;
+  const reviewCount = data.filter(r => r.parsing_status === 'needs_review' || r.manual_review_status === 'required' || r.verification_status === 'manual_review').length;
   const revBtn = $('#open-review-queue-btn');
   const revCntEl = $('#review-queue-count');
   if (revBtn && revCntEl) {
@@ -2513,33 +2679,70 @@ async function loadSignals(options = {}) {
 
   const sumHost = $('#signals-pnl-summary');
   if (sumHost && summary) {
-    const sumSig = `${summary.basis}|${summary.total_signals}|${summary.win_rate}|${summary.tp1_hits}|${summary.tp2_hits}|${summary.tp3_hits}|${summary.tp_then_sl_hits}|${summary.sl_only_hits}|${summary.active_monitoring}|${summary.pnl_inr}|${summary.pnl_usd}`;
+    const execMode = summary.execution_mode || sf.execution_mode || 'standard';
+    const sumSig = `${summary.basis}|${summary.entry_mode}|${execMode}|${summary.total_signals}|${summary.win_rate}|${summary.tp1_hits}|${summary.tp2_hits}|${summary.tp3_hits}|${summary.tp_then_sl_hits}|${summary.sl_only_hits}|${summary.active_monitoring}|${summary.breakeven_cycles || 0}|${summary.avg_breakeven_confidence ?? ''}|${summary.pnl_inr}|${summary.pnl_usd}|${summary.avg_entry_pnl_inr}|${summary.avg_entry_pnl_usd}`;
     if (sumSig !== lastSummarySignature) {
       lastSummarySignature = sumSig;
       const basisLbl = { tp1: 'TP1', tp2: 'TP2', tp3: 'TP3', highest_tp: 'Best TP' }[summary.basis] || 'TP1';
+      const entryLbl = { combined: 'Default', avg: 'Avg Entry', entry1: 'Entry 1', entry2: 'Entry 2' }[summary.entry_mode] || 'Default';
+      const execLbl = { standard: 'Standard', breakeven: 'BE + Re-Entry', breakeven_strict_manual: 'Strict Manual BE' }[execMode] || 'Standard';
       const inrCls = Number(summary.pnl_inr || 0) >= 0 ? 'green-txt' : 'red';
       const usdCls = Number(summary.pnl_usd || 0) >= 0 ? 'green-txt' : 'red';
+      const avgParts = [
+        Number(summary.avg_entry_pnl_inr || 0) !== 0 ? fmtPnl(summary.avg_entry_pnl_inr, 'INR') : null,
+        Number(summary.avg_entry_pnl_usd || 0) !== 0 ? fmtPnl(summary.avg_entry_pnl_usd, 'USD') : null
+      ].filter(Boolean).join(' / ');
+      const e1Parts = [
+        Number(summary.entry1_pnl_inr || 0) !== 0 ? fmtPnl(summary.entry1_pnl_inr, 'INR') : null,
+        Number(summary.entry1_pnl_usd || 0) !== 0 ? fmtPnl(summary.entry1_pnl_usd, 'USD') : null
+      ].filter(Boolean).join(' / ');
+      const e2Parts = [
+        Number(summary.entry2_pnl_inr || 0) !== 0 ? fmtPnl(summary.entry2_pnl_inr, 'INR') : null,
+        Number(summary.entry2_pnl_usd || 0) !== 0 ? fmtPnl(summary.entry2_pnl_usd, 'USD') : null
+      ].filter(Boolean).join(' / ');
       sumHost.innerHTML = `
         <div class="pnl-summary-metrics">
           <span><b>${esc(summary.total_signals)}</b> sigs</span>
           <span>Win <b class="${Number(summary.win_rate) >= 50 ? 'green-txt' : ''}">${esc(summary.win_rate)}%</b></span>
+          <button type="button" id="cycle-entry-mode-btn" class="basis-cycle-pill">Entry: ${esc(entryLbl)} &#x21BB;</button>
           <button type="button" id="cycle-pnl-basis-btn" class="basis-cycle-pill">Basis: ${esc(basisLbl)} &#x21BB;</button>
+          <button type="button" id="cycle-execution-mode-btn" class="basis-cycle-pill">${esc(execLbl)} &#x21BB;</button>
           <span>TP1:<b>${esc(summary.tp1_hits)}</b></span>
           <span>TP2:<b>${esc(summary.tp2_hits)}</b></span>
           <span>TP3:<b>${esc(summary.tp3_hits)}</b></span>
           <span>TP→SL:<b>${esc(summary.tp_then_sl_hits)}</b></span>
           <span>SL:<b>${esc(summary.sl_only_hits)}</b></span>
           <span>Active:<b>${esc(summary.active_monitoring)}</b></span>
+          ${Number(summary.breakeven_cycles || 0) > 0 ? `<span>BE:<b>${esc(summary.breakeven_cycles)}</b>${summary.avg_breakeven_confidence != null ? ` (${esc(summary.breakeven_confidence_tier || '')} ${esc(summary.avg_breakeven_confidence)})` : ''}</span>` : ''}
+          ${avgParts ? `<span class="muted">Avg: <b>${esc(avgParts)}</b></span>` : ''}
+          ${e1Parts ? `<span class="muted">E1: <b>${esc(e1Parts)}</b></span>` : ''}
+          ${e2Parts ? `<span class="muted">E2: <b>${esc(e2Parts)}</b></span>` : ''}
         </div>
         <div class="pnl-summary-totals">
           <span class="${inrCls}">${esc(fmtPnl(summary.pnl_inr, 'INR'))}</span>
           ${Number(summary.pnl_usd || 0) !== 0 ? `<span class="${usdCls}">${esc(fmtPnl(summary.pnl_usd, 'USD'))}</span>` : ''}
         </div>`;
+      const cycleEntryBtn = $('#cycle-entry-mode-btn');
+      if (cycleEntryBtn) {
+        cycleEntryBtn.onclick = () => {
+          const order = ['combined', 'avg', 'entry1', 'entry2'];
+          sf.entry_mode = order[(order.indexOf(sf.entry_mode) + 1) % order.length];
+          loadSignals();
+        };
+      }
       const cycleBtn = $('#cycle-pnl-basis-btn');
       if (cycleBtn) {
         cycleBtn.onclick = () => {
           const order = ['tp1', 'tp2', 'tp3', 'highest_tp'];
           sf.pnl_basis = order[(order.indexOf(sf.pnl_basis) + 1) % order.length];
+          loadSignals();
+        };
+      }
+      const cycleExecBtn = $('#cycle-execution-mode-btn');
+      if (cycleExecBtn) {
+        cycleExecBtn.onclick = () => {
+          const order = ['standard', 'breakeven', 'breakeven_strict_manual'];
+          sf.execution_mode = order[(order.indexOf(sf.execution_mode) + 1) % order.length];
           loadSignals();
         };
       }
@@ -2553,11 +2756,13 @@ async function loadSignals(options = {}) {
   $('#select-all').onclick = selectCurrent;
   if ($('#select-filtered')) $('#select-filtered').onclick = selectCurrent;
   $('#clear-selection').onclick = () => { selectedSignals.clear(); syncSelectionCheckboxes(); };
-  $('#reparse-selected').onclick = () => busy($('#reparse-selected'), 'Re-parsing...', async () => {
-    let r = await api('/api/v1/signals/reparse', { method: 'POST', body: JSON.stringify({ signal_ids: [...selectedSignals] }) });
-    $('#process-result').textContent = `Re-parsed ${r.results.length} selected signals.`;
-    loadSignals();
-  });
+  $('#reparse-selected').onclick = () => runBatchWithProgress(
+    'reparse',
+    $('#reparse-selected'),
+    [...selectedSignals],
+    '/api/v1/signals/reparse',
+    r => `Re-parsed ${(r.results || []).length} selected signals.`
+  );
   $('#delete-selected').onclick = () => {
     const ids = [...selectedSignals];
     if (!ids.length || !confirm(`Delete ${ids.length} selected signal(s)?`)) return;
@@ -2568,12 +2773,98 @@ async function loadSignals(options = {}) {
       loadSignals();
     });
   };
-  $('#process-selected').onclick = () => busy($('#process-selected'), 'Processing...', async () => {
-    let r = await api('/api/v1/signals/process', { method: 'POST', body: JSON.stringify({ signal_ids: [...selectedSignals] }) });
-    $('#process-result').textContent = `Processed ${r.results.length} signal(s).`;
-    selectedSignals.clear();
+  $('#process-selected').onclick = () => runBatchWithProgress(
+    'process',
+    $('#process-selected'),
+    [...selectedSignals],
+    '/api/v1/signals/process',
+    r => {
+      selectedSignals.clear();
+      return `Processed ${(r.results || []).length} signal(s).`;
+    }
+  );
+}
+
+function updateBatchProgressUi(p) {
+  if (!p) return;
+  const op = activeBatchOp;
+  if (op && p.job_id && p.job_id !== op.jobId) return;
+  const total = Number(p.total || op?.total || 0);
+  const completed = Number(p.completed || 0);
+  if (total <= 0) return;
+  const action = p.action || op?.action || 'process';
+  const verb = action === 'reparse' ? 'Re-parsing' : 'Processing';
+  const symPart = p.symbol ? ` (${p.symbol})` : '';
+  const pct = Math.min(100, Math.max(0, Math.round((completed / total) * 100)));
+  const countStr = `${completed}/${total}`;
+
+  if (op && completed < op.completed && p.active) return;
+  if (op) op.completed = Math.max(op.completed, completed);
+
+  const wrap = $('#batch-progress-wrap');
+  const txt = $('#batch-progress-text');
+  const fill = $('#batch-progress-fill');
+  if (wrap) wrap.classList.toggle('hidden', !p.active && !op);
+  if (txt) {
+    txt.textContent = p.phase === 'prefetch' && p.message
+      ? `${verb} ${p.message}`
+      : `${verb} ${countStr}${symPart}`;
+  }
+  if (fill) fill.style.width = `${pct}%`;
+
+  const btn = op?.button;
+  if (btn && p.active) {
+    btn.textContent = p.phase === 'prefetch'
+      ? `${verb} 0/${total} (Candles...)`
+      : `${verb} ${countStr}`;
+  }
+  const outEl = $('#process-result');
+  if (outEl && p.active) {
+    outEl.textContent = p.message
+      ? `${verb} ${p.message}`
+      : `${verb} ${countStr}${symPart}...`;
+  }
+}
+
+async function runBatchWithProgress(action, button, ids, endpoint, onDoneText) {
+  if (!ids.length || activeBatchOp) return;
+  const total = ids.length;
+  const jobId = `${action}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const verb = action === 'reparse' ? 'Re-parsing' : 'Processing';
+  const actionBtns = ['#process-selected', '#reparse-selected', '#delete-selected'].map(sel => $(sel)).filter(Boolean);
+  const originalLabel = button.textContent;
+  actionBtns.forEach(b => { b.disabled = true; });
+  button.textContent = `${verb} 0/${total}...`;
+
+  const op = { jobId, action, total, completed: 0, button, originalLabel, pollTimer: null };
+  activeBatchOp = op;
+  updateBatchProgressUi({ active: true, action, job_id: jobId, completed: 0, total, phase: 'starting', message: `0/${total}` });
+
+  op.pollTimer = setInterval(async () => {
+    if (!activeBatchOp || activeBatchOp.jobId !== jobId) return;
+    try {
+      const st = await api('/api/v1/signals/batch-status');
+      if (st && st.job_id === jobId) updateBatchProgressUi(st);
+    } catch (_) {}
+  }, 350);
+
+  try {
+    const res = await api(endpoint, {
+      method: 'POST',
+      body: JSON.stringify({ signal_ids: ids, job_id: jobId })
+    });
+    const doneMsg = onDoneText(res);
+    if ($('#process-result')) $('#process-result').textContent = doneMsg;
     loadSignals();
-  });
+  } catch (err) {
+    if ($('#process-result')) $('#process-result').textContent = `${verb} failed: ${err.message}`;
+  } finally {
+    clearInterval(op.pollTimer);
+    activeBatchOp = null;
+    actionBtns.forEach(b => { b.disabled = false; });
+    button.textContent = originalLabel;
+    if ($('#batch-progress-wrap')) $('#batch-progress-wrap').classList.add('hidden');
+  }
 }
 
 async function integrations() {
@@ -2734,25 +3025,122 @@ function updateProviderUI() {
 }
 
 let defaultSlState = [];
+let selectedDefaultSlCatKey = null;
+let defaultSlSymFilter = '';
 function renderDefaultSlCategories() {
   const host = $('#default-sl-categories');
   if (!host) return;
-  host.innerHTML = defaultSlState.map((cat, cIdx) => {
-    const isUsd = cat.sizing_mode === 'usd', u = cat.unit === 'pips' ? 'pips' : cat.unit === 'pct' ? '%' : 'pts';
-    return `<div class="sl-cat-card"><div class="sl-cat-header"><div><h3>${esc(cat.title)}</h3><span class="muted" style="font-size:11px">${esc(cat.unit_label)}</span></div><div class="sl-cat-fallback-grid">
-      <label>SL (${u})<input type="number" step="any" data-cat-field="category_default" data-cat-idx="${cIdx}" value="${esc(cat.category_default)}"></label>
-      <label>TP1<input type="number" step="any" data-cat-field="tp1" data-cat-idx="${cIdx}" value="${esc(cat.tp1)}"></label>
-      <label>TP2<input type="number" step="any" data-cat-field="tp2" data-cat-idx="${cIdx}" value="${esc(cat.tp2)}"></label>
-      <label>TP3<input type="number" step="any" data-cat-field="tp3" data-cat-idx="${cIdx}" value="${esc(cat.tp3)}"></label>
-      ${isUsd ? `<label>USD ($)<input type="number" step="any" data-cat-field="usd_amount" data-cat-idx="${cIdx}" value="${esc(cat.usd_amount)}"></label>` : `<label>Lots<input type="number" step="any" data-cat-field="lots" data-cat-idx="${cIdx}" value="${esc(cat.lots)}"></label><label>Lot Size<input type="number" step="any" data-cat-field="lot_size" data-cat-idx="${cIdx}" value="${esc(cat.lot_size)}"></label>`}
-    </div></div><div class="sl-symbols-grid">${cat.symbols.map((it, sIdx) => `<div class="sl-sym-item"><div class="sl-sym-top"><b>${esc(it.label)}</b><span>${esc(it.hint || u)}</span></div><div class="sl-mini-grid">
-      <label>SL<input type="number" step="any" data-sym-field="sl" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.sl)}"></label>
-      <label>TP1<input type="number" step="any" data-sym-field="tp1" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.tp1)}"></label>
-      <label>TP2<input type="number" step="any" data-sym-field="tp2" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.tp2)}"></label>
-      <label>TP3<input type="number" step="any" data-sym-field="tp3" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.tp3)}"></label>
-      ${isUsd ? `<label class="span-2">USD ($)<input type="number" step="any" data-sym-field="usd_amount" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.usd_amount)}"></label>` : `<label>Lots<input type="number" step="any" data-sym-field="lots" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.lots)}"></label><label>Lot Size<input type="number" step="any" data-sym-field="lot_size" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.lot_size)}"></label>`}
-    </div></div>`).join('')}</div></div>`;
-  }).join('');
+  if (!defaultSlState.length) {
+    host.innerHTML = '<p class="muted" style="font-size:12px">No default rule categories loaded yet.</p>';
+    return;
+  }
+  if (selectedDefaultSlCatKey && !defaultSlState.some(c => c.key === selectedDefaultSlCatKey)) {
+    selectedDefaultSlCatKey = null;
+  }
+
+  const fmtVal = v => (v === '' || v == null ? '—' : esc(v));
+  const selectorHtml = `
+    <div class="sl-cat-selector-grid">
+      ${defaultSlState.map(cat => {
+        const isActive = cat.key === selectedDefaultSlCatKey;
+        const isUsd = cat.sizing_mode === 'usd';
+        const u = cat.unit === 'pips' ? 'pips' : cat.unit === 'pct' ? '%' : 'pts';
+        const sizingTxt = isUsd ? `$${fmtVal(cat.usd_amount)}` : `${fmtVal(cat.lots || 1)} × ${cat.lot_size === '' || cat.lot_size == null ? 'Auto' : esc(cat.lot_size)}`;
+        return `
+          <button type="button" class="sl-cat-chip ${isActive ? 'active' : ''}" data-select-sl-cat="${esc(cat.key)}">
+            <div class="sl-cat-chip-top">
+              <strong>${esc(cat.title)}</strong>
+              <span class="sl-cat-count">${cat.symbols.length} instr ${isActive ? '&#x25BE;' : '&#x25B8;'}</span>
+            </div>
+            <div class="sl-cat-chip-meta">SL ${fmtVal(cat.category_default)}${cat.category_default != null && cat.category_default !== '' ? u : ''} &bull; TP ${fmtVal(cat.tp1)}/${fmtVal(cat.tp2)}/${fmtVal(cat.tp3)} &bull; ${sizingTxt}</div>
+          </button>`;
+      }).join('')}
+    </div>`;
+
+  const cIdx = selectedDefaultSlCatKey ? defaultSlState.findIndex(c => c.key === selectedDefaultSlCatKey) : -1;
+  let detailHtml = '';
+  if (cIdx >= 0) {
+    const cat = defaultSlState[cIdx];
+    const isUsd = cat.sizing_mode === 'usd';
+    const u = cat.unit === 'pips' ? 'pips' : cat.unit === 'pct' ? '%' : 'pts';
+    const q = defaultSlSymFilter.trim().toLowerCase();
+    const filteredSymbols = cat.symbols
+      .map((it, sIdx) => ({ it, sIdx }))
+      .filter(({ it }) => !q || String(it.label || it.key || '').toLowerCase().includes(q));
+
+    detailHtml = `
+      <div class="sl-cat-card">
+        <div class="sl-cat-header">
+          <div>
+            <h3>${esc(cat.title)}</h3>
+            <span class="muted" style="font-size:11px">${esc(cat.unit_label)}</span>
+          </div>
+          <div class="sl-active-header-tools">
+            ${cat.symbols.length ? `<input type="search" id="sl-sym-search-input" class="sl-sym-search" placeholder="Filter ${cat.symbols.length} instruments..." value="${esc(defaultSlSymFilter)}">` : ''}
+            <button type="button" class="ch-btn" id="sl-collapse-cat-btn">Shrink</button>
+          </div>
+        </div>
+        <div class="sl-cat-fallback-bar">
+          <span class="muted" style="font-size:11px;font-weight:600">Category Fallback Defaults:</span>
+          <div class="sl-cat-fallback-grid">
+            <label>SL (${u})<input type="number" step="any" data-cat-field="category_default" data-cat-idx="${cIdx}" value="${esc(cat.category_default)}"></label>
+            <label>TP1<input type="number" step="any" data-cat-field="tp1" data-cat-idx="${cIdx}" value="${esc(cat.tp1)}"></label>
+            <label>TP2<input type="number" step="any" data-cat-field="tp2" data-cat-idx="${cIdx}" value="${esc(cat.tp2)}"></label>
+            <label>TP3<input type="number" step="any" data-cat-field="tp3" data-cat-idx="${cIdx}" value="${esc(cat.tp3)}"></label>
+            ${isUsd
+              ? `<label>USD ($)<input type="number" step="any" data-cat-field="usd_amount" data-cat-idx="${cIdx}" value="${esc(cat.usd_amount)}"></label>`
+              : `<label>Lots<input type="number" step="any" data-cat-field="lots" data-cat-idx="${cIdx}" value="${esc(cat.lots)}"></label><label>Lot Size<input type="number" step="any" data-cat-field="lot_size" data-cat-idx="${cIdx}" value="${esc(cat.lot_size)}"></label>`}
+          </div>
+        </div>
+        <div class="sl-symbols-grid">
+          ${filteredSymbols.length
+            ? filteredSymbols.map(({ it, sIdx }) => `
+              <div class="sl-sym-item">
+                <div class="sl-sym-top"><b>${esc(it.label)}</b><span>${esc(it.hint || u)}</span></div>
+                <div class="sl-mini-grid">
+                  <label>SL<input type="number" step="any" data-sym-field="sl" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.sl)}"></label>
+                  <label>TP1<input type="number" step="any" data-sym-field="tp1" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.tp1)}"></label>
+                  <label>TP2<input type="number" step="any" data-sym-field="tp2" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.tp2)}"></label>
+                  <label>TP3<input type="number" step="any" data-sym-field="tp3" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.tp3)}"></label>
+                  ${isUsd
+                    ? `<label class="span-2">USD ($)<input type="number" step="any" data-sym-field="usd_amount" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.usd_amount)}"></label>`
+                    : `<label>Lots<input type="number" step="any" data-sym-field="lots" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.lots)}"></label><label>Lot Size<input type="number" step="any" data-sym-field="lot_size" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.lot_size)}"></label>`}
+                </div>
+              </div>`).join('')
+            : `<p class="muted" style="font-size:12px;margin:4px 0">${cat.symbols.length ? 'No instruments match filter.' : 'No per-symbol overrides configured in this category yet.'}</p>`}
+        </div>
+      </div>`;
+  } else {
+    detailHtml = `<div class="sl-collapsed-hint">Select a category above (e.g. <b>Index Options</b>, <b>Forex</b>, <b>Crypto</b>) to open and edit its fallback rules and instrument boxes.</div>`;
+  }
+
+  host.innerHTML = selectorHtml + detailHtml;
+  host.querySelectorAll('[data-select-sl-cat]').forEach(btn => {
+    btn.onclick = () => {
+      const k = btn.dataset.selectSlCat;
+      selectedDefaultSlCatKey = (selectedDefaultSlCatKey === k) ? null : k;
+      defaultSlSymFilter = '';
+      renderDefaultSlCategories();
+    };
+  });
+  $('#sl-collapse-cat-btn')?.addEventListener('click', () => {
+    selectedDefaultSlCatKey = null;
+    defaultSlSymFilter = '';
+    renderDefaultSlCategories();
+  });
+  const srch = $('#sl-sym-search-input');
+  if (srch) {
+    srch.oninput = () => {
+      const pos = srch.selectionStart ?? srch.value.length;
+      defaultSlSymFilter = srch.value;
+      renderDefaultSlCategories();
+      const again = $('#sl-sym-search-input');
+      if (again) {
+        again.focus();
+        again.setSelectionRange(pos, pos);
+      }
+    };
+  }
   host.querySelectorAll('[data-cat-field]').forEach(inp => inp.oninput = () => { defaultSlState[+inp.dataset.catIdx][inp.dataset.catField] = inp.value; });
   host.querySelectorAll('[data-sym-field]').forEach(inp => inp.oninput = () => { defaultSlState[+inp.dataset.catIdx].symbols[+inp.dataset.symIdx][inp.dataset.symField] = inp.value; });
 }
@@ -3020,6 +3408,8 @@ async function loadChannelGroupsAndAnalytics(preloadedFilters = null) {
   if ($('#group-analytics-date-from')) $('#group-analytics-date-from').value = gf.date_from;
   if ($('#group-analytics-date-to')) $('#group-analytics-date-to').value = gf.date_to;
   if ($('#group-analytics-pnl-basis')) $('#group-analytics-pnl-basis').value = gf.pnl_basis;
+  if ($('#group-analytics-entry-mode')) $('#group-analytics-entry-mode').value = gf.entry_mode;
+  if ($('#group-analytics-execution-mode')) $('#group-analytics-execution-mode').value = gf.execution_mode;
 
   const q = new URLSearchParams(gf);
   [...q].forEach(([k, v]) => !v && q.delete(k));
@@ -3032,9 +3422,10 @@ async function loadChannelGroupsAndAnalytics(preloadedFilters = null) {
     return;
   }
   const basisLbl = { tp1: 'TP1', tp2: 'TP2', tp3: 'TP3', highest_tp: 'Best TP' }[gf.pnl_basis] || 'TP1';
+  const entryLbl = { combined: 'Default', avg: 'Avg Entry', entry1: 'Entry 1', entry2: 'Entry 2' }[gf.entry_mode] || 'Default';
   host.innerHTML = `<table><thead><tr>
-    <th>Group</th><th class="num">Members</th><th class="num">Signals</th><th class="num">Trades</th><th class="num">Verified</th><th class="num">Win %</th>
-    <th class="num">${esc(basisLbl)} INR</th><th class="num">${esc(basisLbl)} USD</th><th class="num">PF (INR / USD)</th><th class="num">Avg Return</th><th class="num">Max Drawdown</th><th class="num">TP1+ / SL</th><th>Actions</th>
+    <th>Group</th><th class="num">Members</th><th class="num">Signals</th><th class="num">Trades</th><th class="num">Verified</th><th class="num">Win % (${esc(entryLbl)})</th>
+    <th class="num">${esc(entryLbl)} ${esc(basisLbl)} INR</th><th class="num">${esc(entryLbl)} ${esc(basisLbl)} USD</th><th class="num">Entry Scenes (Avg / E1 / E2)</th><th class="num">PF (INR / USD)</th><th class="num">Avg Return</th><th class="num">Max Drawdown</th><th class="num">TP1+ / SL</th><th>Actions</th>
   </tr></thead><tbody>${rows.map(r => {
     const hasInr = Number(r.pnl_inr || 0) !== 0 || Number(r.gross_profit_inr || 0) > 0 || Number(r.gross_loss_inr || 0) > 0;
     const hasUsd = Number(r.pnl_usd || 0) !== 0 || Number(r.gross_profit_usd || 0) > 0 || Number(r.gross_loss_usd || 0) > 0;
@@ -3043,6 +3434,11 @@ async function loadChannelGroupsAndAnalytics(preloadedFilters = null) {
     const avgUsd = hasUsd ? fmtPnl(r.avg_return_usd, 'USD') : '—';
     const ddInr = Number(r.max_drawdown_inr || 0) > 0 ? fmtPnl(-r.max_drawdown_inr, 'INR') : '—';
     const ddUsd = Number(r.max_drawdown_usd || 0) > 0 ? fmtPnl(-r.max_drawdown_usd, 'USD') : '—';
+    const fmtScenePnl = (inr, usd, wr) => {
+      const m = hasInr ? fmtPnl(inr, 'INR') : (hasUsd ? fmtPnl(usd, 'USD') : '—');
+      return `${wr}% (${m})`;
+    };
+    const scenesSummary = `Avg ${fmtScenePnl(r.avg_entry_pnl_inr, r.avg_entry_pnl_usd, r.avg_entry_win_rate)} | E1 ${fmtScenePnl(r.entry1_pnl_inr, r.entry1_pnl_usd, r.entry1_win_rate)} | E2 ${fmtScenePnl(r.entry2_pnl_inr, r.entry2_pnl_usd, r.entry2_win_rate)}`;
     const pills = (r.channels || []).slice(0, 4).map(c => `<span class="cg-pill">${esc(c)}</span>`).join('')
       + ((r.channels || []).length > 4 ? `<span class="cg-pill">+${r.channels.length - 4}</span>` : '');
     return `<tr>
@@ -3054,10 +3450,11 @@ async function loadChannelGroupsAndAnalytics(preloadedFilters = null) {
       <td class="num">${winRatePillHtml(r.win_rate, r.decided_trades)}</td>
       <td class="num">${fmtOptMoneyHtml(r.pnl_inr, 'INR', hasInr)}</td>
       <td class="num">${fmtOptMoneyHtml(r.pnl_usd, 'USD', hasUsd)}</td>
+      <td class="num"><span class="val-dim" style="font-size:11px">${esc(scenesSummary)}</span></td>
       <td class="num">${esc(pfStr)}</td>
       <td class="num"><span class="val-dim">${esc(avgInr)} / ${esc(avgUsd)}</span></td>
       <td class="num"><span class="${(ddInr !== '—' || ddUsd !== '—') ? 'val-neg' : 'val-dim'}">${esc(ddInr)} / ${esc(ddUsd)}</span></td>
-      <td class="num">${esc(r.tp1_hits)} / ${esc(r.sl_only_hits)}</td>
+      <td class="num">${esc(r.tp1_hits)} / ${esc(r.sl_only_hits)}${Number(r.breakeven_cycles || 0) > 0 ? `<div style="margin-top:2px"><span class="pill ${r.breakeven_confidence_tier === 'HIGH' ? 'badge-green' : r.breakeven_confidence_tier === 'MEDIUM' ? 'badge-blue' : 'badge-orange'}">BE&times;${esc(r.breakeven_cycles)}${r.avg_breakeven_confidence != null ? ` ${esc(r.breakeven_confidence_tier || '')} ${esc(r.avg_breakeven_confidence)}` : ''}</span></div>` : ''}</td>
       <td class="actions">
         <button type="button" class="cg-focus-btn" data-id="${esc(r.group_id)}">Filter</button>
         <button type="button" class="cg-edit-btn" data-id="${esc(r.group_id)}">Edit</button>
@@ -3091,6 +3488,7 @@ async function loadChannelGroupsAndAnalytics(preloadedFilters = null) {
 
 function renderAnalyticsTableAndKpis() {
   const basisLbl = analyticsTableState.basisLbl || 'TP1';
+  const entryLbl = analyticsTableState.entryLbl || 'Default';
   const q = (analyticsTableState.search || '').trim().toLowerCase();
   const filtered = (analyticsTableState.rows || []).filter(r => !q || String(r.channel || '').toLowerCase().includes(q));
 
@@ -3106,6 +3504,7 @@ function renderAnalyticsTableAndKpis() {
   if (kpiHost) {
     kpiHost.innerHTML = `
       <div class="akpi-card"><div class="akpi-lbl">Filtered Channels</div><div class="akpi-val">${esc(filtered.length)}</div></div>
+      <div class="akpi-card"><div class="akpi-lbl">Entry Mode / Basis</div><div class="akpi-val" style="font-size:14px">${esc(entryLbl)} &bull; ${esc(basisLbl)}</div></div>
       <div class="akpi-card"><div class="akpi-lbl">Signals (${esc(totDecided)} decided)</div><div class="akpi-val">${esc(totSignals)}</div></div>
       <div class="akpi-card"><div class="akpi-lbl">Overall Win Rate</div><div class="akpi-val ${ovWin != null && Number(ovWin) >= 50 ? 'green-txt' : ''}">${ovWin != null ? esc(ovWin) + '%' : '—'}</div></div>
       <div class="akpi-card"><div class="akpi-lbl">Net ${esc(basisLbl)} INR</div><div class="akpi-val ${totInr > 0 ? 'green-txt' : totInr < 0 ? 'red' : ''}">${totInr !== 0 ? esc(fmtPnl(totInr, 'INR')) : '—'}</div></div>
@@ -3147,14 +3546,19 @@ function renderAnalyticsTableAndKpis() {
   };
 
   host.innerHTML = `<table><thead><tr>
-    ${thSort('channel', 'Channel', false)}${thSort('total', 'Total')}${thSort('win_rate', 'Win %')}
+    ${thSort('channel', 'Channel', false)}${thSort('total', 'Total')}${thSort('win_rate', `Win % (${entryLbl})`)}
     ${thSort('tp1_hits', 'TP1+')}<th class="num">TP2+</th><th class="num">TP3+</th><th class="num">All TPs</th><th class="num">TP→SL</th>
-    ${thSort('stops', 'SL Only')}${thSort('pnl_inr', `${basisLbl} INR`)}${thSort('pnl_usd', `${basisLbl} USD`)}${thSort('today', 'Today TP/SL')}
+    ${thSort('stops', 'SL Only')}<th class="num">BE Cycles / Conf</th>${thSort('pnl_inr', `${basisLbl} INR`)}${thSort('pnl_usd', `${basisLbl} USD`)}<th class="num">Avg / E1 / E2</th>${thSort('today', 'Today TP/SL')}
   </tr></thead><tbody>${sorted.map(r => {
     const cats = Array.isArray(r.categories) ? r.categories : [];
     const grps = Array.isArray(r.groups) ? r.groups : [];
     const hasInr = Number(r.pnl_inr || 0) !== 0 || Number(r.today_pnl_inr || 0) !== 0 || cats.some(c => ['Index Options', 'Stock Options', 'MCX'].includes(c));
     const hasUsd = Number(r.pnl_usd || 0) !== 0 || Number(r.today_pnl_usd || 0) !== 0 || cats.some(c => ['Forex', 'Crypto'].includes(c));
+    const fmtChScene = (inr, usd, wr) => {
+      const m = hasInr ? fmtPnl(inr, 'INR') : (hasUsd ? fmtPnl(usd, 'USD') : '—');
+      return `${wr}% ${m}`;
+    };
+    const chSceneLine = `Avg ${fmtChScene(r.avg_entry_pnl_inr, r.avg_entry_pnl_usd, r.avg_entry_win_rate)} | E1 ${fmtChScene(r.entry1_pnl_inr, r.entry1_pnl_usd, r.entry1_win_rate)} | E2 ${fmtChScene(r.entry2_pnl_inr, r.entry2_pnl_usd, r.entry2_win_rate)}`;
     const decided = Number(r.targets || 0) + Number(r.stops || 0);
     const catTags = cats.map(c => `<span class="ch-cat-tag">${esc(c)}</span>`).join('');
     const grpTags = grps.slice(0, 2).map(g => `<span class="ch-grp-tag">${esc(g)}</span>`).join('')
@@ -3171,8 +3575,10 @@ function renderAnalyticsTableAndKpis() {
       <td class="num">${esc(r.all_tp_hits ?? 0)}</td>
       <td class="num">${esc(r.tp_then_sl_hits ?? 0)}</td>
       <td class="num">${Number(r.stops || 0) > 0 ? `<span class="val-neg">${esc(r.stops)}</span>` : '<span class="val-dim">0</span>'}</td>
+      <td class="num">${Number(r.breakeven_cycles || 0) > 0 ? `<span class="pill ${r.breakeven_confidence_tier === 'HIGH' ? 'badge-green' : r.breakeven_confidence_tier === 'MEDIUM' ? 'badge-blue' : 'badge-orange'}">BE&times;${esc(r.breakeven_cycles)}${r.avg_breakeven_confidence != null ? ` &bull; ${esc(r.breakeven_confidence_tier || '')} ${esc(r.avg_breakeven_confidence)}` : ''}</span>` : '<span class="val-dim">—</span>'}</td>
       <td class="num">${fmtOptMoneyHtml(r.pnl_inr, 'INR', hasInr)}</td>
       <td class="num">${fmtOptMoneyHtml(r.pnl_usd, 'USD', hasUsd)}</td>
+      <td class="num"><span class="val-dim" style="font-size:11px">${esc(chSceneLine)}</span></td>
       <td class="num">${todayCell}</td>
     </tr>`;
   }).join('')}</tbody></table>`;
@@ -3209,13 +3615,17 @@ async function loadAnalytics() {
   if ($('#analytics-date-from')) $('#analytics-date-from').value = af.date_from;
   if ($('#analytics-date-to')) $('#analytics-date-to').value = af.date_to;
   if ($('#analytics-pnl-basis')) $('#analytics-pnl-basis').value = af.pnl_basis;
+  if ($('#analytics-entry-mode')) $('#analytics-entry-mode').value = af.entry_mode;
+  if ($('#analytics-execution-mode')) $('#analytics-execution-mode').value = af.execution_mode;
 
   const q = new URLSearchParams(af);
   [...q].forEach(([k, v]) => !v && q.delete(k));
   const data = await api('/api/v1/analytics/channels' + (q.size ? '?' + q : ''));
   const basisLbl = { tp1: 'TP1', tp2: 'TP2', tp3: 'TP3', highest_tp: 'Best TP' }[af.pnl_basis] || 'TP1';
+  const entryLbl = { combined: 'Default', avg: 'Average Entry', entry1: 'Entry 1', entry2: 'Entry 2' }[af.entry_mode] || 'Default';
   analyticsTableState.rows = Array.isArray(data) ? data : [];
   analyticsTableState.basisLbl = basisLbl;
+  analyticsTableState.entryLbl = entryLbl;
   analyticsTableState.search = $('#analytics-search')?.value || '';
   renderAnalyticsTableAndKpis();
 }
@@ -3397,6 +3807,7 @@ function show(view) {
   loadApiHealth().catch(() => {});
   ({
     overview, inbox: loadInboxView, notifications: notificationLog, integrations, signals: () => loadSignals(),
+    multistrike: loadMultiStrikeView,
     market: async () => { await loadApiHealth(); await coverage(); updateProviderUI(); },
     analytics: loadAnalytics, logs: loadLogs,
     settings: async () => {
@@ -3453,7 +3864,7 @@ $('#lan-auth-form').onsubmit = async e => {
 };
 
 function resetAllSignalFilters() {
-  sf = { category: '', channel: '', status: '', tp_filter: '', pnl_basis: 'tp1', date_from: '', date_to: '', notification_filter: 'primary' };
+  sf = { group_id: '', category: '', channel: '', status: '', tp_filter: '', pnl_basis: 'tp1', entry_mode: 'combined', execution_mode: 'standard', date_from: '', date_to: '', notification_filter: 'primary' };
   signalSearchQuery = '';
   if ($('#signal-search')) $('#signal-search').value = '';
   loadSignals();
@@ -3478,10 +3889,13 @@ if ($('#signal-search')) {
     renderSignalTable(getFilteredVisibleSignals(), { skipChartRefresh: true });
   };
 }
+if ($('#group-filter')) $('#group-filter').onchange = e => { sf.group_id = e.target.value; loadSignals(); };
 $('#channel-filter').onchange = e => { sf.channel = e.target.value; loadSignals(); };
 $('#verification-filter').onchange = e => { sf.status = e.target.value; loadSignals(); };
 if ($('#tp-filter')) $('#tp-filter').onchange = e => { sf.tp_filter = e.target.value; loadSignals(); };
 if ($('#pnl-basis-filter')) $('#pnl-basis-filter').onchange = e => { sf.pnl_basis = e.target.value; loadSignals(); };
+if ($('#entry-mode-filter')) $('#entry-mode-filter').onchange = e => { sf.entry_mode = e.target.value; loadSignals(); };
+if ($('#execution-mode-filter')) $('#execution-mode-filter').onchange = e => { sf.execution_mode = e.target.value; loadSignals(); };
 if ($('#signal-date-from')) $('#signal-date-from').onchange = e => { sf.date_from = e.target.value; loadSignals(); };
 if ($('#signal-date-to')) $('#signal-date-to').onchange = e => { sf.date_to = e.target.value; loadSignals(); };
 $('#notification-type-filter').onchange = e => { sf.notification_filter = e.target.value; loadSignals(); };
@@ -3495,7 +3909,9 @@ if ($('#group-analytics-status')) $('#group-analytics-status').onchange = e => {
 if ($('#group-analytics-date-from')) $('#group-analytics-date-from').onchange = e => { gf.date_from = e.target.value; loadChannelGroupsAndAnalytics(); };
 if ($('#group-analytics-date-to')) $('#group-analytics-date-to').onchange = e => { gf.date_to = e.target.value; loadChannelGroupsAndAnalytics(); };
 if ($('#group-analytics-pnl-basis')) $('#group-analytics-pnl-basis').onchange = e => { gf.pnl_basis = e.target.value; loadChannelGroupsAndAnalytics(); };
-if ($('#clear-group-analytics-filters')) $('#clear-group-analytics-filters').onclick = () => { gf = { group_id: '', category: '', verification_status: '', date_from: '', date_to: '', pnl_basis: 'tp1' }; loadChannelGroupsAndAnalytics(); };
+if ($('#group-analytics-entry-mode')) $('#group-analytics-entry-mode').onchange = e => { gf.entry_mode = e.target.value; loadChannelGroupsAndAnalytics(); };
+if ($('#group-analytics-execution-mode')) $('#group-analytics-execution-mode').onchange = e => { gf.execution_mode = e.target.value; loadChannelGroupsAndAnalytics(); };
+if ($('#clear-group-analytics-filters')) $('#clear-group-analytics-filters').onclick = () => { gf = { group_id: '', category: '', verification_status: '', date_from: '', date_to: '', pnl_basis: 'tp1', entry_mode: 'combined', execution_mode: 'standard' }; loadChannelGroupsAndAnalytics(); };
 if ($('#cg-channel-search')) $('#cg-channel-search').oninput = () => renderCgChecklist();
 if ($('#cg-add-custom-btn')) $('#cg-add-custom-btn').onclick = () => {
   const ch = ($('#cg-custom-channel')?.value || '').trim();
@@ -3554,7 +3970,9 @@ if ($('#analytics-channel')) $('#analytics-channel').onchange = e => { af.channe
 if ($('#analytics-date-from')) $('#analytics-date-from').onchange = e => { af.date_from = e.target.value; loadAnalytics(); };
 if ($('#analytics-date-to')) $('#analytics-date-to').onchange = e => { af.date_to = e.target.value; loadAnalytics(); };
 if ($('#analytics-pnl-basis')) $('#analytics-pnl-basis').onchange = e => { af.pnl_basis = e.target.value; loadAnalytics(); };
-if ($('#clear-analytics-filters')) $('#clear-analytics-filters').onclick = () => { af = { group_id: '', category: '', channel: '', date_from: '', date_to: '', pnl_basis: 'tp1' }; if ($('#analytics-search')) $('#analytics-search').value = ''; loadAnalytics(); };
+if ($('#analytics-entry-mode')) $('#analytics-entry-mode').onchange = e => { af.entry_mode = e.target.value; loadAnalytics(); };
+if ($('#analytics-execution-mode')) $('#analytics-execution-mode').onchange = e => { af.execution_mode = e.target.value; loadAnalytics(); };
+if ($('#clear-analytics-filters')) $('#clear-analytics-filters').onclick = () => { af = { group_id: '', category: '', channel: '', date_from: '', date_to: '', pnl_basis: 'tp1', entry_mode: 'combined', execution_mode: 'standard' }; if ($('#analytics-search')) $('#analytics-search').value = ''; loadAnalytics(); };
 if ($('#refresh-api-health')) $('#refresh-api-health').onclick = () => busy($('#refresh-api-health'), 'Refreshing...', loadApiHealth);
 
 $('#refresh-notifications').onclick = () => busy($('#refresh-notifications'), 'Refreshing...', notificationLog);
@@ -3815,5 +4233,216 @@ if ($('#backup-download')) {
   if (f && !f.start.value) f.start.value = localFmt(start);
   if (f && !f.end.value) f.end.value = localFmt(end);
 }
+
+// =========================================================================
+// Dedicated Multi-Strike Comparison View (Separate from Signal Management)
+// =========================================================================
+const msState = {
+  channel: '',
+  date: '',
+  signalId: null,
+  overrides: {},
+  lastSetup: null
+};
+
+async function loadMultiStrikeView() {
+  const qs = new URLSearchParams();
+  if (msState.channel) qs.set('channel', msState.channel);
+  if (msState.date) qs.set('date', msState.date);
+  const res = await api('/api/v1/multi-strike/signals' + (qs.toString() ? `?${qs.toString()}` : ''));
+  const chSel = $('#ms-channel');
+  if (chSel) {
+    const curCh = msState.channel;
+    chSel.innerHTML = `<option value="">All Channels</option>` + (res.channels || []).map(c => `<option value="${esc(c)}" ${c === curCh ? 'selected' : ''}>${esc(c)}</option>`).join('');
+  }
+  const sigSel = $('#ms-signal');
+  const items = res.items || [];
+  if (sigSel) {
+    if (!items.length) {
+      sigSel.innerHTML = '<option value="">No option signals match filters</option>';
+      msState.signalId = null;
+      renderMultiStrikeSetup(null);
+      return;
+    }
+    if (!msState.signalId || !items.some(i => i.id === msState.signalId)) {
+      msState.signalId = items[0].id;
+      msState.overrides = {};
+    }
+    sigSel.innerHTML = items.map(s => {
+      const optLbl = `${s.symbol || ''} ${s.strike_price ?? ''} ${s.option_type || ''}`.trim();
+      const dteTxt = s.dte_label ? ` [${s.dte_label}]` : '';
+      return `<option value="${s.id}" ${s.id === msState.signalId ? 'selected' : ''}>#${s.id} ${esc(optLbl)}${esc(dteTxt)} — ${esc(s.channel || '')} (${esc(fmtShortTime(s.notification_time))})</option>`;
+    }).join('');
+  }
+  if (msState.signalId) {
+    await runMultiStrikeCompare(false);
+  }
+}
+
+async function runMultiStrikeCompare(fetchMissing = false) {
+  if (!msState.signalId) return;
+  const setup = await api(`/api/v1/multi-strike/${msState.signalId}/compare`, {
+    method: 'POST',
+    body: JSON.stringify({
+      overrides: msState.overrides,
+      fetch_missing: fetchMissing
+    })
+  });
+  msState.lastSetup = setup;
+  renderMultiStrikeSetup(setup);
+}
+
+function renderMultiStrikeSetup(setup) {
+  const metaEl = $('#ms-signal-meta');
+  const expEl = $('#ms-expired-banner');
+  const ladCard = $('#ms-ladder-card');
+  const resCard = $('#ms-results-card');
+  if (!setup) {
+    if (metaEl) metaEl.style.display = 'none';
+    if (expEl) expEl.style.display = 'none';
+    if (ladCard) ladCard.style.display = 'none';
+    if (resCard) resCard.style.display = 'none';
+    return;
+  }
+
+  const dteCls = setup.is_expired ? 'dte-expired' : (setup.dte_days === 0 ? 'dte-expiry-day' : 'dte-active');
+  if (metaEl) {
+    metaEl.style.display = '';
+    metaEl.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+        <strong style="font-size:15px">${esc(setup.symbol)} ${esc(setup.signal_strike_price ?? '')} ${esc(setup.option_type)} (${esc(setup.direction)})</strong>
+        ${setup.dte_label ? `<span class="dte-pill ${dteCls}">${esc(setup.dte_label)}</span>` : ''}
+      </div>
+      <div class="kv-grid">
+        <div><span>Channel</span><b>${esc(setup.channel)}</b></div>
+        <div><span>Signal / Entry Ts</span><b>${esc(fmtDateTime(setup.entry_timestamp))}</b></div>
+        <div><span>Expiry Date</span><b>${esc(setup.expiry_date || '—')}</b></div>
+        <div><span>Ref / Entry Price</span><b>${esc(setup.reference_entry_price ?? '—')}</b></div>
+        <div><span>Strike Step</span><b>${esc(setup.strike_step)}</b></div>
+        <div><span>Lot Size</span><b>${esc(setup.lot_size)} (${esc(setup.lot_size_source)})</b></div>
+      </div>`;
+  }
+
+  if (expEl) {
+    if (setup.is_expired || setup.expired_notice) {
+      expEl.style.display = '';
+      expEl.textContent = setup.expired_notice || `Contract expired on ${setup.expiry_date}. Strike overrides and new candle fetches are locked.`;
+    } else {
+      expEl.style.display = 'none';
+    }
+  }
+
+  if (ladCard) {
+    ladCard.style.display = '';
+    const fetchBtn = $('#ms-fetch-compare');
+    if (fetchBtn) fetchBtn.disabled = !setup.can_edit_strikes;
+    const resetBtn = $('#ms-reset-overrides');
+    if (resetBtn) resetBtn.disabled = !setup.can_edit_strikes;
+    const strikes = setup.available_strikes || [];
+    const ladEl = $('#ms-ladder');
+    if (ladEl) {
+      ladEl.innerHTML = (setup.default_ladder || []).map(slot => {
+        const opts = strikes.map(st => `<option value="${st}" ${Number(st) === Number(slot.selected_strike) ? 'selected' : ''}>${esc(st)} ${esc(setup.option_type)}</option>`).join('');
+        return `
+          <div class="ms-bucket-tile">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <span class="pill ${slot.bucket_group === 'ITM' ? 'badge-green' : 'badge-blue'}">${esc(slot.bucket_label)} (${esc(slot.bucket_code)})</span>
+              ${slot.is_overridden ? `<span class="muted" style="font-size:10.5px">Default: ${esc(slot.default_strike)}</span>` : ''}
+            </div>
+            <select data-ms-bucket="${esc(slot.bucket_code)}" ${setup.can_edit_strikes ? '' : 'disabled'}>${opts}</select>
+          </div>`;
+      }).join('');
+      ladEl.querySelectorAll('select[data-ms-bucket]').forEach(sel => {
+        sel.onchange = () => {
+          msState.overrides[sel.dataset.msBucket] = Number(sel.value);
+          runMultiStrikeCompare(false).catch(() => {});
+        };
+      });
+    }
+  }
+
+  if (resCard) {
+    resCard.style.display = '';
+    const rows = setup.rows || [];
+    $('#ms-results').innerHTML = `
+      <table>
+        <thead>
+          <tr>
+            <th>Bucket</th>
+            <th>Strike</th>
+            <th>Contract</th>
+            <th class="num">Entry Prem</th>
+            <th class="num">Lot Size</th>
+            <th class="num">Est. Lot Capital</th>
+            <th class="num">MFE (pts / %)</th>
+            <th class="num">MAE (pts / %)</th>
+            <th class="num">Simulated P&amp;L</th>
+            <th class="num">% Return</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows.map(r => {
+            const pnlCls = r.simulated_pnl_amount == null ? 'val-dim' : (r.simulated_pnl_amount >= 0 ? 'val-pos' : 'val-neg');
+            const mfeTxt = r.mfe_points != null ? `+${fmtCompactPrice(r.mfe_points)} (${r.mfe_pct ?? 0}%)` : '—';
+            const maeTxt = r.mae_points != null ? `${fmtCompactPrice(r.mae_points)} (${r.mae_pct ?? 0}%)` : '—';
+            return `
+              <tr>
+                <td><span class="pill ${r.bucket_group === 'ITM' ? 'badge-green' : 'badge-blue'}">${esc(r.bucket_label)} (${esc(r.bucket_code)})</span></td>
+                <td><b>${esc(r.strike_price)}</b>${r.is_overridden ? ' <span class="muted">(MOD)</span>' : ''}</td>
+                <td style="font-size:11px">${esc(r.contract_symbol || r.provider || '—')}</td>
+                <td class="num">${r.entry_premium != null ? esc(fmtCompactPrice(r.entry_premium)) : '—'}</td>
+                <td class="num">${esc(r.lot_size)} <span class="muted" style="font-size:10px">(${esc(r.lot_size_source)})</span></td>
+                <td class="num">${r.estimated_lot_capital != null ? esc('₹' + Number(r.estimated_lot_capital).toLocaleString('en-IN')) : '—'}</td>
+                <td class="num val-pos">${esc(mfeTxt)}</td>
+                <td class="num val-neg">${esc(maeTxt)}</td>
+                <td class="num ${pnlCls}">${r.simulated_pnl_amount != null ? esc(fmtPnl(r.simulated_pnl_amount, 'INR')) : '—'}</td>
+                <td class="num ${pnlCls}">${r.simulated_return_pct != null ? esc((r.simulated_return_pct >= 0 ? '+' : '') + r.simulated_return_pct + '%') : '—'}</td>
+                <td style="font-size:11px">${esc(r.note || `${r.status} (${r.candle_count} bars)`)}</td>
+              </tr>`;
+          }).join('')}
+        </tbody>
+      </table>`;
+  }
+}
+
+$('#ms-channel')?.addEventListener('change', e => {
+  msState.channel = e.target.value;
+  msState.signalId = null;
+  msState.overrides = {};
+  loadMultiStrikeView().catch(() => {});
+});
+$('#ms-date')?.addEventListener('change', e => {
+  msState.date = e.target.value;
+  msState.signalId = null;
+  msState.overrides = {};
+  loadMultiStrikeView().catch(() => {});
+});
+$('#ms-date-today')?.addEventListener('click', () => {
+  const istToday = new Date(Date.now() + 330 * 60000).toISOString().slice(0, 10);
+  msState.date = istToday;
+  if ($('#ms-date')) $('#ms-date').value = istToday;
+  msState.signalId = null;
+  msState.overrides = {};
+  loadMultiStrikeView().catch(() => {});
+});
+$('#ms-date-clear')?.addEventListener('click', () => {
+  msState.date = '';
+  if ($('#ms-date')) $('#ms-date').value = '';
+  msState.signalId = null;
+  msState.overrides = {};
+  loadMultiStrikeView().catch(() => {});
+});
+$('#ms-signal')?.addEventListener('change', e => {
+  msState.signalId = e.target.value ? Number(e.target.value) : null;
+  msState.overrides = {};
+  runMultiStrikeCompare(false).catch(() => {});
+});
+$('#ms-refresh-list')?.addEventListener('click', () => loadMultiStrikeView().catch(() => {}));
+$('#ms-reset-overrides')?.addEventListener('click', () => {
+  msState.overrides = {};
+  runMultiStrikeCompare(false).catch(() => {});
+});
+$('#ms-fetch-compare')?.addEventListener('click', () => busy($('#ms-fetch-compare'), 'Fetching & Comparing...', () => runMultiStrikeCompare(true)));
 
 showAuthModal('');

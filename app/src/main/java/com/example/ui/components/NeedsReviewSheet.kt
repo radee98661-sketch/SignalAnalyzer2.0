@@ -234,6 +234,10 @@ fun NeedsReviewQuickFixSheet(
                             style = MaterialTheme.typography.labelSmall,
                             color = TextSecondary
                         )
+                        if (r.priceScaleFactor != null) {
+                            val exp = kotlin.math.round(kotlin.math.log10(r.priceScaleFactor)).toInt()
+                            MicroBadge("SCALED ${com.example.domain.verification.PriceScaleNormalizer.formatScaleBadgeLabel(exp)}", SignalBlueContainer, SignalBlue)
+                        }
                         if (isEditedSignal(r.parsingExplanation)) {
                             MicroBadge("EDITED", AmberContainer, AmberWarn)
                         }
@@ -426,6 +430,25 @@ fun NeedsReviewQuickFixSheet(
                 ) {
                     Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
                     Text(" Re-parse")
+                }
+
+                if (r.priceScaleFactor != null && !r.rawLevelsJson.isNullOrBlank()) {
+                    OutlinedButton(
+                        onClick = {
+                            onSave(
+                                r.id,
+                                SignalEditPayload(
+                                    manualReviewStatus = "resolved",
+                                    revertToRawScale = true
+                                ),
+                                true
+                            )
+                        },
+                        enabled = !isBusy,
+                        modifier = Modifier.testTag("review_revert_scale_btn")
+                    ) {
+                        Text("Revert Raw")
+                    }
                 }
 
                 Spacer(Modifier.weight(1f))

@@ -89,7 +89,15 @@ data class SignalJoinedRow(
     @ColumnInfo(name = "closest_entry_time") val closestEntryTime: String? = null,
     @ColumnInfo(name = "closest_entry_gap") val closestEntryGap: Double? = null,
     @ColumnInfo(name = "missed_tp_level") val missedTpLevel: Int? = null,
-    @ColumnInfo(name = "missed_outcome_time") val missedOutcomeTime: String? = null
+    @ColumnInfo(name = "missed_outcome_time") val missedOutcomeTime: String? = null,
+    @ColumnInfo(name = "price_scale_factor") val priceScaleFactor: Double? = null,
+    @ColumnInfo(name = "raw_levels_json") val rawLevelsJson: String? = null,
+    @ColumnInfo(name = "resolved_underlying") val resolvedUnderlying: String? = null,
+    @ColumnInfo(name = "resolved_expiry_date") val resolvedExpiryDate: String? = null,
+    @ColumnInfo(name = "resolved_contract_symbol") val resolvedContractSymbol: String? = null,
+    @ColumnInfo(name = "resolved_provider") val resolvedProvider: String? = null,
+    @ColumnInfo(name = "resolved_lot_size") val resolvedLotSize: Double? = null,
+    @ColumnInfo(name = "resolved_lot_source") val resolvedLotSource: String? = null
 )
 
 data class NotificationJoinedRow(
@@ -408,8 +416,75 @@ interface CoreDao {
     @Query("UPDATE signals SET stop_loss=:stopLoss, targets=:targets, parsing_explanation=:explanation, updated_at=:updatedAt WHERE id=:id")
     suspend fun updateSignalDefaults(id: Long, stopLoss: Double?, targets: String, explanation: String?, updatedAt: String)
 
+    @Query(
+        "UPDATE signals SET entry_price=:entryPrice, additional_entries=:additionalEntries, stop_loss=:stopLoss, targets=:targets, " +
+            "reference_entry_price=:referenceEntryPrice, price_scale_factor=:priceScaleFactor, raw_levels_json=:rawLevelsJson, " +
+            "parsing_explanation=:explanation, updated_at=:updatedAt WHERE id=:id"
+    )
+    suspend fun updateSignalScaledLevels(
+        id: Long,
+        entryPrice: Double?,
+        additionalEntries: String,
+        stopLoss: Double?,
+        targets: String,
+        referenceEntryPrice: Double?,
+        priceScaleFactor: Double?,
+        rawLevelsJson: String?,
+        explanation: String?,
+        updatedAt: String
+    )
+
+    @Query("UPDATE signals SET price_scale_factor = NULL, raw_levels_json = NULL, updated_at = :updatedAt WHERE id = :id")
+    suspend fun clearSignalScaleMetadata(id: Long, updatedAt: String)
+
+    @Query(
+        "UPDATE signals SET resolved_underlying = :resolvedUnderlying, resolved_expiry_date = :resolvedExpiryDate, " +
+            "resolved_contract_symbol = :resolvedContractSymbol, resolved_provider = :resolvedProvider, " +
+            "resolved_lot_size = :resolvedLotSize, resolved_lot_source = :resolvedLotSource, updated_at = :updatedAt WHERE id = :id"
+    )
+    suspend fun updateSignalResolvedContract(
+        id: Long,
+        resolvedUnderlying: String?,
+        resolvedExpiryDate: String?,
+        resolvedContractSymbol: String?,
+        resolvedProvider: String?,
+        resolvedLotSize: Double?,
+        resolvedLotSource: String?,
+        updatedAt: String
+    )
+
+    @Query(
+        "UPDATE signals SET resolved_underlying = NULL, resolved_expiry_date = NULL, " +
+            "resolved_contract_symbol = NULL, resolved_provider = NULL, resolved_lot_size = NULL, " +
+            "resolved_lot_source = NULL, updated_at = :updatedAt WHERE id = :id"
+    )
+    suspend fun clearSignalResolvedContract(id: Long, updatedAt: String)
+
+    @Query("UPDATE signals SET expiry_date = :expiryDate, updated_at = :updatedAt WHERE id = :id")
+    suspend fun updateSignalExpiryOnly(id: Long, expiryDate: String?, updatedAt: String)
+
+    @Query(
+        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, r.category, r.title, r.message, " +
+            "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
+            "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
+            "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
+            "tr.entry_hit_at, tr.target_hit_at, tr.stop_loss_hit_at, tr.events_json, tr.detail AS trade_detail, " +
+            "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
+            "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
+            "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json, " +
+            "tr.closest_entry_price, tr.closest_entry_time, tr.closest_entry_gap, tr.missed_tp_level, tr.missed_outcome_time " +
+            "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
+            "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
+            "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
+            "WHERE s.expiry_date IS NOT NULL OR s.resolved_expiry_date IS NOT NULL OR s.resolved_lot_source = 'fyers_master'"
+    )
+    suspend fun getSignalsForContractRepair(): List<SignalJoinedRow>
+
     @Query("UPDATE signals SET verification_status=:status, final_result=:finalResult, updated_at=:updatedAt WHERE id=:id")
     suspend fun updateSignalVerificationStatus(id: Long, status: String, finalResult: String?, updatedAt: String)
+
+    @Query("UPDATE signals SET manual_review_status=:manualReviewStatus, updated_at=:updatedAt WHERE id=:id")
+    suspend fun updateSignalManualReviewStatus(id: Long, manualReviewStatus: String, updatedAt: String)
 
     @Query(
         "UPDATE signals SET parsing_status = 'teaser_linked', manual_review_status = 'not_required', " +
@@ -575,6 +650,27 @@ interface CoreDao {
             "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
             "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
             "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
+            "WHERE r.is_duplicate = 0 " +
+            "AND s.parsing_status NOT IN ('waiting_setup', 'teaser_linked') " +
+            "AND s.strike_price > 0 " +
+            "AND UPPER(COALESCE(s.option_type, '')) IN ('CE', 'PE') " +
+            "ORDER BY s.id DESC LIMIT :limit"
+    )
+    suspend fun getOptionSignalsJoinedForPreCache(limit: Int = 60): List<SignalJoinedRow>
+
+    @Query(
+        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, r.category, r.title, r.message, " +
+            "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
+            "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
+            "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
+            "tr.entry_hit_at, tr.target_hit_at, tr.stop_loss_hit_at, tr.events_json, tr.detail AS trade_detail, " +
+            "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
+            "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
+            "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json, " +
+            "tr.closest_entry_price, tr.closest_entry_time, tr.closest_entry_gap, tr.missed_tp_level, tr.missed_outcome_time " +
+            "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
+            "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
+            "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
             "WHERE (s.stop_loss IS NULL OR s.targets IS NULL OR s.targets = '' OR s.targets = '[]') " +
             "AND s.entry_price IS NOT NULL AND s.direction IN ('BUY','SELL') AND s.symbol IS NOT NULL " +
             "AND s.parsing_status NOT IN ('waiting_setup', 'teaser_linked')"
@@ -626,7 +722,7 @@ interface CoreDao {
         "SELECT ROUND(COALESCE(SUM(tr.pnl_amount), 0), 2) FROM trade_results tr " +
             "JOIN signals s ON s.id = tr.signal_id JOIN raw_notifications r ON r.id = s.raw_notification_id " +
             "WHERE r.is_duplicate = 0 AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%') " +
-            "AND s.parsing_status <> 'teaser_linked' AND tr.pnl_currency = :currency"
+            "AND s.parsing_status <> 'teaser_linked' AND s.verification_status <> 'manual_review' AND tr.pnl_currency = :currency"
     )
     suspend fun sumPnlByCurrency(currency: String): Double
 
@@ -646,10 +742,10 @@ interface CoreDao {
             "SUM(CASE WHEN s.verification_status = 'target_hit' THEN 1 ELSE 0 END) AS targets, " +
             "SUM(CASE WHEN s.verification_status = 'stop_loss_hit' THEN 1 ELSE 0 END) AS stops, " +
             "SUM(CASE WHEN s.verification_status = 'pending' AND s.parsing_status NOT IN ('waiting_setup','teaser_linked') THEN 1 ELSE 0 END) AS pending, " +
-            "ROUND(COALESCE(SUM(CASE WHEN tr.pnl_currency = 'INR' THEN tr.pnl_amount ELSE 0 END), 0), 2) AS pnl_inr, " +
-            "ROUND(COALESCE(SUM(CASE WHEN tr.pnl_currency = 'USD' THEN tr.pnl_amount ELSE 0 END), 0), 2) AS pnl_usd, " +
-            "ROUND(COALESCE(SUM(CASE WHEN substr(COALESCE(r.notification_time, r.received_at), 1, 10) = :today AND tr.pnl_currency = 'INR' THEN tr.pnl_amount ELSE 0 END), 0), 2) AS today_pnl_inr, " +
-            "ROUND(COALESCE(SUM(CASE WHEN substr(COALESCE(r.notification_time, r.received_at), 1, 10) = :today AND tr.pnl_currency = 'USD' THEN tr.pnl_amount ELSE 0 END), 0), 2) AS today_pnl_usd " +
+            "ROUND(COALESCE(SUM(CASE WHEN s.verification_status <> 'manual_review' AND tr.pnl_currency = 'INR' THEN tr.pnl_amount ELSE 0 END), 0), 2) AS pnl_inr, " +
+            "ROUND(COALESCE(SUM(CASE WHEN s.verification_status <> 'manual_review' AND tr.pnl_currency = 'USD' THEN tr.pnl_amount ELSE 0 END), 0), 2) AS pnl_usd, " +
+            "ROUND(COALESCE(SUM(CASE WHEN s.verification_status <> 'manual_review' AND substr(COALESCE(r.notification_time, r.received_at), 1, 10) = :today AND tr.pnl_currency = 'INR' THEN tr.pnl_amount ELSE 0 END), 0), 2) AS today_pnl_inr, " +
+            "ROUND(COALESCE(SUM(CASE WHEN s.verification_status <> 'manual_review' AND substr(COALESCE(r.notification_time, r.received_at), 1, 10) = :today AND tr.pnl_currency = 'USD' THEN tr.pnl_amount ELSE 0 END), 0), 2) AS today_pnl_usd " +
             "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
             "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
             "WHERE r.is_duplicate = 0 AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%') " +
@@ -876,6 +972,58 @@ interface MarketDao {
 
     @RawQuery
     suspend fun searchInstrumentsRaw(query: SupportSQLiteQuery): List<InstrumentEntity>
+
+    @Query(
+        "SELECT * FROM instruments WHERE UPPER(exchange_segment) IN (:exchanges) " +
+            "AND UPPER(instrument_type) IN (:instTypes) AND UPPER(trading_symbol) LIKE :prefixLike"
+    )
+    suspend fun findInstrumentsForUnderlying(
+        exchanges: List<String>,
+        instTypes: List<String>,
+        prefixLike: String
+    ): List<InstrumentEntity>
+
+    @Query(
+        "SELECT * FROM instruments WHERE lot_size > 0 " +
+            "AND NOT (UPPER(exchange_segment) = 'FYERS_MCX' AND lot_size <= 1.0) " +
+            "AND (:exchangesEmpty = 1 OR UPPER(exchange_segment) IN (:exchanges)) " +
+            "AND (UPPER(COALESCE(symbol, '')) = UPPER(:exactSymbol) OR UPPER(trading_symbol) LIKE :prefixLike) " +
+            "ORDER BY CASE WHEN UPPER(exchange_segment) NOT LIKE 'FYERS%' THEN 0 ELSE 1 END, " +
+            "CASE WHEN UPPER(COALESCE(symbol, '')) = UPPER(:exactSymbol) THEN 0 ELSE 1 END, updated_at DESC LIMIT 1"
+    )
+    suspend fun findBestLotSizeInInstruments(
+        exchanges: List<String>,
+        exchangesEmpty: Int,
+        exactSymbol: String,
+        prefixLike: String
+    ): InstrumentEntity?
+
+    // Cached dynamic lot sizes
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertInstrumentLotSizes(items: List<InstrumentLotSizeEntity>)
+
+    @Query(
+        "INSERT INTO instrument_lot_sizes(underlying, exchange_segment, lot_size, source, updated_at) " +
+            "VALUES(:underlying, :exchangeSegment, :lotSize, :source, :updatedAt) " +
+            "ON CONFLICT(underlying) DO UPDATE SET exchange_segment=excluded.exchange_segment, " +
+            "lot_size=excluded.lot_size, source=excluded.source, updated_at=excluded.updated_at"
+    )
+    suspend fun upsertInstrumentLotSize(
+        underlying: String,
+        exchangeSegment: String,
+        lotSize: Double,
+        source: String,
+        updatedAt: String
+    )
+
+    @Query("SELECT * FROM instrument_lot_sizes WHERE UPPER(underlying) = UPPER(:underlying) LIMIT 1")
+    suspend fun getInstrumentLotSize(underlying: String): InstrumentLotSizeEntity?
+
+    @Query("SELECT * FROM instrument_lot_sizes ORDER BY underlying ASC")
+    suspend fun getAllInstrumentLotSizes(): List<InstrumentLotSizeEntity>
+
+    @Query("DELETE FROM instrument_lot_sizes WHERE UPPER(exchange_segment) = 'FYERS_MCX' AND lot_size <= 1.0")
+    suspend fun deleteInvalidFyersMcxLots(): Int
 
     // Mappings
     @Query("SELECT * FROM instrument_mappings ORDER BY updated_at DESC")

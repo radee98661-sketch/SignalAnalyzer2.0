@@ -9,6 +9,32 @@ import com.example.domain.model.VerificationTimeline
 import com.example.domain.parser.DefaultRulesEngine
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
+
+enum class BreakevenCycleState {
+    OPEN,
+    FLAT_WAITING_REENTRY,
+    CLOSED
+}
+
+data class BreakevenConfig(
+    val enabled: Boolean = false,
+    val triggerMode: String = "tp1_ratio", // "tp1_ratio", "pct", "points"
+    val thresholdPct: Double = 50.0,
+    val thresholdPoints: Double = 0.0,
+    val allowReentry: Boolean = true,
+    val maxCycles: Int = 2,
+    val strictManualBreakeven: Boolean = false,
+    val minConfidenceScore: Int = 60
+)
+
+data class BreakevenConfidenceMetrics(
+    val score: Int,
+    val tier: String,
+    val dwellBars: Int,
+    val peakBufferPts: Double,
+    val pullbackBars: Int
+)
 
 data class VerifiableSignal(
     val direction: String?,
@@ -17,7 +43,8 @@ data class VerifiableSignal(
     val stopLoss: Double? = null,
     val targets: List<Double> = emptyList(),
     val entryMode: String = "limit",
-    val entryStartTimesIso: List<String?> = emptyList()
+    val entryStartTimesIso: List<String?> = emptyList(),
+    val breakevenConfig: BreakevenConfig? = null
 )
 
 object VerificationEngine {
@@ -33,6 +60,77 @@ object VerificationEngine {
         val events: List<TradeEvent>
     )
 
+    private fun resolveBreakevenTriggerPrice(
+        entryVal: Double,
+        direction: String,
+        targets: List<Double>,
+        config: BreakevenConfig
+    ): Double? {
+        if (!config.enabled) return null
+        val mode = config.triggerMode.trim().lowercase(Locale.US)
+        val delta = when (mode) {
+            "points" -> config.thresholdPoints.takeIf { it > 0.0 } ?: return null
+            "pct" -> (entryVal * (config.thresholdPct / 100.0)).takeIf { it > 0.0 } ?: return null
+            else -> {
+                val tp1 = targets.firstOrNull() ?: return null
+                val ratio = (config.thresholdPct / 100.0).coerceIn(0.05, 0.99)
+                (abs(tp1 - entryVal) * ratio).takeIf { it > 0.0 } ?: return null
+            }
+        }
+        return if (direction == "BUY") entryVal + delta else entryVal - delta
+    }
+
+    fun computeBreakevenConfidence(
+        entryVal: Double,
+        beTriggerPrice: Double,
+        direction: String,
+        dwellBars: Int,
+        peakFavorablePrice: Double,
+        armedIdx: Int,
+        peakIdx: Int,
+        exitIdx: Int
+    ): BreakevenConfidenceMetrics {
+        val holdBars = (exitIdx - armedIdx).coerceAtLeast(0)
+        val dwellScore = when {
+            holdBars == 0 -> 0
+            dwellBars <= 1 && holdBars <= 1 -> 10
+            dwellBars == 2 -> 20
+            dwellBars == 3 -> 30
+            dwellBars == 4 -> 37
+            else -> 45
+        }
+        val triggerDelta = abs(beTriggerPrice - entryVal)
+        val peakBufferPts = if (direction == "BUY") {
+            (peakFavorablePrice - beTriggerPrice).coerceAtLeast(0.0)
+        } else {
+            (beTriggerPrice - peakFavorablePrice).coerceAtLeast(0.0)
+        }
+        val bufferRatio = if (triggerDelta > 1e-9) peakBufferPts / triggerDelta else 0.0
+        val bufferScore = (bufferRatio * 37.5).roundToInt().coerceIn(0, 30)
+
+        val pullbackBars = (exitIdx - peakIdx).coerceAtLeast(0)
+        val pullbackScore = when {
+            holdBars == 0 || pullbackBars == 0 -> 0
+            pullbackBars == 1 -> 8
+            pullbackBars == 2 -> 16
+            pullbackBars == 3 -> 21
+            else -> 25
+        }
+        val totalScore = (dwellScore + bufferScore + pullbackScore).coerceIn(0, 100)
+        val tier = when {
+            totalScore >= 75 -> "HIGH"
+            totalScore >= 45 -> "MEDIUM"
+            else -> "LOW"
+        }
+        return BreakevenConfidenceMetrics(
+            score = totalScore,
+            tier = tier,
+            dwellBars = dwellBars.coerceAtLeast(1),
+            peakBufferPts = DefaultRulesEngine.roundValue(peakBufferPts, 6),
+            pullbackBars = pullbackBars
+        )
+    }
+
     private fun evaluateSingleLeg(
         legNum: Int,
         totalLegs: Int,
@@ -44,7 +142,8 @@ object VerificationEngine {
         tolerance: Double,
         forceMarketOpen: Boolean,
         entryStartIso: String? = null,
-        entryCutoffIso: String? = null
+        entryCutoffIso: String? = null,
+        breakevenConfig: BreakevenConfig = BreakevenConfig()
     ): SingleLegEvaluation {
         var entryIdx: Int? = null
         var entryTs: String? = null
@@ -93,11 +192,15 @@ object VerificationEngine {
             )
         }
 
-        val legTag = if (totalLegs > 1) " (Entry $legNum)" else ""
-        val entryLabel = if (forceMarketOpen) {
-            if (totalLegs > 1) "Market Entry $legNum" else "Market Entry"
-        } else {
-            if (totalLegs > 1) "Entry $legNum Hit" else "Entry Hit"
+        val legTag = when {
+            legNum == 0 -> " (Avg)"
+            totalLegs > 1 -> " (Entry $legNum)"
+            else -> ""
+        }
+        val entryLabel = when {
+            legNum == 0 -> if (forceMarketOpen) "Market Avg Entry" else "Avg Entry Hit"
+            forceMarketOpen -> if (totalLegs > 1) "Market Entry $legNum" else "Market Entry"
+            else -> if (totalLegs > 1) "Entry $legNum Hit" else "Entry Hit"
         }
 
         val events = mutableListOf(
@@ -116,14 +219,235 @@ object VerificationEngine {
         var slHitTime: String? = null
         var slAfterTpTime: String? = null
         var ambiguousTime: String? = null
+        var flatCloseOutcome: String? = null
+        var flatCloseTime: String? = null
+
+        val beTriggerPrice = resolveBreakevenTriggerPrice(entryVal, direction, targets, breakevenConfig)
+        var cycleState = BreakevenCycleState.OPEN
+        var currentCycle = 1
+        var breakevenArmed = false
+        var beRejectedByStrict = false
+        var armedIdx: Int? = null
+        var peakIdx: Int? = null
+        var beArmedAt: String? = null
+        var beExitAt: String? = null
+        var reentryAt: String? = null
+        var dwellBars = 0
+        var peakFavorablePrice = entryVal
+        var breakevenCycles = 0
+        var bestBeMetrics: BreakevenConfidenceMetrics? = null
+
+        fun touchedFavorableBeyond(c: Candle, price: Double): Boolean =
+            if (direction == "BUY") c.high >= price - tolerance else c.low <= price + tolerance
+
+        fun breachedAgainstEntry(c: Candle): Boolean =
+            if (direction == "BUY") c.low <= entryVal + tolerance else c.high >= entryVal - tolerance
+
+        fun breachedStopLoss(c: Candle, sl: Double): Boolean =
+            touched(c, sl, tolerance) || if (direction == "BUY") c.low <= sl + tolerance else c.high >= sl - tolerance
 
         for (idx in entryIdx until candles.size) {
             val c = candles[idx]
             val ts = c.candleTimestamp
 
-            val slTouched = stopLoss != null && touched(c, stopLoss, tolerance)
+            if (cycleState == BreakevenCycleState.CLOSED) break
+
+            if (cycleState == BreakevenCycleState.FLAT_WAITING_REENTRY) {
+                if (entryCutoffIso != null && ts > entryCutoffIso) {
+                    flatCloseOutcome = "breakeven_closed"
+                    flatCloseTime = beExitAt ?: ts
+                    cycleState = BreakevenCycleState.CLOSED
+                    events += TradeEvent(
+                        type = "breakeven_closed",
+                        label = "BE Flat Closed (Window Expired)$legTag",
+                        price = entryVal,
+                        candleTime = flatCloseTime,
+                        leg = legNum
+                    )
+                    break
+                }
+                val flatTpTouched = targets.isNotEmpty() && (
+                    touchedFavorableBeyond(c, targets.first()) || targets.any { touched(c, it, tolerance) }
+                )
+                val flatSlTouched = stopLoss != null && breachedStopLoss(c, stopLoss)
+                if (flatTpTouched || flatSlTouched) {
+                    // Price moved to TP or SL while flat: close cleanly without ghost TP wins or SL losses
+                    flatCloseOutcome = if (flatTpTouched) "missed_reentry" else "breakeven_closed"
+                    flatCloseTime = ts
+                    cycleState = BreakevenCycleState.CLOSED
+                    events += TradeEvent(
+                        type = "breakeven_closed",
+                        label = if (flatTpTouched) "Missed Re-entry (TP while flat)$legTag" else "BE Closed (SL while flat)$legTag",
+                        price = if (flatTpTouched) targets.first() else stopLoss!!,
+                        candleTime = ts,
+                        leg = legNum
+                    )
+                    break
+                }
+                if (touched(c, entryVal, tolerance) && breakevenConfig.allowReentry && currentCycle < breakevenConfig.maxCycles) {
+                    currentCycle += 1
+                    cycleState = BreakevenCycleState.OPEN
+                    breakevenArmed = false
+                    reentryAt = ts
+                    events += TradeEvent(
+                        type = "reentry_hit",
+                        label = "Cycle $currentCycle Re-Entry$legTag",
+                        price = entryVal,
+                        candleTime = ts,
+                        leg = legNum
+                    )
+                }
+                continue
+            }
+
+            // cycleState == OPEN
+            val slTouched = stopLoss != null && if (currentCycle >= 2) breachedStopLoss(c, stopLoss) else touched(c, stopLoss, tolerance)
             val newlyHitTps = targets.mapIndexedNotNull { tIdx, tVal ->
                 if (tIdx !in hitTpIndices && touched(c, tVal, tolerance)) tIdx to tVal else null
+            }
+
+            // Active Cycle 1 breakeven protection check (before TP1 is locked in)
+            if (beTriggerPrice != null && currentCycle == 1 && hitTpIndices.isEmpty() && !beRejectedByStrict) {
+                if (breakevenArmed && armedIdx != null && idx > armedIdx!!) {
+                    val returnedToEntry = touched(c, entryVal, tolerance) || breachedAgainstEntry(c)
+                    val tpCloserThanEntry = newlyHitTps.isNotEmpty() && targets.isNotEmpty() &&
+                        abs(c.open - targets.first()) < abs(c.open - entryVal)
+                    if (returnedToEntry && !tpCloserThanEntry) {
+                        val metrics = computeBreakevenConfidence(
+                            entryVal = entryVal,
+                            beTriggerPrice = beTriggerPrice,
+                            direction = direction,
+                            dwellBars = dwellBars,
+                            peakFavorablePrice = peakFavorablePrice,
+                            armedIdx = armedIdx!!,
+                            peakIdx = peakIdx ?: armedIdx!!,
+                            exitIdx = idx
+                        )
+                        if (breakevenConfig.strictManualBreakeven && metrics.score < breakevenConfig.minConfidenceScore) {
+                            // Low-confidence reversal cannot be manually executed in strict mode -> evaluate normally
+                            beRejectedByStrict = true
+                            breakevenArmed = false
+                            bestBeMetrics = metrics
+                            events += TradeEvent(
+                                type = "breakeven_rejected",
+                                label = "BE Skipped (${metrics.tier} ${metrics.score} < ${breakevenConfig.minConfidenceScore})$legTag",
+                                price = entryVal,
+                                candleTime = ts,
+                                leg = legNum
+                            )
+                        } else {
+                            breakevenCycles += 1
+                            bestBeMetrics = metrics
+                            beExitAt = ts
+                            events += TradeEvent(
+                                type = "breakeven_exit",
+                                label = "Cycle 1 BE Exit (${metrics.tier} ${metrics.score})$legTag",
+                                price = entryVal,
+                                candleTime = ts,
+                                leg = legNum
+                            )
+                            cycleState = if (breakevenConfig.allowReentry && currentCycle < breakevenConfig.maxCycles) {
+                                BreakevenCycleState.FLAT_WAITING_REENTRY
+                            } else {
+                                flatCloseOutcome = "breakeven_closed"
+                                flatCloseTime = ts
+                                BreakevenCycleState.CLOSED
+                            }
+                            continue
+                        }
+                    } else if (newlyHitTps.isEmpty()) {
+                        if (touchedFavorableBeyond(c, beTriggerPrice)) {
+                            dwellBars += 1
+                        }
+                        if (direction == "BUY" && c.high > peakFavorablePrice) {
+                            peakFavorablePrice = c.high
+                            peakIdx = idx
+                        } else if (direction == "SELL" && c.low < peakFavorablePrice) {
+                            peakFavorablePrice = c.low
+                            peakIdx = idx
+                        }
+                    }
+                } else if (!breakevenArmed && newlyHitTps.isEmpty() && touchedFavorableBeyond(c, beTriggerPrice)) {
+                    val sameBarReversalToEntry = idx > entryIdx && (breachedAgainstEntry(c) || slTouched)
+                    val startedFavorableOrEntry = if (direction == "BUY") c.open >= entryVal - tolerance else c.open <= entryVal + tolerance
+                    if (sameBarReversalToEntry && startedFavorableOrEntry) {
+                        val spikePeak = if (direction == "BUY") c.high else c.low
+                        val metrics = computeBreakevenConfidence(
+                            entryVal = entryVal,
+                            beTriggerPrice = beTriggerPrice,
+                            direction = direction,
+                            dwellBars = 1,
+                            peakFavorablePrice = spikePeak,
+                            armedIdx = idx,
+                            peakIdx = idx,
+                            exitIdx = idx
+                        )
+                        if (breakevenConfig.strictManualBreakeven && metrics.score < breakevenConfig.minConfidenceScore) {
+                            beRejectedByStrict = true
+                            bestBeMetrics = metrics
+                            events += TradeEvent(
+                                type = "breakeven_rejected",
+                                label = "1-Bar Wick BE Skipped (${metrics.tier} ${metrics.score})$legTag",
+                                price = entryVal,
+                                candleTime = ts,
+                                leg = legNum
+                            )
+                        } else if (slTouched || (if (direction == "BUY") c.close <= entryVal + tolerance else c.close >= entryVal - tolerance)) {
+                            breakevenArmed = true
+                            armedIdx = idx
+                            peakIdx = idx
+                            beArmedAt = ts
+                            dwellBars = 1
+                            peakFavorablePrice = spikePeak
+                            breakevenCycles += 1
+                            bestBeMetrics = metrics
+                            beExitAt = ts
+                            events += TradeEvent(
+                                type = "breakeven_exit",
+                                label = "Cycle 1 BE Exit (${metrics.tier} ${metrics.score})$legTag",
+                                price = entryVal,
+                                candleTime = ts,
+                                leg = legNum
+                            )
+                            cycleState = if (breakevenConfig.allowReentry && currentCycle < breakevenConfig.maxCycles) {
+                                BreakevenCycleState.FLAT_WAITING_REENTRY
+                            } else {
+                                flatCloseOutcome = "breakeven_closed"
+                                flatCloseTime = ts
+                                BreakevenCycleState.CLOSED
+                            }
+                            continue
+                        } else {
+                            breakevenArmed = true
+                            armedIdx = idx
+                            peakIdx = idx
+                            beArmedAt = ts
+                            dwellBars = 1
+                            peakFavorablePrice = spikePeak
+                            events += TradeEvent(
+                                type = "breakeven_armed",
+                                label = "BE Armed @ ${DefaultRulesEngine.formatG(beTriggerPrice)}$legTag",
+                                price = beTriggerPrice,
+                                candleTime = ts,
+                                leg = legNum
+                            )
+                        }
+                    } else if (!slTouched) {
+                        breakevenArmed = true
+                        armedIdx = idx
+                        peakIdx = idx
+                        beArmedAt = ts
+                        dwellBars = 1
+                        peakFavorablePrice = if (direction == "BUY") c.high else c.low
+                        events += TradeEvent(
+                            type = "breakeven_armed",
+                            label = "BE Armed @ ${DefaultRulesEngine.formatG(beTriggerPrice)}$legTag",
+                            price = beTriggerPrice,
+                            candleTime = ts,
+                            leg = legNum
+                        )
+                    }
+                }
             }
 
             if (slTouched && newlyHitTps.isNotEmpty() && hitTpIndices.isEmpty()) {
@@ -139,7 +463,6 @@ object VerificationEngine {
             }
 
             if (slTouched && hitTpIndices.isNotEmpty()) {
-                // Already profitable (at least TP1 hit); original SL touched -> close monitoring while keeping profitable trade classification
                 val highestHitNum = hitTpIndices.max() + 1
                 slAfterTpTime = ts
                 events += TradeEvent(
@@ -215,6 +538,23 @@ object VerificationEngine {
                     DefaultRulesEngine.roundValue(entryVal - exitPrice, 6)
                 }
             }
+            flatCloseOutcome != null -> {
+                outcome = flatCloseOutcome!!
+                exitPrice = entryVal
+                exitTime = flatCloseTime ?: beExitAt
+                pointsPnl = 0.0
+            }
+            cycleState == BreakevenCycleState.FLAT_WAITING_REENTRY -> {
+                val lastCandleTs = candles.lastOrNull()?.candleTimestamp
+                if (entryCutoffIso != null && lastCandleTs != null && lastCandleTs > entryCutoffIso) {
+                    outcome = "breakeven_closed"
+                } else {
+                    outcome = "breakeven_waiting"
+                }
+                exitPrice = entryVal
+                exitTime = beExitAt
+                pointsPnl = 0.0
+            }
             else -> {
                 outcome = "entry_hit"
                 exitPrice = null
@@ -235,7 +575,16 @@ object VerificationEngine {
                 pointsPnl = pointsPnl,
                 targetsHit = hitTpIndices.map { it + 1 }.sorted(),
                 closedBySlAfterTp = slAfterTpTime != null,
-                slHitAfterTpAt = slAfterTpTime
+                slHitAfterTpAt = slAfterTpTime,
+                breakevenCycles = breakevenCycles,
+                breakevenConfidenceScore = bestBeMetrics?.score,
+                breakevenConfidenceTier = bestBeMetrics?.tier,
+                breakevenDwellBars = bestBeMetrics?.dwellBars ?: 0,
+                breakevenPeakBufferPts = bestBeMetrics?.peakBufferPts ?: 0.0,
+                breakevenPullbackBars = bestBeMetrics?.pullbackBars ?: 0,
+                breakevenArmedAt = beArmedAt,
+                breakevenExitAt = beExitAt,
+                reentryAt = reentryAt
             ),
             events = events
         )
@@ -245,7 +594,9 @@ object VerificationEngine {
         signal: VerifiableSignal,
         candles: List<Candle>,
         tolerance: Double = 0.0,
-        entryCutoffIso: String? = null
+        entryCutoffIso: String? = null,
+        allowPreEntryTrigger: Boolean = false,
+        breakevenConfig: BreakevenConfig = signal.breakevenConfig ?: BreakevenConfig()
     ): VerificationResult {
         val direction = (signal.direction ?: "").trim().uppercase(Locale.US)
         val entryMode = signal.entryMode.trim().lowercase(Locale.US).ifEmpty { "limit" }
@@ -307,10 +658,34 @@ object VerificationEngine {
                 tolerance = tol,
                 forceMarketOpen = (entryMode == "market_now" && idx == 0),
                 entryStartIso = legStartIso,
-                entryCutoffIso = entryCutoffIso
+                entryCutoffIso = entryCutoffIso,
+                breakevenConfig = breakevenConfig
             )
             allEvents.addAll(eval.events)
             legs.add(eval.legResult)
+        }
+
+        // Evaluate Average Entry (mean across all parsed entries) for analysis only
+        val avgEntryVal = DefaultRulesEngine.roundValue(entries.average(), 6)
+        val averageLeg: LegResult = if (entries.size == 1 && legs.isNotEmpty()) {
+            legs.first().copy(leg = 0, legType = "avg")
+        } else {
+            val avgStartIso = signal.entryStartTimesIso.filterNotNull().minOrNull()
+            val avgEval = evaluateSingleLeg(
+                legNum = 0,
+                totalLegs = entries.size,
+                entryVal = avgEntryVal,
+                direction = direction,
+                stopLoss = stopLoss,
+                targets = targets,
+                candles = candles,
+                tolerance = tol,
+                forceMarketOpen = false,
+                entryStartIso = avgStartIso,
+                entryCutoffIso = entryCutoffIso,
+                breakevenConfig = breakevenConfig
+            )
+            avgEval.legResult.copy(leg = 0, legType = "avg")
         }
 
         allEvents.sortBy { it.candleTime }
@@ -331,22 +706,133 @@ object VerificationEngine {
                 status = "pending",
                 detail = "Candles checked; entry price not touched yet.",
                 decisionTime = null,
-                timeline = emptyTimeline.copy(legs = legs, nearEntry = nearEntry)
+                timeline = emptyTimeline.copy(legs = legs, nearEntry = nearEntry, averageLeg = averageLeg)
             )
         }
 
         val entryHitAt = enteredLegs.mapNotNull { it.entryHitAt }.minOrNull()
-        val tpTimes = allEvents.filter { it.type == "tp_hit" }.map { it.candleTime }
-        val slTimes = allEvents.filter { it.type == "sl_hit" || it.type == "sl_after_tp" }.map { it.candleTime }
-        val ambTimes = allEvents.filter { it.type == "ambiguous" }.map { it.candleTime }
+
+        if (!allowPreEntryTrigger && entryMode != "market_now" && entryHitAt != null) {
+            val earliestStartTs = signal.entryStartTimesIso.filterNotNull().minOrNull()
+            val preTpByIdx = linkedMapOf<Int, Pair<Double, String>>()
+            var preSlTime: String? = null
+            for (c in candles) {
+                val ts = c.candleTimestamp
+                if (earliestStartTs != null && ts < earliestStartTs) continue
+                if (ts >= entryHitAt) break
+                targets.forEachIndexed { tIdx, tVal ->
+                    if (tIdx !in preTpByIdx && touched(c, tVal, tol)) {
+                        preTpByIdx[tIdx] = tVal to ts
+                    }
+                }
+                if (stopLoss != null && preSlTime == null && touched(c, stopLoss, tol)) {
+                    preSlTime = ts
+                }
+            }
+            if (preTpByIdx.isNotEmpty() || preSlTime != null) {
+                val preEvents = mutableListOf<TradeEvent>()
+                val touchedLabels = mutableListOf<String>()
+                for ((tIdx, pair) in preTpByIdx) {
+                    val (tVal, ts) = pair
+                    val lbl = "Pre-Entry TP${tIdx + 1}"
+                    touchedLabels += "TP${tIdx + 1} (${DefaultRulesEngine.formatG(tVal)})"
+                    preEvents += TradeEvent(
+                        type = "pre_entry_tp",
+                        label = lbl,
+                        price = tVal,
+                        candleTime = ts,
+                        leg = 1
+                    )
+                }
+                if (preSlTime != null && stopLoss != null) {
+                    touchedLabels += "SL (${DefaultRulesEngine.formatG(stopLoss)})"
+                    preEvents += TradeEvent(
+                        type = "pre_entry_sl",
+                        label = "Pre-Entry SL",
+                        price = stopLoss,
+                        candleTime = preSlTime!!,
+                        leg = 1
+                    )
+                }
+                val combinedEvents = (preEvents + allEvents).sortedBy { it.candleTime }
+                val firstEnteredLeg = enteredLegs.minByOrNull { it.entryHitAt ?: "" } ?: enteredLegs.first()
+                val firstPreTime = preEvents.minOfOrNull { it.candleTime } ?: entryHitAt
+                val reviewLegs = legs.map { lg ->
+                    if (lg.entered) {
+                        lg.copy(
+                            outcome = "manual_review",
+                            pointsPnl = 0.0,
+                            moneyPnl = 0.0,
+                            highestTpPnl = 0.0,
+                            targetsHit = emptyList(),
+                            closedBySlAfterTp = false,
+                            slHitAfterTpAt = null
+                        )
+                    } else lg
+                }
+                val reviewAvgLeg = if (averageLeg.entered) {
+                    averageLeg.copy(
+                        outcome = "manual_review",
+                        pointsPnl = 0.0,
+                        moneyPnl = 0.0,
+                        highestTpPnl = 0.0,
+                        targetsHit = emptyList(),
+                        closedBySlAfterTp = false,
+                        slHitAfterTpAt = null
+                    )
+                } else averageLeg
+                val detailMsg = "Manual review needed: ${touchedLabels.joinToString(", ")} touched before Entry (${DefaultRulesEngine.formatG(firstEnteredLeg.entryPrice)}) triggered — excluded from P&L."
+                return VerificationResult(
+                    status = "manual_review",
+                    detail = detailMsg,
+                    decisionTime = firstPreTime,
+                    timeline = VerificationTimeline(
+                        entryHitAt = entryHitAt,
+                        firstTargetHitAt = null,
+                        stopLossHitAt = null,
+                        allTargetsHit = false,
+                        events = combinedEvents,
+                        legs = reviewLegs,
+                        closedBySlAfterTp = false,
+                        maxTpHit = 0,
+                        averageLeg = reviewAvgLeg
+                    )
+                )
+            }
+        }
+        // If an entry hit directly reached TPs before other entry levels filled (or then returned to SL),
+        // exclude later-triggered legs from main P&L/events while keeping their evaluated stats for analysis.
+        val cutoffFirstTpTime = allEvents
+            .filter { it.type == "tp_hit" && it.leg > 0 }
+            .minOfOrNull { it.candleTime }
+        val finalLegs = if (cutoffFirstTpTime != null) {
+            legs.map { lg ->
+                if (lg.entered && lg.entryHitAt != null && lg.entryHitAt > cutoffFirstTpTime) {
+                    lg.copy(analysisOnly = true)
+                } else {
+                    lg
+                }
+            }
+        } else {
+            legs
+        }
+        val mainEnteredLegs = finalLegs.filter { it.entered && !it.analysisOnly }
+        val mainLegNums = mainEnteredLegs.map { it.leg }.toSet()
+        val mainEvents = allEvents.filter { it.leg in mainLegNums }
+        val mainEntryHitAt = mainEnteredLegs.mapNotNull { it.entryHitAt }.minOrNull() ?: entryHitAt
+
+        val tpTimes = mainEvents.filter { it.type == "tp_hit" }.map { it.candleTime }
+        val slTimes = mainEvents.filter { it.type == "sl_hit" || it.type == "sl_after_tp" }.map { it.candleTime }
+        val ambTimes = mainEvents.filter { it.type == "ambiguous" }.map { it.candleTime }
 
         val firstTargetHitAt = tpTimes.minOrNull()
         val stopLossHitAt = slTimes.minOrNull()
-        val maxTpHit = enteredLegs.flatMap { it.targetsHit }.maxOrNull() ?: 0
-        val allTargetsHit = targets.isNotEmpty() && enteredLegs.all { it.targetsHit.size == targets.size }
-        val closedBySlAfterTp = enteredLegs.any { it.closedBySlAfterTp } &&
-            enteredLegs.all { it.closedBySlAfterTp || it.outcome == "stop_loss_hit" || it.outcome == "ambiguous" || (targets.isNotEmpty() && it.targetsHit.size == targets.size) }
+        val maxTpHit = mainEnteredLegs.flatMap { it.targetsHit }.maxOrNull() ?: 0
+        val allTargetsHit = targets.isNotEmpty() && mainEnteredLegs.isNotEmpty() && mainEnteredLegs.all { it.targetsHit.size == targets.size }
+        val closedBySlAfterTp = mainEnteredLegs.isNotEmpty() && mainEnteredLegs.any { it.closedBySlAfterTp } &&
+            mainEnteredLegs.all { it.closedBySlAfterTp || it.outcome == "stop_loss_hit" || it.outcome == "ambiguous" || (targets.isNotEmpty() && it.targetsHit.size == targets.size) }
 
+        val beExitTimes = mainEvents.filter { it.type == "breakeven_closed" || it.type == "breakeven_exit" }.map { it.candleTime }
         val status: String
         val decisionTime: String?
         when {
@@ -354,50 +840,88 @@ object VerificationEngine {
                 status = "target_hit"
                 decisionTime = firstTargetHitAt
             }
-            enteredLegs.any { it.outcome == "ambiguous" } -> {
+            mainEnteredLegs.any { it.outcome == "ambiguous" } -> {
                 status = "ambiguous"
-                decisionTime = ambTimes.firstOrNull() ?: entryHitAt
+                decisionTime = ambTimes.firstOrNull() ?: mainEntryHitAt
             }
-            enteredLegs.all { it.outcome == "stop_loss_hit" } -> {
+            mainEnteredLegs.any { it.outcome == "entry_hit" } -> {
+                status = "entry_hit"
+                decisionTime = mainEntryHitAt
+            }
+            mainEnteredLegs.any { it.outcome == "breakeven_waiting" } -> {
+                status = "breakeven_waiting"
+                decisionTime = mainEnteredLegs.mapNotNull { it.breakevenExitAt }.firstOrNull() ?: mainEntryHitAt
+            }
+            mainEnteredLegs.any { it.outcome == "stop_loss_hit" } -> {
                 status = "stop_loss_hit"
                 decisionTime = stopLossHitAt
             }
+            mainEnteredLegs.all { it.outcome in setOf("breakeven_closed", "missed_reentry") } -> {
+                status = if (mainEnteredLegs.any { it.outcome == "breakeven_closed" }) "breakeven_closed" else "missed_reentry"
+                decisionTime = beExitTimes.lastOrNull() ?: mainEntryHitAt
+            }
             else -> {
                 status = "entry_hit"
-                decisionTime = entryHitAt
+                decisionTime = mainEntryHitAt
             }
         }
 
-        val legSummaries = enteredLegs.map { lg ->
+        fun formatLegBrief(prefix: String, lg: LegResult): String {
             val epStr = DefaultRulesEngine.formatG(lg.entryPrice)
+            if (!lg.entered) return "$prefix ($epStr) -> Not triggered"
             val pnlStr = formatSignedG(lg.pointsPnl)
-            when (lg.outcome) {
+            val analysisTag = if (lg.analysisOnly) " [Analysis only]" else ""
+            val beTag = if (lg.breakevenCycles > 0 && lg.breakevenConfidenceScore != null) {
+                " [BE×${lg.breakevenCycles} ${lg.breakevenConfidenceTier ?: ""} ${lg.breakevenConfidenceScore}]"
+            } else ""
+            return when (lg.outcome) {
                 "target_hit" -> if (lg.closedBySlAfterTp) {
-                    "Entry ${lg.leg} ($epStr) -> TP${lg.targetsHit.max()} then SL Closed ($pnlStr pts)"
+                    "$prefix ($epStr) -> TP${lg.targetsHit.max()} then SL Closed ($pnlStr pts)$beTag$analysisTag"
                 } else {
-                    "Entry ${lg.leg} ($epStr) -> TP${lg.targetsHit.max()} ($pnlStr pts)"
+                    "$prefix ($epStr) -> TP${lg.targetsHit.max()} ($pnlStr pts)$beTag$analysisTag"
                 }
-                "stop_loss_hit" -> "Entry ${lg.leg} ($epStr) -> SL ($pnlStr pts)"
-                "ambiguous" -> "Entry ${lg.leg} ($epStr) -> Ambiguous"
-                else -> "Entry ${lg.leg} ($epStr) -> Open"
+                "stop_loss_hit" -> "$prefix ($epStr) -> SL ($pnlStr pts)$beTag$analysisTag"
+                "breakeven_closed" -> "$prefix ($epStr) -> BE Closed (0 pts)$beTag$analysisTag"
+                "missed_reentry" -> "$prefix ($epStr) -> Missed Re-entry (0 pts · Flat)$beTag$analysisTag"
+                "breakeven_waiting" -> "$prefix ($epStr) -> Flat (Waiting Re-entry)$beTag$analysisTag"
+                "ambiguous" -> "$prefix ($epStr) -> Ambiguous$beTag$analysisTag"
+                else -> "$prefix ($epStr) -> Open$beTag$analysisTag"
             }
         }
 
-        val detail = "${enteredLegs.size}/${entries.size} entries triggered: ${legSummaries.joinToString("; ")}."
+        val legSummaries = finalLegs.map { lg -> formatLegBrief("Entry ${lg.leg}", lg) }
+        val detail = "${mainEnteredLegs.size}/${entries.size} entries triggered: ${legSummaries.joinToString("; ")}."
+
+        val totalBeCycles = mainEnteredLegs.sumOf { it.breakevenCycles }
+        val avgBeScore = mainEnteredLegs.mapNotNull { it.breakevenConfidenceScore }
+            .takeIf { it.isNotEmpty() }
+            ?.average()
+            ?.roundToInt()
+        val avgBeTier = avgBeScore?.let {
+            when {
+                it >= 75 -> "HIGH"
+                it >= 45 -> "MEDIUM"
+                else -> "LOW"
+            }
+        }
 
         return VerificationResult(
             status = status,
             detail = detail,
             decisionTime = decisionTime,
             timeline = VerificationTimeline(
-                entryHitAt = entryHitAt,
+                entryHitAt = mainEntryHitAt,
                 firstTargetHitAt = firstTargetHitAt,
                 stopLossHitAt = stopLossHitAt,
                 allTargetsHit = allTargetsHit,
-                events = allEvents,
-                legs = legs,
+                events = mainEvents,
+                legs = finalLegs,
                 closedBySlAfterTp = closedBySlAfterTp,
-                maxTpHit = maxTpHit
+                maxTpHit = maxTpHit,
+                averageLeg = averageLeg,
+                breakevenCycles = totalBeCycles,
+                breakevenConfidenceScore = avgBeScore,
+                breakevenConfidenceTier = avgBeTier
             )
         )
     }

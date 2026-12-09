@@ -14,6 +14,7 @@
     <button data-view="inbox">Channel Inbox</button>
     <button data-view="integrations">Integrations &amp; API</button>
     <button data-view="signals">Signal Management</button>
+    <button data-view="multistrike">Multi-Strike Compare</button>
     <button data-view="analyzer">Signal Analyzer</button>
     <button data-view="analytics">Channel Analytics</button>
     <button data-view="market">Market Data</button>
@@ -316,6 +317,7 @@
       </div>
 
       <div id="category-filters" class="category-filters"></div>
+      <div id="group-filters" class="category-filters" style="display:none"></div>
 
       <div class="signals-compact-bar">
         <div class="search-box">
@@ -331,18 +333,23 @@
 
       <div id="signal-filter-drawer" class="filter-drawer">
         <div class="filter-drawer-grid">
+          <label>Channel Group<select id="group-filter"><option value="">All groups</option></select></label>
           <label>Channel<select id="channel-filter"><option value="">All channels</option></select></label>
           <label>Verification / Status
             <select id="verification-filter">
               <option value="">All Statuses</option>
               <option value="waiting_setup">Waiting for Setup</option>
-              <option value="needs_review">Needs Review (Unparsed)</option>
+              <option value="needs_review">Needs Review</option>
+              <option value="manual_review">Manual Review (Pre-Entry TP/SL)</option>
               <option value="manual_needed">Manual Processing Needed</option>
               <option value="scheduled">Auto-Scheduled (Active)</option>
               <option value="pending">Pending</option>
               <option value="awaiting_market_data">Awaiting Market Data</option>
               <option value="historical_data_missing">No Historical Data</option>
               <option value="entry_hit">Entry Hit</option>
+              <option value="breakeven_waiting">Flat · Wait Re-entry</option>
+              <option value="breakeven_closed">BE Closed (0 P&amp;L)</option>
+              <option value="missed_reentry">Missed Re-entry (Flat)</option>
               <option value="target_hit">TP Hit (Target Hit)</option>
               <option value="stop_loss_hit">SL Hit (Stop Loss Hit)</option>
               <option value="missed_entry_hit">Near Entry (TP/SL)</option>
@@ -373,6 +380,21 @@
               <option value="highest_tp">Highest TP</option>
             </select>
           </label>
+          <label>Entry Analysis
+            <select id="entry-mode-filter">
+              <option value="combined" selected>Default (Combined Entries)</option>
+              <option value="avg">Average Entry (Analysis)</option>
+              <option value="entry1">Entry 1</option>
+              <option value="entry2">Entry 2</option>
+            </select>
+          </label>
+          <label>Strategy Mode
+            <select id="execution-mode-filter">
+              <option value="standard" selected>Standard</option>
+              <option value="breakeven">Breakeven + Re-Entry</option>
+              <option value="breakeven_strict_manual">Strict Manual BE</option>
+            </select>
+          </label>
           <label>From date<input id="signal-date-from" type="date"></label>
           <label>To date<input id="signal-date-to" type="date"></label>
           <label>Notification type
@@ -398,6 +420,10 @@
 
     <div id="batch-action-bar" class="batch-floating-bar hidden">
       <span id="batch-count-label" class="batch-count">0 selected</span>
+      <div id="batch-progress-wrap" class="batch-progress hidden">
+        <span id="batch-progress-text" class="batch-progress-text">0/0</span>
+        <span class="batch-progress-track"><i id="batch-progress-fill" style="width:0%"></i></span>
+      </div>
       <div class="batch-actions">
         <button type="button" id="select-filtered">Select Visible</button>
         <button type="button" class="primary" id="process-selected">Process</button>
@@ -406,6 +432,58 @@
         <button type="button" id="clear-selection">Clear</button>
       </div>
     </div>
+  </section>
+
+  <section id="multistrike" class="view">
+    <article>
+      <div class="toolbar">
+        <div>
+          <h2>Multi-Strike Option Comparison</h2>
+          <p class="muted">Compare 6 ITM/OTM strikes from the same signal timestamp and expiry using resolved lot sizes — without altering Signal Management verification or P&amp;L.</p>
+        </div>
+        <div class="actions">
+          <button type="button" id="ms-refresh-list">Refresh Signals</button>
+        </div>
+      </div>
+
+      <div class="ms-selection-grid">
+        <label>1. Channel
+          <select id="ms-channel"><option value="">All Channels</option></select>
+        </label>
+        <label>2. Signal Date
+          <div style="display:flex;gap:6px;align-items:center">
+            <input id="ms-date" type="date">
+            <button type="button" id="ms-date-today" class="ch-btn">Today</button>
+            <button type="button" id="ms-date-clear" class="ch-btn">All</button>
+          </div>
+        </label>
+        <label>3. Option Signal
+          <select id="ms-signal"><option value="">Select an option signal...</option></select>
+        </label>
+      </div>
+
+      <div id="ms-signal-meta" class="ms-meta-card" style="display:none"></div>
+      <div id="ms-expired-banner" class="ms-locked-banner" style="display:none"></div>
+
+      <div id="ms-ladder-card" class="ms-section" style="display:none">
+        <div class="toolbar" style="margin-bottom:8px">
+          <div>
+            <h3 style="margin:0;font-size:14px">Default 6-Bucket Strike Ladder &amp; Manual Overrides</h3>
+            <span class="muted" style="font-size:11px">Swap any bucket strike on this expiry (locked after expiry).</span>
+          </div>
+          <div class="actions">
+            <button type="button" id="ms-reset-overrides">Reset Default</button>
+            <button type="button" class="primary" id="ms-fetch-compare">Fetch 1m Candles &amp; Compare</button>
+          </div>
+        </div>
+        <div id="ms-ladder" class="ms-ladder-grid"></div>
+      </div>
+
+      <div id="ms-results-card" class="ms-section" style="display:none">
+        <h3 style="margin:0 0 8px;font-size:14px">Same-Timestamp Side-by-Side Comparison</h3>
+        <div id="ms-results" class="table-wrap"></div>
+      </div>
+    </article>
   </section>
 
   <section id="analyzer" class="view">
@@ -506,6 +584,21 @@
             <option value="highest_tp">Highest TP</option>
           </select>
         </label>
+        <label>Entry Selection
+          <select id="group-analytics-entry-mode">
+            <option value="combined" selected>Default (Combined Entries)</option>
+            <option value="avg">Average Entry (Analysis)</option>
+            <option value="entry1">Entry 1</option>
+            <option value="entry2">Entry 2</option>
+          </select>
+        </label>
+        <label>Strategy Mode
+          <select id="group-analytics-execution-mode">
+            <option value="standard" selected>Standard</option>
+            <option value="breakeven">Breakeven + Re-Entry</option>
+            <option value="breakeven_strict_manual">Strict Manual BE</option>
+          </select>
+        </label>
         <button type="button" id="clear-group-analytics-filters">Clear filters</button>
       </div>
       <div id="group-analytics-table" class="table-wrap analytics-table-wrap"></div>
@@ -534,6 +627,21 @@
             <option value="tp2">TP2</option>
             <option value="tp3">TP3</option>
             <option value="highest_tp">Highest TP</option>
+          </select>
+        </label>
+        <label>Entry Selection
+          <select id="analytics-entry-mode">
+            <option value="combined" selected>Default (Combined Entries)</option>
+            <option value="avg">Average Entry (Analysis)</option>
+            <option value="entry1">Entry 1</option>
+            <option value="entry2">Entry 2</option>
+          </select>
+        </label>
+        <label>Strategy Mode
+          <select id="analytics-execution-mode">
+            <option value="standard" selected>Standard</option>
+            <option value="breakeven">Breakeven + Re-Entry</option>
+            <option value="breakeven_strict_manual">Strict Manual BE</option>
           </select>
         </label>
         <button type="button" id="clear-analytics-filters">Clear filters</button>
@@ -684,6 +792,11 @@
         <label>Forex 1:1 RR TP rule<select name="forex_rr_1to1_enabled"><option value="true">Enabled</option><option value="false">Disabled</option></select></label>
         <label>Forex no-SL fallback: Gold/Indices (points)<input name="forex_default_sl_points" type="number" min="0.5" max="5000" step="any" value="10"></label>
         <label>Forex no-SL fallback: FX pairs (pips)<input name="forex_default_sl_pips" type="number" min="1" max="10000" step="any" value="100"></label>
+        <label>Breakeven + Safe Re-entry<select name="breakeven_enabled"><option value="false">Disabled</option><option value="true">Enabled</option></select></label>
+        <label>BE Trigger Mode<select name="breakeven_trigger_mode"><option value="tp1_ratio">% of Entry → TP1</option><option value="pct">Price Move %</option><option value="points">Fixed Points</option></select></label>
+        <label>BE Threshold Value<input name="breakeven_threshold_value" type="number" min="0.01" step="any" value="50"></label>
+        <label>Strict Manual Breakeven Filter<select name="breakeven_strict_manual"><option value="false">Disabled</option><option value="true">Enabled</option></select></label>
+        <label>Min BE Confidence Score (0-100)<input name="breakeven_min_confidence" type="number" min="0" max="100" value="60"></label>
         <button class="primary">Save settings</button>
       </form>
     </article>

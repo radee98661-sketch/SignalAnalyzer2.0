@@ -65,17 +65,46 @@ object FyersSymbolMapper {
     )
 
     private val BSE_INDICES = setOf("SENSEX", "BANKEX")
-    private val NSE_INDICES = setOf("NIFTY", "NIFTY50", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "INDIAVIX")
-    private val MCX_SYMBOLS = setOf(
-        "CRUDEOIL", "CRUDEOILM", "NATURALGAS", "NATGASMINI",
+    private val NSE_INDICES = setOf("NIFTY", "NIFTY50", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "NIFTYIT", "INDIAVIX")
+    val MCX_SYMBOLS = setOf(
+        "CRUDEOIL", "CRUDEOILM", "NATURALGAS", "NATGASMINI", "NATURALGASM",
         "GOLD", "GOLDM", "GOLDPETAL", "GOLDGUINEA",
         "SILVER", "SILVERM", "SILVERMIC",
-        "COPPER", "ZINC", "ALUMINIUM", "LEAD", "NICKEL"
+        "COPPER", "ZINC", "ALUMINIUM", "ALUMINI",
+        "LEAD", "LEADMINI", "NICKEL",
+        "CARDAMOM", "COTTON", "COTTONOIL", "ELECDMBL"
     )
     private val ALIASES = mapOf(
+        "CRUDE" to "CRUDEOIL",
+        "CRUDE OIL" to "CRUDEOIL",
+        "CRUDE-OIL" to "CRUDEOIL",
+        "CRUDEOILMINI" to "CRUDEOILM",
+        "CRUDE OIL MINI" to "CRUDEOILM",
+        "CRUDE MINI" to "CRUDEOILM",
+        "NATGAS" to "NATURALGAS",
+        "NATURAL GAS" to "NATURALGAS",
+        "NATURAL-GAS" to "NATURALGAS",
+        "NATURAL GAS MINI" to "NATGASMINI",
+        "NATGAS MINI" to "NATGASMINI",
+        "GOLD MINI" to "GOLDM",
+        "SILVER MINI" to "SILVERM",
+        "ALUMINUM" to "ALUMINIUM",
+        "ALUMINIUM MINI" to "ALUMINI",
+        "ALUMINUM MINI" to "ALUMINI",
         "NAVINFLOUR" to "NAVINFLUOR",
         "BAJAJFIN" to "BAJAJFINSV",
         "TATAMOTOR" to "TATAMOTORS",
+        "TATA MOTORS" to "TATAMOTORS",
+        "TATA STEEL" to "TATASTEEL",
+        "TATA POWER" to "TATAPOWER",
+        "SUN PHARMA" to "SUNPHARMA",
+        "AXIS BANK" to "AXISBANK",
+        "ICICI BANK" to "ICICIBANK",
+        "HDFC BANK" to "HDFCBANK",
+        "KOTAK BANK" to "KOTAKBANK",
+        "INDUSIND BANK" to "INDUSINDBK",
+        "TECH MAHINDRA" to "TECHM",
+        "BAJAJ FINANCE" to "BAJFINANCE",
         "HINDUNILV" to "HINDUNILVR",
         "HUL" to "HINDUNILVR",
         "INDUSIND" to "INDUSINDBK",
@@ -87,8 +116,15 @@ object FyersSymbolMapper {
         "ADANI" to "ADANIENT",
         "L&T" to "LT",
         "NIFTY50" to "NIFTY",
-        "NIFTYBANK" to "BANKNIFTY"
+        "NIFTY 50" to "NIFTY",
+        "NIFTYBANK" to "BANKNIFTY",
+        "NIFTY BANK" to "BANKNIFTY"
     )
+    private const val MONTH_NAMES_RE = "(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)"
+    private val FUT_ROOT_RE = Regex("^([A-Z0-9&]+?)(?:\\d{1,2}$MONTH_NAMES_RE(?:\\d{2}|\\d{4})?)FUT$")
+    private val MONTHLY_OPT_ROOT_RE = Regex("^([A-Z0-9&]+?)(?:\\d{1,2}$MONTH_NAMES_RE(?:\\d{2}|\\d{4})?)\\d+(?:\\.\\d+)?(?:CE|PE)$")
+    private val WEEKLY_OPT_ROOT_RE = Regex("^([A-Z0-9&]+?)(?:\\d{2}[1-9OND]\\d{2})\\d+(?:\\.\\d+)?(?:CE|PE)$")
+    private val GENERIC_DIGIT_ROOT_RE = Regex("^([A-Z&]+?)(?:\\d|EQ$|FUT$|INDEX$)")
 
     fun fyersWeeklyMonthCode(month: Int): String = when (month) {
         in 1..9 -> month.toString()
@@ -109,13 +145,81 @@ object FyersSymbolMapper {
     }
 
     fun normalizeUnderlying(symbol: String): String {
-        val upper = symbol.trim().uppercase(Locale.US)
-            .removePrefix("NSE:")
-            .removePrefix("BSE:")
-            .removePrefix("MCX:")
-            .removeSuffix("-INDEX")
-            .removeSuffix("-EQ")
-        return ALIASES[upper] ?: upper
+        val cleaned = Regex("\\s+").replace(
+            symbol.trim().uppercase(Locale.US)
+                .removePrefix("NSE:")
+                .removePrefix("BSE:")
+                .removePrefix("MCX:")
+                .removeSuffix("-INDEX")
+                .removeSuffix("-EQ"),
+            " "
+        )
+        return ALIASES[cleaned] ?: cleaned
+    }
+
+    /**
+     * Extracts and canonicalizes the exact underlying root from an Angel One or FYERS trading symbol
+     * (e.g. `NSE:NIFTY26D1024500CE` -> `NIFTY`, `NSE:NIFTYNXT5026DEC70000CE` -> `NIFTYNXT50`,
+     * `MCX:CRUDEOIL26DECFUT` -> `CRUDEOIL`, `MCX:CRUDEOILM26DECFUT` -> `CRUDEOILM`).
+     */
+    fun extractRootFromTradingSymbol(rawTradingSymbol: String): String {
+        val noExch = rawTradingSymbol.trim().uppercase(Locale.US).substringAfter(":")
+        if (noExch.isEmpty()) return ""
+        val normalizedEq = ALIASES[noExch]
+        if (normalizedEq != null) return normalizedEq
+
+        val compact = Regex("[\\s_]+").replace(noExch, "")
+        val compactNoHyphen = compact.replace("-", "")
+        val rootRaw = when {
+            compactNoHyphen.endsWith("EQ") -> compact.removeSuffix("-EQ").removeSuffix("EQ")
+            compactNoHyphen.endsWith("INDEX") -> compact.removeSuffix("-INDEX").removeSuffix("INDEX")
+            else -> {
+                FUT_ROOT_RE.find(compactNoHyphen)?.groupValues?.get(1)
+                    ?: MONTHLY_OPT_ROOT_RE.find(compactNoHyphen)?.groupValues?.get(1)
+                    ?: WEEKLY_OPT_ROOT_RE.find(compactNoHyphen)?.groupValues?.get(1)
+                    ?: GENERIC_DIGIT_ROOT_RE.find(compactNoHyphen)?.groupValues?.get(1)
+                    ?: compact
+            }
+        }
+        return normalizeUnderlying(rootRaw)
+    }
+
+    /**
+     * Enforces strict exact-root equality and exchange/segment sanity (so `CRUDEOIL` never matches
+     * `CRUDEOILM`, `NIFTY` never matches `NIFTYNXT50`/`FINNIFTY`, and `MCX` never collides with `NFO`/`BFO`).
+     */
+    fun rowMatchesExactRootAndExchange(
+        row: InstrumentEntity,
+        canonicalTargetRoot: String,
+        allowedExchanges: Set<String> = emptySet()
+    ): Boolean {
+        val target = normalizeUnderlying(canonicalTargetRoot)
+        if (target.isEmpty()) return false
+        val targetComparable = target.replace("-", "")
+        val rowExch = row.exchangeSegment.trim().uppercase(Locale.US)
+        val tsymRaw = (row.tradingSymbol.ifBlank { row.symbol ?: "" }).trim().uppercase(Locale.US)
+        val tsymExch = if (":" in tsymRaw) tsymRaw.substringBefore(":") else ""
+        if (allowedExchanges.isNotEmpty()) {
+            val exchUpper = allowedExchanges.map { it.uppercase(Locale.US) }.toSet()
+            val exchOk = when {
+                tsymExch.isNotEmpty() -> tsymExch in exchUpper || rowExch in exchUpper
+                else -> rowExch in exchUpper
+            }
+            if (!exchOk) return false
+        }
+
+        val rawName = try {
+            org.json.JSONObject(row.rawJson ?: "{}").optString("name", "").trim().uppercase(Locale.US)
+        } catch (_: Exception) {
+            ""
+        }
+        val tsymRoot = extractRootFromTradingSymbol(tsymRaw).replace("-", "")
+        if (rawName.isNotEmpty()) {
+            val normName = normalizeUnderlying(rawName).replace("-", "")
+            if (normName != targetComparable) return false
+            return tsymRoot.isEmpty() || tsymRoot == targetComparable
+        }
+        return tsymRoot == targetComparable
     }
 
     fun formatStrike(strike: Double): String {
@@ -183,69 +287,9 @@ object FyersSymbolMapper {
     }
 
     fun parseExpiryDate(rawExpiry: String?, refDate: LocalDate): Pair<LocalDate, Boolean>? {
-        if (rawExpiry.isNullOrBlank()) return null
-        val clean = rawExpiry.trim().uppercase(Locale.US)
-
-        val fullPatterns = listOf(
-            "dMMMyyyy", "ddMMMyyyy", "dMMMyy", "ddMMMyy",
-            "yyyy-MM-dd", "dd-MM-yyyy", "dd/MM/yyyy", "d-MMM-yyyy", "d-MMM-yy", "d MMM yyyy"
-        )
-        for (p in fullPatterns) {
-            try {
-                val fmt = DateTimeFormatterBuilder()
-                    .parseCaseInsensitive()
-                    .appendPattern(p)
-                    .toFormatter(Locale.US)
-                return LocalDate.parse(clean, fmt) to false
-            } catch (_: Exception) {
-            }
-        }
-
-        val dayMonthPatterns = listOf("dMMM", "ddMMM", "d-MMM", "d MMM")
-        for (p in dayMonthPatterns) {
-            try {
-                val fmt = DateTimeFormatterBuilder()
-                    .parseCaseInsensitive()
-                    .appendPattern(p)
-                    .parseDefaulting(ChronoField.YEAR, refDate.year.toLong())
-                    .toFormatter(Locale.US)
-                val dt = LocalDate.parse(clean, fmt)
-                val adjusted = if (dt.isBefore(refDate.minusDays(180))) dt.plusYears(1) else dt
-                return adjusted to false
-            } catch (_: Exception) {
-            }
-        }
-
-        // Month-only expiry hints (e.g. "DEC", "DEC26", "DEC2026")
-        val monthOnlyPatterns = listOf("MMMyyyy", "MMMyy")
-        for (p in monthOnlyPatterns) {
-            try {
-                val fmt = DateTimeFormatterBuilder()
-                    .parseCaseInsensitive()
-                    .appendPattern(p)
-                    .toFormatter(Locale.US)
-                val ym = YearMonth.parse(clean, fmt)
-                return ym.atEndOfMonth() to true
-            } catch (_: Exception) {
-            }
-        }
-        try {
-            val fmt = DateTimeFormatterBuilder()
-                .parseCaseInsensitive()
-                .appendPattern("MMM")
-                .parseDefaulting(ChronoField.YEAR, refDate.year.toLong())
-                .toFormatter(Locale.US)
-            val ym = YearMonth.parse(clean, fmt)
-            val endOfMonth = ym.atEndOfMonth()
-            val adjusted = if (endOfMonth.isBefore(refDate.minusDays(180))) {
-                ym.plusYears(1).atEndOfMonth()
-            } else {
-                endOfMonth
-            }
-            return adjusted to true
-        } catch (_: Exception) {
-        }
-        return null
+        val hint = com.example.domain.verification.OptionsContractHelper.parseExpiryHint(rawExpiry, refDate)
+            ?: return null
+        return hint.date to hint.isMonthOnly
     }
 
     fun resolveFromSignal(
@@ -257,7 +301,7 @@ object FyersSymbolMapper {
         if (rawSym.isEmpty()) {
             return FyersResolutionResult.Unresolved("Signal has no symbol to resolve on FYERS.")
         }
-        val category = (item.category ?: "").trim().lowercase(Locale.US)
+        val category = (item.category ?: "").trim().lowercase(Locale.US).replace('_', ' ')
         if (rawSym.startsWith("NSE:") || rawSym.startsWith("BSE:") || rawSym.startsWith("MCX:")) {
             val exch = rawSym.substringBefore(":")
             return FyersResolutionResult.Resolved(rawSym, exch, source = "direct")
@@ -266,22 +310,61 @@ object FyersSymbolMapper {
         val strike = item.strikePrice
         val optType = (item.optionType ?: "").trim().uppercase(Locale.US)
         val isOption = strike != null && strike > 0.0 && optType in setOf("CE", "PE")
-        val isFnoCategory = category in setOf("index options", "stock options", "mcx", "indian options") ||
-            isOption ||
-            normalizeUnderlying(rawSym) in MCX_SYMBOLS
-
         val targetUnderlying = normalizeUnderlying(rawSym)
+        val isFnoCategory = category in setOf("index options", "stock options", "mcx", "indian options", "options") ||
+            isOption ||
+            targetUnderlying in MCX_SYMBOLS
+
         val fyersExch = fyersExchangeFor(category, targetUnderlying)
+        val allowedExchanges = when (fyersExch) {
+            "MCX" -> setOf("MCX", "FYERS_MCX")
+            "BSE" -> setOf("BSE", "BFO", "FYERS_BSE")
+            else -> setOf("NSE", "NFO", "FYERS_NSE")
+        }
         val refDate = TimeUtils.notificationInstant(item.notificationTime, item.receivedAt)
             .atZone(IST_ZONE).toLocalDate()
+        val parsedResolvedHint = item.resolvedExpiryDate?.takeIf { it.isNotBlank() }?.let {
+            com.example.domain.verification.OptionsContractHelper.parseExpiryHint(it, refDate)
+        }
+        val parsedSigHint = item.expiryDate?.takeIf { it.isNotBlank() }?.let {
+            com.example.domain.verification.OptionsContractHelper.parseExpiryHint(it, refDate)
+        }
+        val lockedExpDate = when {
+            parsedResolvedHint != null && !parsedResolvedHint.isMonthOnly -> parsedResolvedHint.date
+            parsedSigHint != null && !parsedSigHint.isMonthOnly -> parsedSigHint.date
+            else -> null
+        }
 
         if (!isFnoCategory) {
             val spot = toFyersSpotSymbol(rawSym, category)
             return FyersResolutionResult.Resolved(spot, spot.substringBefore(":"), source = "spot")
         }
 
+        // Preserve an already-persisted FYERS contract symbol for this exact option/future signal
+        // (essential after expiry when live Symbol Master purges expired contracts).
+        val persistedContract = (item.resolvedContractSymbol ?: "").trim().uppercase(Locale.US)
+        val persistedProvider = (item.resolvedProvider ?: "").trim().lowercase(Locale.US)
+        val suffixAfterColon = persistedContract.substringAfter(":", "")
+        if ((persistedProvider.isEmpty() || persistedProvider == "fyers") &&
+            (persistedContract.startsWith("NSE:") || persistedContract.startsWith("BSE:") || persistedContract.startsWith("MCX:")) &&
+            suffixAfterColon.any { it.isLetter() }
+        ) {
+            val exch = persistedContract.substringBefore(":")
+            return FyersResolutionResult.Resolved(
+                fyersSymbol = persistedContract,
+                exchange = exch,
+                expiryDate = lockedExpDate,
+                expiredNow = lockedExpDate?.isBefore(todayIst) == true,
+                source = "persisted_contract"
+            )
+        }
+
+        val exactCandidates = masterCandidates.filter { row ->
+            rowMatchesExactRootAndExchange(row, targetUnderlying, allowedExchanges)
+        }
+
         // 1. Check FYERS-native Symbol Master rows if present in local instruments
-        val fyersMasterHits = masterCandidates.filter { row ->
+        val fyersMasterHits = exactCandidates.filter { row ->
             row.exchangeSegment.startsWith("FYERS", ignoreCase = true) ||
                 row.tradingSymbol.startsWith("NSE:", ignoreCase = true) ||
                 row.tradingSymbol.startsWith("BSE:", ignoreCase = true) ||
@@ -310,7 +393,7 @@ object FyersSymbolMapper {
         }
 
         // 2. Check Angel One / generic master rows in local instruments to derive exact expiry & monthly/weekly flag
-        val genericHits = masterCandidates.filterNot { it in fyersMasterHits }
+        val genericHits = exactCandidates.filterNot { it in fyersMasterHits }
         if (genericHits.isNotEmpty()) {
             val picked = pickBestMasterRow(item, genericHits, refDate, isOption, strike, optType)
             if (picked != null) {
@@ -351,8 +434,9 @@ object FyersSymbolMapper {
             }
         }
 
-        // 3. Fall back to explicit expiryDate from signal
-        val parsedHint = parseExpiryDate(item.expiryDate, refDate)
+        // 3. Fall back to explicit/persisted expiryDate from signal
+        val effectiveHintStr = item.resolvedExpiryDate?.takeIf { it.isNotBlank() } ?: item.expiryDate
+        val parsedHint = parseExpiryDate(effectiveHintStr, refDate)
         if (parsedHint != null) {
             val (expDate, isMonthOnlyHint) = parsedHint
             if (expDate.isBefore(refDate)) {
@@ -395,7 +479,26 @@ object FyersSymbolMapper {
         strike: Double?,
         optType: String
     ): Pair<InstrumentEntity, LocalDate?>? {
-        val hintExpiry = Regex("[^A-Z0-9]").replace((item.expiryDate ?: "").uppercase(Locale.US), "")
+        val parsedResolved = item.resolvedExpiryDate?.takeIf { it.isNotBlank() }?.let {
+            com.example.domain.verification.OptionsContractHelper.parseExpiryHint(it, refDate)
+        }
+        val parsedSigHint = item.expiryDate?.takeIf { it.isNotBlank() }?.let {
+            com.example.domain.verification.OptionsContractHelper.parseExpiryHint(it, refDate)
+        }
+        val lockedExpDate = when {
+            parsedResolved != null && !parsedResolved.isMonthOnly -> parsedResolved.date
+            parsedSigHint != null && !parsedSigHint.isMonthOnly -> parsedSigHint.date
+            else -> null
+        }
+        val targetMonth = when {
+            lockedExpDate != null -> null
+            parsedResolved?.isMonthOnly == true -> parsedResolved.yearMonth
+            parsedSigHint?.isMonthOnly == true -> parsedSigHint.yearMonth
+            else -> null
+        }
+        val rawHint = item.resolvedExpiryDate?.takeIf { it.isNotBlank() } ?: item.expiryDate
+        val hintExpiry = Regex("[^A-Z0-9]").replace((rawHint ?: "").uppercase(Locale.US), "")
+        val hasStrictExpiry = lockedExpDate != null || targetMonth != null || hintExpiry.any { it.isDigit() }
         val filtered = rows.filter { r ->
             if (isOption && strike != null) {
                 val rawS = r.strike ?: 0.0
@@ -417,18 +520,29 @@ object FyersSymbolMapper {
         val scored = filtered.mapNotNull { r ->
             val expDate = parseExpiryDate(r.expiry, refDate)?.first ?: return@mapNotNull null
             val expClean = Regex("[^A-Z0-9]").replace((r.expiry ?: "").uppercase(Locale.US), "")
-            val hintMatch = hintExpiry.isNotEmpty() && (hintExpiry in expClean || expClean in hintExpiry)
+            val hintMatch = when {
+                lockedExpDate != null -> expDate == lockedExpDate
+                targetMonth != null -> YearMonth.from(expDate) == targetMonth
+                hintExpiry.isNotEmpty() -> hintExpiry in expClean || expClean in hintExpiry
+                else -> false
+            }
             Scored(hintMatch, !expDate.isBefore(refDate), expDate, r)
         }
-        if (scored.isEmpty()) return filtered.first() to null
+        if (scored.isEmpty()) return if (hasStrictExpiry) null else (filtered.first() to null)
+
+        if (hasStrictExpiry) {
+            val strictMatches = scored.filter { it.hintMatch }
+            if (strictMatches.isEmpty()) return null
+            val strictActive = strictMatches.filter { it.active }
+            val best = if (strictActive.isNotEmpty()) strictActive.minBy { it.expDate } else strictMatches.maxBy { it.expDate }
+            return best.row to best.expDate
+        }
 
         val active = scored.filter { it.active }
         val pick = if (active.isNotEmpty()) {
-            val hinted = active.filter { it.hintMatch }
-            (hinted.ifEmpty { active }).minBy { it.expDate }
+            active.minBy { it.expDate }
         } else {
-            val hinted = scored.filter { it.hintMatch }
-            (hinted.ifEmpty { scored }).maxBy { it.expDate }
+            scored.maxBy { it.expDate }
         }
         return pick.row to pick.expDate
     }

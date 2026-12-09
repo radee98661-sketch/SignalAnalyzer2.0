@@ -11,8 +11,14 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,12 +27,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.BatteryAlert
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.Refresh
@@ -35,6 +44,7 @@ import androidx.compose.material.icons.filled.VpnLock
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -52,14 +62,19 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.domain.model.DefaultSlCategoryRule
+import com.example.domain.model.DefaultSlSymbolRule
+import com.example.domain.parser.DefaultRulesEngine
 import com.example.service.NetworkUtils
 import com.example.ui.components.BackgroundHealthCard
 import com.example.ui.components.QrCodeCard
@@ -75,8 +90,14 @@ import com.example.ui.theme.EmeraldAccent
 import com.example.ui.theme.EmeraldContainer
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.NavyBorder
+import com.example.ui.theme.NavyBorderActive
 import com.example.ui.theme.NavyCardElevated
+import com.example.ui.theme.NavyInput
+import com.example.ui.theme.NavyWell
 import com.example.ui.theme.SignalBlue
+import com.example.ui.theme.SignalBlueContainer
+import com.example.ui.theme.TextMuted
+import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.viewmodel.MainViewModel
 
@@ -453,6 +474,11 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
     var forexRrEnabled by remember { mutableStateOf(true) }
     var forexDefaultSlPoints by remember { mutableStateOf("10") }
     var forexDefaultSlPips by remember { mutableStateOf("100") }
+    var beEnabled by remember { mutableStateOf(false) }
+    var beTriggerMode by remember { mutableStateOf("tp1_ratio") }
+    var beThresholdValue by remember { mutableStateOf("50") }
+    var beStrictManual by remember { mutableStateOf(false) }
+    var beMinConfidence by remember { mutableStateOf("60") }
 
     LaunchedEffect(settings) {
         initialWait = settings["verification_initial_wait_minutes"] ?: "15"
@@ -468,6 +494,11 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
         forexRrEnabled = (settings["forex_rr_1to1_enabled"] ?: "true").equals("true", ignoreCase = true)
         forexDefaultSlPoints = settings["forex_default_sl_points"] ?: "10"
         forexDefaultSlPips = settings["forex_default_sl_pips"] ?: "100"
+        beEnabled = (settings["breakeven_enabled"] ?: "false").equals("true", ignoreCase = true)
+        beTriggerMode = settings["breakeven_trigger_mode"] ?: "tp1_ratio"
+        beThresholdValue = settings["breakeven_threshold_value"] ?: "50"
+        beStrictManual = (settings["breakeven_strict_manual"] ?: "false").equals("true", ignoreCase = true)
+        beMinConfidence = settings["breakeven_min_confidence"] ?: "60"
     }
 
     LazyColumn(
@@ -564,12 +595,87 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
                     )
                 }
 
+                HorizontalDivider(color = NavyBorder)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Breakeven + Safe Re-Entry", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Moves SL to entry after threshold, goes flat on pullback (ignoring ghost TP/SL), and re-opens Cycle 2 only on clean re-entry.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = beEnabled,
+                        onCheckedChange = { beEnabled = it },
+                        modifier = Modifier.testTag("settings_breakeven_enabled")
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("tp1_ratio" to "% of TP1", "pct" to "Price %", "points" to "Points").forEach { (k, lbl) ->
+                        FilterChip(
+                            selected = beTriggerMode == k,
+                            onClick = { beTriggerMode = k },
+                            enabled = beEnabled,
+                            label = { Text(lbl) }
+                        )
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = beThresholdValue,
+                        onValueChange = { beThresholdValue = it },
+                        label = { Text(if (beTriggerMode == "points") "Threshold (pts)" else "Threshold (%)") },
+                        enabled = beEnabled,
+                        modifier = Modifier.weight(1f).testTag("settings_breakeven_threshold"),
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = beMinConfidence,
+                        onValueChange = { beMinConfidence = it },
+                        label = { Text("Min Conf (0-100)") },
+                        enabled = beEnabled && beStrictManual,
+                        modifier = Modifier.weight(1f).testTag("settings_breakeven_min_confidence"),
+                        singleLine = true
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Strict Manual Breakeven Mode", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Skips low-confidence 1-bar wick reversals below Min Conf and evaluates normal SL/TP instead.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = beStrictManual,
+                        onCheckedChange = { beStrictManual = it },
+                        enabled = beEnabled,
+                        modifier = Modifier.testTag("settings_breakeven_strict_manual")
+                    )
+                }
+
                 Button(
                     onClick = {
                         val safeDays = monitorDays.trim().toLongOrNull()?.coerceIn(1L, 30L) ?: 2L
                         val safeTeaserWindow = teaserLinkWindow.trim().toLongOrNull()?.coerceIn(1L, 180L) ?: 15L
                         val safeFxPts = forexDefaultSlPoints.trim().toDoubleOrNull()?.coerceIn(0.5, 5000.0) ?: 10.0
                         val safeFxPips = forexDefaultSlPips.trim().toDoubleOrNull()?.coerceIn(1.0, 10000.0) ?: 100.0
+                        val safeBeThreshold = beThresholdValue.trim().toDoubleOrNull()?.coerceAtLeast(0.01) ?: 50.0
+                        val safeBeMinConf = beMinConfidence.trim().toIntOrNull()?.coerceIn(0, 100) ?: 60
                         viewModel.saveSettings(
                             mapOf(
                                 "verification_initial_wait_minutes" to initialWait.trim(),
@@ -585,7 +691,12 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
                                 "automatic_verification_enabled" to autoVerify.toString(),
                                 "forex_rr_1to1_enabled" to forexRrEnabled.toString(),
                                 "forex_default_sl_points" to com.example.domain.parser.DefaultRulesEngine.formatG(safeFxPts),
-                                "forex_default_sl_pips" to com.example.domain.parser.DefaultRulesEngine.formatG(safeFxPips)
+                                "forex_default_sl_pips" to com.example.domain.parser.DefaultRulesEngine.formatG(safeFxPips),
+                                "breakeven_enabled" to beEnabled.toString(),
+                                "breakeven_trigger_mode" to beTriggerMode,
+                                "breakeven_threshold_value" to com.example.domain.parser.DefaultRulesEngine.formatG(safeBeThreshold),
+                                "breakeven_strict_manual" to beStrictManual.toString(),
+                                "breakeven_min_confidence" to safeBeMinConf.toString()
                             )
                         )
                     },
@@ -595,43 +706,299 @@ private fun SettingsAndRulesTab(viewModel: MainViewModel) {
         }
 
         item {
-            SectionCard(
-                title = "Default SL, TP1–TP3 & Sizing Rules",
-                subtitle = "Category fallbacks & per-symbol overrides seeded identically to legacy Flask. Full table also editable in LAN Dashboard."
-            ) {
-                rules.forEach { (catKey, catRule) ->
-                    HorizontalDivider(color = NavyBorder)
-                    val displayCat = when (catKey) {
-                        "OPTIONS" -> "Index Options"
-                        "STOCK_OPTIONS" -> "Stock Options"
-                        "MCX" -> "MCX"
-                        "FOREX" -> "Forex"
-                        "CRYPTO" -> "Crypto"
-                        else -> catKey
-                    }
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(displayCat, style = MaterialTheme.typography.titleSmall, color = EmeraldAccent)
-                        Text(
-                            "Fallback SL: ${catRule.categoryDefault ?: "—"} | TP1/2/3: ${catRule.tp1 ?: "—"}/${catRule.tp2 ?: "—"}/${catRule.tp3 ?: "—"} | " +
-                                if (catKey == "CRYPTO") "USD: $${catRule.usdAmount}" else "Lots: ${catRule.lots} × ${catRule.lotSize ?: "Auto"}",
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily)
-                        )
-                        Text(
-                            "Overrides (${catRule.symbols.size}): ${catRule.symbols.keys.take(8).joinToString(", ")}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
-                        )
-                    }
-                }
-                FilledTonalButton(
-                    onClick = { viewModel.applyDefaultSlMissing() },
-                    modifier = Modifier.fillMaxWidth().testTag("apply_default_sl_button")
+            DefaultSlRulesSectionCard(
+                rules = rules,
+                onSaveRules = { viewModel.saveDefaultSlRules(it) },
+                onApplyMissing = { viewModel.applyDefaultSlMissing() }
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DefaultSlRulesSectionCard(
+    rules: Map<String, DefaultSlCategoryRule>,
+    onSaveRules: (Map<String, DefaultSlCategoryRule>) -> Unit,
+    onApplyMissing: () -> Unit
+) {
+    var selectedCatKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var symbolSearch by rememberSaveable { mutableStateOf("") }
+    var draftRules by remember(rules) {
+        mutableStateOf(
+            rules.mapValues { (_, cat) ->
+                cat.copy(symbols = cat.symbols.mapValues { (_, s) -> s.copy() }.toMutableMap())
+            }
+        )
+    }
+
+    fun displayCategoryName(catKey: String): String = when (catKey) {
+        "OPTIONS" -> "Index Options"
+        "STOCK_OPTIONS" -> "Stock Options"
+        "MCX" -> "MCX"
+        "FOREX" -> "Forex"
+        "CRYPTO" -> "Crypto"
+        else -> catKey
+    }
+
+    fun updateCategory(catKey: String, transform: (DefaultSlCategoryRule) -> DefaultSlCategoryRule) {
+        val cur = draftRules[catKey] ?: return
+        val next = draftRules.toMutableMap()
+        next[catKey] = transform(cur)
+        draftRules = next
+    }
+
+    fun updateSymbol(catKey: String, symKey: String, transform: (DefaultSlSymbolRule) -> DefaultSlSymbolRule) {
+        val curCat = draftRules[catKey] ?: return
+        val curSym = curCat.symbols[symKey] ?: return
+        val nextSyms = curCat.symbols.toMutableMap()
+        nextSyms[symKey] = transform(curSym)
+        val next = draftRules.toMutableMap()
+        next[catKey] = curCat.copy(symbols = nextSyms)
+        draftRules = next
+    }
+
+    SectionCard(
+        title = "Default SL, TP1–TP3 & Sizing Rules",
+        subtitle = "Tap a category below to expand and edit its fallback defaults and instrument boxes."
+    ) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            draftRules.forEach { (catKey, catRule) ->
+                val isSelected = selectedCatKey == catKey
+                val label = displayCategoryName(catKey)
+                Surface(
+                    onClick = {
+                        selectedCatKey = if (isSelected) null else catKey
+                        symbolSearch = ""
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isSelected) SignalBlueContainer else NavyWell,
+                    border = BorderStroke(1.dp, if (isSelected) NavyBorderActive else NavyBorder),
+                    modifier = Modifier.testTag("sl_cat_chip_$catKey")
                 ) {
-                    Text("Apply Missing Default SL & TPs to Existing Signals")
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "$label (${catRule.symbols.size})",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (isSelected) SignalBlue else TextPrimary
+                        )
+                        Icon(
+                            imageVector = if (isSelected) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = if (isSelected) "Collapse $label" else "Expand $label",
+                            tint = if (isSelected) SignalBlue else TextSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
         }
+
+        val activeKey = selectedCatKey?.takeIf { it in draftRules }
+        val activeRule = activeKey?.let { draftRules[it] }
+
+        AnimatedVisibility(visible = activeKey != null && activeRule != null) {
+            if (activeKey != null && activeRule != null) {
+                val isUsd = activeKey == "CRYPTO"
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(NavyWell)
+                        .border(1.dp, NavyBorder, RoundedCornerShape(10.dp))
+                        .padding(10.dp)
+                        .testTag("sl_cat_panel_$activeKey"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${displayCategoryName(activeKey)} Settings",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = EmeraldAccent
+                        )
+                        OutlinedButton(onClick = { selectedCatKey = null }) {
+                            Text("Shrink")
+                        }
+                    }
+
+                    Text(
+                        "Category Fallback Defaults",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextSecondary
+                    )
+
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        NumRuleField("SL", activeRule.categoryDefault, Modifier.weight(1f)) { v ->
+                            updateCategory(activeKey) { it.copy(categoryDefault = v) }
+                        }
+                        NumRuleField("TP1", activeRule.tp1, Modifier.weight(1f)) { v ->
+                            updateCategory(activeKey) { it.copy(tp1 = v) }
+                        }
+                        NumRuleField("TP2", activeRule.tp2, Modifier.weight(1f)) { v ->
+                            updateCategory(activeKey) { it.copy(tp2 = v) }
+                        }
+                        NumRuleField("TP3", activeRule.tp3, Modifier.weight(1f)) { v ->
+                            updateCategory(activeKey) { it.copy(tp3 = v) }
+                        }
+                    }
+
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (isUsd) {
+                            NumRuleField("USD ($)", activeRule.usdAmount, Modifier.weight(1f)) { v ->
+                                updateCategory(activeKey) { it.copy(usdAmount = v ?: 100.0) }
+                            }
+                        } else {
+                            NumRuleField("Lots", activeRule.lots, Modifier.weight(1f)) { v ->
+                                updateCategory(activeKey) { it.copy(lots = v ?: 1.0) }
+                            }
+                            NumRuleField("Lot Size", activeRule.lotSize, Modifier.weight(1f)) { v ->
+                                updateCategory(activeKey) { it.copy(lotSize = v) }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = NavyBorder)
+
+                    Text(
+                        text = "Instruments (${activeRule.symbols.size})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextSecondary
+                    )
+
+                    if (activeRule.symbols.size > 4) {
+                        OutlinedTextField(
+                            value = symbolSearch,
+                            onValueChange = { symbolSearch = it },
+                            label = { Text("Filter instruments") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    val q = symbolSearch.trim()
+                    val filteredSyms = activeRule.symbols.entries.filter { (k, _) ->
+                        q.isEmpty() || k.contains(q, ignoreCase = true)
+                    }
+
+                    if (filteredSyms.isEmpty()) {
+                        Text(
+                            text = if (activeRule.symbols.isEmpty()) "No per-instrument overrides in this category yet." else "No instruments match \"$q\".",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextMuted
+                        )
+                    } else {
+                        filteredSyms.forEach { (symKey, symRule) ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(NavyInput)
+                                    .border(1.dp, NavyBorder, RoundedCornerShape(8.dp))
+                                    .padding(8.dp)
+                                    .testTag("sl_sym_box_${activeKey}_$symKey"),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = symKey,
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFamily = MonoFontFamily,
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    color = SignalBlue
+                                )
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    NumRuleField("SL", symRule.sl, Modifier.weight(1f)) { v ->
+                                        updateSymbol(activeKey, symKey) { it.copy(sl = v) }
+                                    }
+                                    NumRuleField("TP1", symRule.tp1, Modifier.weight(1f)) { v ->
+                                        updateSymbol(activeKey, symKey) { it.copy(tp1 = v) }
+                                    }
+                                    NumRuleField("TP2", symRule.tp2, Modifier.weight(1f)) { v ->
+                                        updateSymbol(activeKey, symKey) { it.copy(tp2 = v) }
+                                    }
+                                    NumRuleField("TP3", symRule.tp3, Modifier.weight(1f)) { v ->
+                                        updateSymbol(activeKey, symKey) { it.copy(tp3 = v) }
+                                    }
+                                }
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (isUsd) {
+                                        NumRuleField("USD ($)", symRule.usdAmount, Modifier.weight(1f)) { v ->
+                                            updateSymbol(activeKey, symKey) { it.copy(usdAmount = v) }
+                                        }
+                                    } else {
+                                        NumRuleField("Lots", symRule.lots, Modifier.weight(1f)) { v ->
+                                            updateSymbol(activeKey, symKey) { it.copy(lots = v) }
+                                        }
+                                        NumRuleField("Lot Size", symRule.lotSize, Modifier.weight(1f)) { v ->
+                                            updateSymbol(activeKey, symKey) { it.copy(lotSize = v) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Button(
+                        onClick = { onSaveRules(draftRules) },
+                        modifier = Modifier.fillMaxWidth().testTag("save_default_sl_button")
+                    ) {
+                        Text("Save ${displayCategoryName(activeKey)} & All Rule Changes")
+                    }
+                }
+            }
+        }
+
+        if (activeKey == null) {
+            Text(
+                "All categories shrunk — tap Index Options, Stock Options, MCX, Forex, or Crypto above to view and edit instrument boxes.",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary
+            )
+        }
+
+        FilledTonalButton(
+            onClick = onApplyMissing,
+            modifier = Modifier.fillMaxWidth().testTag("apply_default_sl_button")
+        ) {
+            Text("Apply Missing Default SL & TPs to Existing Signals")
+        }
     }
+}
+
+@Composable
+private fun NumRuleField(
+    label: String,
+    initialValue: Double?,
+    modifier: Modifier = Modifier,
+    onValueChange: (Double?) -> Unit
+) {
+    var text by remember(initialValue) {
+        mutableStateOf(initialValue?.let { DefaultRulesEngine.formatG(it) } ?: "")
+    }
+    OutlinedTextField(
+        value = text,
+        onValueChange = { next ->
+            text = next
+            val parsed = next.trim().takeIf { it.isNotEmpty() }?.toDoubleOrNull()
+            if (next.isBlank() || parsed != null) {
+                onValueChange(parsed)
+            }
+        },
+        label = { Text(label) },
+        singleLine = true,
+        modifier = modifier
+    )
 }
 
 @Composable

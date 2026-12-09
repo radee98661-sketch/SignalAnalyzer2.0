@@ -18,7 +18,9 @@ object HybridOptionsParser {
     private val DASH_RE = Regex("[\u2010\u2011\u2012\u2013\u2014\u2015\u2212]")
     private val DOUBLE_DOT_RE = Regex("(\\d)\\.\\.(\\d)")
     private val PLUS_NUM_RE = Regex("(\\d)\\++")
+    private val CRUDE_MINI_RE = Regex("\\bCRUDE\\s*-?\\s*OIL\\s*-?\\s*MINI\\b", RegexOption.IGNORE_CASE)
     private val CRUDE_RE = Regex("\\bCRUDE\\s*-?\\s*OIL\\b", RegexOption.IGNORE_CASE)
+    private val NATGAS_MINI_RE = Regex("\\bNATURAL\\s*-?\\s*G[AE]S\\s*-?\\s*MINI\\b", RegexOption.IGNORE_CASE)
     private val NATGAS_RE = Regex("\\bNATURAL\\s*-?\\s*G[AE]S\\b", RegexOption.IGNORE_CASE)
     private val ATTACHED_OPT_RE = Regex(
         "\\b([A-Z]{2,15})(${ParserConstants.MONTHS_PATTERN})(\\d{2,6}(?:\\.\\d+)?)\\s*(CE|PE|CALL|PUT)\\b",
@@ -29,6 +31,77 @@ object HybridOptionsParser {
     private val HTML_SPACE_RE = Regex("&#x20;|&nbsp;", RegexOption.IGNORE_CASE)
     private val SPACES_RE = Regex("[ \\t]+")
     private val NUMBER_RE = Regex("[0-9,]+(?:\\.[0-9]+)?")
+    private val SIGNAL_DATE_LINE_RE = Regex(
+        "(?im)^[^\\nA-Za-z0-9]{0,8}(?:SIGNAL\\s+|CALL\\s+|TRADE\\s+|POST\\s+)?DATED?[ \\t]*[:=\\-][^\\n]*$"
+    )
+    private val EXPLICIT_EXPIRY_LINE_RE = Regex(
+        "\\b(?:EXPIRY(?:\\s+DATE)?|EXP\\s+DATE|EXP)[ \\t]*[:=\\-][ \\t]*([^\\n]{2,32})",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun maskSignalDateLines(text: String): String =
+        SIGNAL_DATE_LINE_RE.replace(text) { " ".repeat(it.value.length) }
+
+    fun normalizeExpiryHintToken(raw: String?): String? {
+        val cleaned = (raw ?: "").trim().uppercase(Locale.US)
+            .replace(Regex("\\s+"), " ")
+        if (cleaned.isBlank()) return null
+        val fullDayMonth = Regex(
+            "^(\\d{1,2})\\s*(${ParserConstants.MONTHS_PATTERN})(?:\\s*(20\\d{2}|\\d{2}))?\\b"
+        ).find(cleaned)
+        if (fullDayMonth != null) {
+            val day = fullDayMonth.groupValues[1]
+            val mon = fullDayMonth.groupValues[2].take(3)
+            val yr = fullDayMonth.groupValues[3]
+            return listOfNotNull(
+                day,
+                mon,
+                yr.takeIf { it.isNotBlank() }
+            ).joinToString(" ")
+        }
+        val monthOnly = Regex(
+            "^(${ParserConstants.MONTHS_PATTERN})(?:\\s*(20\\d{2}|\\d{2}))?\\b"
+        ).find(cleaned)
+        if (monthOnly != null) {
+            val mon = monthOnly.groupValues[1].take(3)
+            val yr = monthOnly.groupValues[2]
+            return if (yr.isNotBlank()) "$mon $yr" else mon
+        }
+        val iso = Regex("^(\\d{4}-\\d{2}-\\d{2})\\b").find(cleaned)
+        if (iso != null) return iso.groupValues[1]
+        return null
+    }
+
+    fun extractLabeledExpiryHint(rawText: String): String? {
+        val rawNoDate = maskSignalDateLines(rawText)
+        val explicitMatch = EXPLICIT_EXPIRY_LINE_RE.find(rawNoDate) ?: return null
+        return normalizeExpiryHintToken(explicitMatch.groupValues[1])
+    }
+
+    /**
+     * Extracts contract expiry hints while ignoring `DATE:` header lines (which represent signal
+     * publication date, never contract expiry) and prioritizing explicit `EXPIRY:` labels.
+     */
+    fun extractExpiryHint(rawText: String, maskedWorkingText: String? = null): String? {
+        extractLabeledExpiryHint(rawText)?.let { return it }
+        val scanSource = maskSignalDateLines(maskedWorkingText ?: rawText)
+        val inlineDayMonth = Regex(
+            "\\b(\\d{1,2}\\s*${ParserConstants.MONTHS_PATTERN}[A-Z]*(?:\\s*(?:20\\d{2}|\\d{2}))?)\\b",
+            RegexOption.IGNORE_CASE
+        ).find(scanSource)
+        if (inlineDayMonth != null) {
+            normalizeExpiryHintToken(inlineDayMonth.groupValues[1])?.let { return it }
+            return inlineDayMonth.groupValues[1].uppercase(Locale.US)
+        }
+        val inlineMonthExp = Regex(
+            "\\b(${ParserConstants.MONTHS_PATTERN}(?:\\s*20\\d{2})?)\\s+EXP(?:IRY)?\\b",
+            RegexOption.IGNORE_CASE
+        ).find(scanSource)
+        if (inlineMonthExp != null) {
+            normalizeExpiryHintToken(inlineMonthExp.groupValues[1])?.let { return it }
+        }
+        return null
+    }
 
     fun normalizeText(text: String?): String {
         var s = text.orEmpty()
@@ -48,7 +121,9 @@ object HybridOptionsParser {
         s = DASH_RE.replace(s, "-")
         s = DOUBLE_DOT_RE.replace(s, "$1.$2")
         s = PLUS_NUM_RE.replace(s, "$1")
+        s = CRUDE_MINI_RE.replace(s, "CRUDEOILM")
         s = CRUDE_RE.replace(s, "CRUDEOIL")
+        s = NATGAS_MINI_RE.replace(s, "NATGASMINI")
         s = NATGAS_RE.replace(s, "NATURALGAS")
         s = ATTACHED_OPT_RE.replace(s, "$1 $2 $3 $4")
         s = SLASH_CRYPTO_RE.replace(s, "$1/$2")
@@ -89,6 +164,8 @@ object HybridOptionsParser {
             Regex("\\b(\\d{1,2})\\s*${ParserConstants.MONTHS_PATTERN}(?:\\s*(?:20\\d{2}|EX(?:PIRY)?))?\\b", RegexOption.IGNORE_CASE)
         )
         s = maskAll(s, Regex("\\(?\\b${ParserConstants.MONTHS_PATTERN}(?:\\s*20\\d{2})?\\b\\)?", RegexOption.IGNORE_CASE))
+        s = maskAll(s, Regex("(?<![A-Za-z0-9])\\d{1,2}:\\d{2}(?::\\d{2})?\\b"))
+        s = maskAll(s, Regex("\\b\\d{1,2}[/-]\\d{1,2}[/-]\\d{2,4}\\b"))
         s = maskAll(s, Regex("\\b\\d{1,2}(?:[:.]\\d{2})?\\s*(?:AM|PM)\\b", RegexOption.IGNORE_CASE))
         s = maskAll(s, Regex("\\b\\d+(?:\\.\\d+)?(?:\\s*-\\s*\\d+(?:\\.\\d+)?)?\\s*K\\b", RegexOption.IGNORE_CASE))
         s = maskAll(s, Regex("\\b\\d+(?:\\.\\d+)?\\s*/-"))
@@ -143,7 +220,7 @@ object HybridOptionsParser {
         if ("FOREX" in c || "FX" in c) return "FOREX"
         if ("CRYPTO" in c) return "CRYPTO"
 
-        if (Regex("\\b(MCX|CRUDEOIL|NATURALGAS|NATGAS|COPPER|ZINC|GOLDM|SILVERM)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) {
+        if (Regex("\\b(MCX|CRUDEOILM?|NATURALGAS|NATURALGASM|NATGAS|NATGASMINI|COPPER|ZINC|GOLDM|GOLDPETAL|GOLDGUINEA|SILVERM|SILVERMIC|ALUMINI(?:UM)?|ALUMINUM|LEAD|LEADMINI|NICKEL|CARDAMOM|COTTON(?:OIL)?|ELECDMBL)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) {
             return "MCX"
         }
         if (Regex("(?:#|\\$|\\b)[A-Z0-9]{2,15}\\s*/\\s*(?:USDT|USDC|BUSD|USD)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) {
@@ -161,10 +238,10 @@ object HybridOptionsParser {
         if (Regex("(?:\\$|\\b)(?:BTC|ETH|SOL|BNB|XRP|DOGE|ADA|AVAX|LINK|DOT|1000LUNC|1000PEPE|1000SHIB|1000FLOKI|1000BONK)(?:USDT|USD)?\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) {
             return "CRYPTO"
         }
-        if (Regex("\\b(BANKNIFTY|NIFTY|FINNIFTY|MIDCPNIFTY|SENSEX)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) {
+        if (Regex("\\b(BANKNIFTY|NIFTYNXT50|NIFTYBANK|NIFTY50|NIFTY|FINNIFTY|MIDCPNIFTY|SENSEX|BANKEX)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) {
             return "OPTIONS"
         }
-        if (Regex("\\b(XAUUSD|XAGUSD|US30|NAS100|US100|SPX500|US500|GER40|UK100|USOIL|UKOIL|XTIUSD|XBRUSD|COMEX)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) {
+        if (Regex("(?:#|\\$|\\b)(XAUUSD|XAGUSD|US30|DJ30|DOW30|NAS100|US100|USTEC|NASDAQ100|SPX500|US500|GER40|UK100|USOIL|US\\s+OIL|WTI(?:USD)?|UKOIL|XTIUSD|XBRUSD|COMEX)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) {
             return "FOREX"
         }
         if (Regex("\\b(EURUSD|GBPUSD|USDJPY|USDCHF|USDCAD|AUDUSD|NZDUSD|EURGBP|EURJPY|GBPJPY|NZDCAD|AUDJPY|CADJPY|CHFJPY|EURAUD|GBPAUD)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) {
@@ -198,41 +275,50 @@ object HybridOptionsParser {
         }
 
         if (category == "MCX") {
-            val mcxPatterns = listOf(
-                Regex("\\bCRUDEOIL\\b", RegexOption.IGNORE_CASE) to "CRUDEOIL",
-                Regex("\\bNATURALGAS\\b|\\bNATGAS\\b", RegexOption.IGNORE_CASE) to "NATURALGAS",
-                Regex("\\bSILVERM\\b", RegexOption.IGNORE_CASE) to "SILVERM",
-                Regex("\\bSILVER\\b", RegexOption.IGNORE_CASE) to "SILVER",
-                Regex("\\bGOLDM\\b", RegexOption.IGNORE_CASE) to "GOLDM",
-                Regex("\\bGOLD\\b", RegexOption.IGNORE_CASE) to "GOLD",
-                Regex("\\bCOPPER\\b", RegexOption.IGNORE_CASE) to "COPPER",
-                Regex("\\bZINC\\b", RegexOption.IGNORE_CASE) to "ZINC",
-                Regex("\\bALUMINI?UM\\b", RegexOption.IGNORE_CASE) to "ALUMINIUM",
-                Regex("\\bLEAD\\b", RegexOption.IGNORE_CASE) to "LEAD"
-            )
-            for ((re, sym) in mcxPatterns) {
-                if (re.containsMatchIn(text)) return sym
+            val commPattern = ParserConstants.mcxCommodityPattern()
+            val mMcx = Regex("\\b($commPattern)\\b", RegexOption.IGNORE_CASE).find(text)
+            if (mMcx != null) {
+                return ParserConstants.normalizeMcxAlias(mMcx.groupValues[1])
             }
             return null
         }
 
         if (category == "FOREX") {
-            if (Regex("\\b(XAUUSD|GOLD)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) return "XAUUSD"
-            if (Regex("\\b(XAGUSD|SILVER)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) return "XAGUSD"
-            val m = Regex("\\b(US30|NAS100|US100|SPX500|US500|GER40|UK100|USOIL|UKOIL|XTIUSD|XBRUSD|BTCUSD|ETHUSD|[A-Z]{6})\\b", RegexOption.IGNORE_CASE).find(text)
+            if (Regex("(?:#|\\$|\\b)(XAUUSD|GOLD)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) return "XAUUSD"
+            if (Regex("(?:#|\\$|\\b)(XAGUSD|SILVER)\\b", RegexOption.IGNORE_CASE).containsMatchIn(text)) return "XAGUSD"
+            val mSpace = Regex("(?:#|\\$|\\b)(US\\s+OIL)\\b", RegexOption.IGNORE_CASE).find(text)
+            if (mSpace != null) return "USOIL"
+            val m = Regex("(?:#|\\$|\\b)(US30|DJ30|DOW30|NAS100|US100|USTEC|NASDAQ100|SPX500|US500|GER40|UK100|USOIL|UKOIL|WTI|WTIUSD|XTIUSD|XBRUSD|BTCUSD|ETHUSD|[A-Z]{6})\\b", RegexOption.IGNORE_CASE).find(text)
             if (m != null && !ParserConstants.FALSE_FOREX_WORDS.matches(m.groupValues[1])) {
-                return m.groupValues[1].uppercase(Locale.US)
+                val up = m.groupValues[1].uppercase(Locale.US)
+                return ParserConstants.FOREX_SYMBOL_ALIASES[up] ?: up
             }
             return null
         }
 
         if (category == "OPTIONS" || category == "STOCK_OPTIONS") {
-            val m = Regex("\\b(BANKNIFTY|NIFTY|FINNIFTY|MIDCPNIFTY|SENSEX)\\b", RegexOption.IGNORE_CASE).find(text)
-            if (m != null) return m.groupValues[1].uppercase(Locale.US)
+            val m = Regex("\\b(BANKNIFTY|NIFTYNXT50|NIFTYBANK|NIFTY50|NIFTY|FINNIFTY|MIDCPNIFTY|SENSEX|BANKEX)\\b", RegexOption.IGNORE_CASE).find(text)
+            if (m != null) {
+                return when (val u = m.groupValues[1].uppercase(Locale.US)) {
+                    "NIFTY50" -> "NIFTY"
+                    "NIFTYBANK" -> "BANKNIFTY"
+                    else -> u
+                }
+            }
             return null
         }
 
         if (category == "CRYPTO") {
+            val mHashOnly = Regex("#([A-Z0-9]{2,15})(?=[.\\s,:;\\-]|$)", RegexOption.IGNORE_CASE)
+                .findAll(text)
+                .firstOrNull { m ->
+                    val b = m.groupValues[1].uppercase(Locale.US)
+                    b.any { it.isLetter() } && !ParserConstants.NOISE_WORDS.matches(b) && !ParserConstants.TEASER_STOPWORDS.matches(b)
+                }
+            if (mHashOnly != null) {
+                val base = mHashOnly.groupValues[1].uppercase(Locale.US)
+                return if (base.endsWith("USDT") || base.endsWith("USDC") || base.endsWith("BUSD") || (base.endsWith("USD") && base.length > 4)) base else "${base}USDT"
+            }
             val mCoin = Regex(
                 "(?:(?:#|\\$|\\b)(1000[A-Z]{2,10}|[A-Z]{2,12})(?:USDT|USD)?\\s+(?:LONG|SHORT|BUY|SELL)\\b|\\b(?:LONG|SHORT|BUY|SELL)\\s+(?:#|\\$)?(1000[A-Z]{2,10}|[A-Z]{2,12})(?:USDT|USD)?\\b)",
                 RegexOption.IGNORE_CASE
@@ -240,7 +326,7 @@ object HybridOptionsParser {
             if (mCoin != null) {
                 val rawCoin = (mCoin.groupValues[1].ifEmpty { mCoin.groupValues[2] }).uppercase(Locale.US)
                 if (!ParserConstants.NOISE_WORDS.matches(rawCoin)) {
-                    return if (rawCoin.endsWith("USDT")) rawCoin else "${rawCoin}USDT"
+                    return if (rawCoin.endsWith("USDT") || rawCoin.endsWith("USDC") || rawCoin.endsWith("BUSD") || (rawCoin.endsWith("USD") && rawCoin.length > 4)) rawCoin else "${rawCoin}USDT"
                 }
             }
             return null
@@ -554,6 +640,7 @@ object HybridOptionsParser {
 
         var symbol = detectSymbol(detectedCat, text)
         var workingText = maskSymbolTokens(text, symbol)
+        workingText = maskSignalDateLines(workingText)
         var strikePrice: Double? = null
         var optionType: String? = null
         var optionAnchorEnd = -1
@@ -572,8 +659,7 @@ object HybridOptionsParser {
             }
         }
 
-        val expiryMatch = Regex("\\b(\\d{1,2}\\s*${ParserConstants.MONTHS_PATTERN}[A-Z]*(?:\\s*20\\d{2})?)\\b", RegexOption.IGNORE_CASE).find(workingText)
-        val expiryDate = expiryMatch?.groupValues?.get(1)?.uppercase(Locale.US)
+        val expiryDate = extractExpiryHint(text, workingText)
         workingText = maskNoiseTokens(workingText)
 
         // Stage 2: Explicit SL & Targets

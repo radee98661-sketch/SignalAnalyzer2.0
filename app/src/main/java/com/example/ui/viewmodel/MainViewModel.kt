@@ -12,6 +12,7 @@ import com.example.data.repository.SignalChartData
 import com.example.data.repository.SignalEditPayload
 import com.example.data.repository.SignalRepository
 import com.example.domain.model.ApiHealthSummary
+import com.example.domain.model.BatchProgressState
 import com.example.domain.model.ChannelDirectoryItem
 import com.example.domain.model.ChannelGroupAnalyticsRow
 import com.example.domain.model.ChannelGroupSummary
@@ -43,6 +44,7 @@ import java.time.LocalDate
 data class SignalFilterState(
     val category: String = "",
     val channel: String = "",
+    val groupId: Long? = null,
     val status: String = "",
     val notificationFilter: String = "primary",
     val datePreset: String = "all",
@@ -50,6 +52,8 @@ data class SignalFilterState(
     val dateTo: String = "",
     val tpFilter: String = "",
     val pnlBasis: String = "tp1",
+    val entryMode: String = "combined",
+    val executionMode: String = "standard",
     val searchQuery: String = ""
 )
 
@@ -61,7 +65,9 @@ data class AnalyticsFilterState(
     val datePreset: String = "all",
     val dateFrom: String = "",
     val dateTo: String = "",
-    val pnlBasis: String = "tp1"
+    val pnlBasis: String = "tp1",
+    val entryMode: String = "combined",
+    val executionMode: String = "standard"
 )
 
 data class NotificationFilterState(
@@ -79,6 +85,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val serviceStatus: StateFlow<ServiceStatus> = SignalProcessingService.status
     val backgroundHealth: StateFlow<BackgroundHealthSnapshot> = container.backgroundHealthTracker.snapshot
+    val batchProgress: StateFlow<BatchProgressState> = container.eventBus.batchProgress
 
     private val _overview = MutableStateFlow<OverviewData?>(null)
     val overview: StateFlow<OverviewData?> = _overview.asStateFlow()
@@ -185,6 +192,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _legacyImportReport = MutableStateFlow<LegacyImportReport?>(null)
     val legacyImportReport: StateFlow<LegacyImportReport?> = _legacyImportReport.asStateFlow()
 
+    // Dedicated Multi-Strike Comparison UI state (separate from Signal Management)
+    private val _multiStrikeCandidates = MutableStateFlow<List<EnrichedSignal>>(emptyList())
+    val multiStrikeCandidates: StateFlow<List<EnrichedSignal>> = _multiStrikeCandidates.asStateFlow()
+
+    private val _multiStrikeChannels = MutableStateFlow<List<String>>(emptyList())
+    val multiStrikeChannels: StateFlow<List<String>> = _multiStrikeChannels.asStateFlow()
+
+    private val _multiStrikeChannel = MutableStateFlow("")
+    val multiStrikeChannel: StateFlow<String> = _multiStrikeChannel.asStateFlow()
+
+    private val _multiStrikeDate = MutableStateFlow("")
+    val multiStrikeDate: StateFlow<String> = _multiStrikeDate.asStateFlow()
+
+    private val _multiStrikeSelectedSignalId = MutableStateFlow<Long?>(null)
+    val multiStrikeSelectedSignalId: StateFlow<Long?> = _multiStrikeSelectedSignalId.asStateFlow()
+
+    private val _multiStrikeOverrides = MutableStateFlow<Map<String, Double>>(emptyMap())
+    val multiStrikeOverrides: StateFlow<Map<String, Double>> = _multiStrikeOverrides.asStateFlow()
+
+    private val _multiStrikeSetup = MutableStateFlow<com.example.data.repository.MultiStrikeComparisonSetup?>(null)
+    val multiStrikeSetup: StateFlow<com.example.data.repository.MultiStrikeComparisonSetup?> = _multiStrikeSetup.asStateFlow()
+
+    private val _multiStrikeBusy = MutableStateFlow(false)
+    val multiStrikeBusy: StateFlow<Boolean> = _multiStrikeBusy.asStateFlow()
+
     init {
         refreshAll()
         observeEvents()
@@ -196,9 +228,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 delay(200)
                 when (ev.type) {
                     "signal.changed", "schedule.changed" -> {
-                        refreshOverview()
-                        refreshSignals()
-                        refreshAnalytics()
+                        if (!batchProgress.value.active) {
+                            refreshOverview()
+                            refreshSignals()
+                            refreshAnalytics()
+                        }
                     }
                     "channel_group.changed" -> {
                         refreshAnalytics()
@@ -228,7 +262,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshAll() {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { container.db.initializeDefaults() }
+            withContext(Dispatchers.IO) {
+                container.db.initializeDefaults()
+                runCatching { container.verificationService.repairPoisonedExpiryAndMcxLotRows() }
+            }
             refreshOverview()
             refreshSignals()
             refreshNotifications()
@@ -269,16 +306,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val (cats, chans) = repo.getFilters(f.category)
         _categories.value = cats
         _channels.value = chans
+        val groups = repo.listChannelGroups()
+        _channelGroups.value = groups
+        val effectiveGroupId = f.groupId?.takeIf { gid -> groups.any { it.id == gid } }
         val (dFrom, dTo) = resolveDateWindow(f.datePreset, f.dateFrom, f.dateTo)
         val rawList = repo.getSignals(
             category = f.category,
             channel = f.channel,
+            groupId = effectiveGroupId,
             symbol = "",
             status = f.status,
             notificationFilter = f.notificationFilter,
             dateFrom = dFrom,
             dateTo = dTo,
-            tpFilter = f.tpFilter
+            tpFilter = f.tpFilter,
+            executionMode = f.executionMode
         )
         val q = f.searchQuery.trim().lowercase()
         val list = if (q.isEmpty()) {
@@ -294,7 +336,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         _signals.value = list
-        _filteredPnlSummary.value = repo.computeFilteredPnlSummary(list, f.pnlBasis)
+        _filteredPnlSummary.value = repo.computeFilteredPnlSummary(list, f.pnlBasis, f.entryMode, f.executionMode)
     }
 
     fun toggleSelectSignal(id: Long) {
@@ -318,7 +360,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val res = repo.verificationService.processSignal(signalId, "manual")
                 _statusMessage.value = "Signal #$signalId → ${res.status}: ${res.detail}"
             }
-            val data = repo.getSignalChart(signalId)
+            val data = repo.getSignalChart(signalId, refresh = forceVerify)
             if (data != null) {
                 _charts.value = _charts.value + (signalId to data)
             }
@@ -333,6 +375,89 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun refreshMultiStrikeCandidates() = viewModelScope.launch(Dispatchers.IO) {
+        val ch = _multiStrikeChannel.value
+        val dt = _multiStrikeDate.value
+        val allOptions = repo.getMultiStrikeCandidateSignals()
+        _multiStrikeChannels.value = allOptions
+            .mapNotNull { it.row.channel?.takeIf { c -> c.isNotBlank() } }
+            .distinct()
+            .sorted()
+        val filtered = if (ch.isBlank() && dt.isBlank()) {
+            allOptions
+        } else {
+            repo.getMultiStrikeCandidateSignals(channel = ch, dateIso = dt)
+        }
+        _multiStrikeCandidates.value = filtered
+        val curId = _multiStrikeSelectedSignalId.value
+        if (curId != null && filtered.none { it.row.id == curId }) {
+            _multiStrikeSelectedSignalId.value = filtered.firstOrNull()?.row?.id
+            _multiStrikeOverrides.value = emptyMap()
+        } else if (curId == null && filtered.isNotEmpty()) {
+            _multiStrikeSelectedSignalId.value = filtered.first().row.id
+        }
+        _multiStrikeSelectedSignalId.value?.let { sid ->
+            runMultiStrikeComparisonInternal(sid, fetchMissing = false)
+        } ?: run { _multiStrikeSetup.value = null }
+    }
+
+    fun selectMultiStrikeChannel(channel: String) {
+        _multiStrikeChannel.value = channel
+        refreshMultiStrikeCandidates()
+    }
+
+    fun selectMultiStrikeDate(dateIso: String) {
+        _multiStrikeDate.value = dateIso
+        refreshMultiStrikeCandidates()
+    }
+
+    fun selectMultiStrikeSignal(signalId: Long) = viewModelScope.launch(Dispatchers.IO) {
+        _multiStrikeSelectedSignalId.value = signalId
+        _multiStrikeOverrides.value = emptyMap()
+        runMultiStrikeComparisonInternal(signalId, fetchMissing = false)
+    }
+
+    fun overrideMultiStrikeBucket(bucketCode: String, newStrike: Double) = viewModelScope.launch(Dispatchers.IO) {
+        val sid = _multiStrikeSelectedSignalId.value ?: return@launch
+        val setup = _multiStrikeSetup.value
+        if (setup != null && !setup.canEditStrikes) {
+            _statusMessage.value = setup.expiredNotice ?: "Contract expired — strike changes locked."
+            return@launch
+        }
+        _multiStrikeOverrides.value = _multiStrikeOverrides.value + (bucketCode to newStrike)
+        runMultiStrikeComparisonInternal(sid, fetchMissing = false)
+    }
+
+    fun resetMultiStrikeOverrides() = viewModelScope.launch(Dispatchers.IO) {
+        val sid = _multiStrikeSelectedSignalId.value ?: return@launch
+        _multiStrikeOverrides.value = emptyMap()
+        runMultiStrikeComparisonInternal(sid, fetchMissing = false)
+    }
+
+    fun runMultiStrikeComparison(fetchMissingPreExpiry: Boolean = true) = viewModelScope.launch(Dispatchers.IO) {
+        val sid = _multiStrikeSelectedSignalId.value ?: return@launch
+        runMultiStrikeComparisonInternal(sid, fetchMissing = fetchMissingPreExpiry)
+    }
+
+    private suspend fun runMultiStrikeComparisonInternal(signalId: Long, fetchMissing: Boolean) {
+        _multiStrikeBusy.value = true
+        try {
+            val res = repo.compareMultiStrikeSignal(
+                signalId = signalId,
+                overrides = _multiStrikeOverrides.value,
+                fetchMissingPreExpiry = fetchMissing
+            )
+            _multiStrikeSetup.value = res
+            if (res?.expiredNotice != null && fetchMissing) {
+                _statusMessage.value = res.expiredNotice
+            }
+        } catch (e: Exception) {
+            _statusMessage.value = "Multi-strike compare error: ${e.message}"
+        } finally {
+            _multiStrikeBusy.value = false
+        }
+    }
+
     fun processSelectedSignals() = viewModelScope.launch(Dispatchers.IO) {
         val ids = _selectedSignalIds.value.toList()
         if (ids.isEmpty()) {
@@ -341,7 +466,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _isBusy.value = true
         try {
-            val res = repo.verificationService.processSignalsBatch(ids, "manual")
+            val res = repo.verificationService.processSignalsBatch(ids, "manual", emitProgress = true)
             _selectedSignalIds.value = emptySet()
             _statusMessage.value = "Processed ${res.size} signal(s)."
             refreshSignals()
@@ -358,9 +483,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (ids.isEmpty()) return@launch
         _isBusy.value = true
         try {
-            ids.forEach { repo.reparseSignal(it, "batch_reparse") }
-            _statusMessage.value = "Re-parsed ${ids.size} signal(s)."
+            val res = repo.reparseSignalsBatch(ids, "batch_reparse", emitProgress = true)
+            _statusMessage.value = "Re-parsed ${res.size} signal(s)."
             refreshSignals()
+            refreshOverview()
         } finally {
             _isBusy.value = false
         }
@@ -656,7 +782,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             dateFrom = dFrom,
             dateTo = dTo,
             verificationStatus = f.verificationStatus,
-            pnlBasis = f.pnlBasis
+            pnlBasis = f.pnlBasis,
+            entryMode = f.entryMode,
+            executionMode = f.executionMode
         )
         _filteredAnalytics.value = repo.getFilteredChannelAnalytics(
             category = f.category,
@@ -665,7 +793,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             dateTo = dTo,
             pnlBasis = f.pnlBasis,
             groupId = effectiveGroupId,
-            verificationStatus = f.verificationStatus
+            verificationStatus = f.verificationStatus,
+            entryMode = f.entryMode,
+            executionMode = f.executionMode
         )
     }
 

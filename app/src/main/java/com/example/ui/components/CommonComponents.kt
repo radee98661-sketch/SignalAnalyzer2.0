@@ -295,7 +295,11 @@ fun VerificationStatusPill(
         status == "entry_hit" && monitoringPhase == "expired" ->
             Triple("Entry Hit · Closed", NavyCardElevated, TextSecondary)
         status == "entry_hit" -> Triple("Entry Hit", SignalBlueContainer, SignalBlue)
+        status == "breakeven_closed" -> Triple("BE Closed (0 P&L)", EmeraldContainer, EmeraldAccent)
+        status == "missed_reentry" -> Triple("Missed Re-entry (Flat)", NavyCardElevated, TextSecondary)
+        status == "breakeven_waiting" -> Triple("Flat · Wait Re-entry", SignalBlueContainer, SignalBlue)
         status == "ambiguous" -> Triple("Ambiguous", AmberContainer, AmberWarn)
+        status == "manual_review" -> Triple("Manual Review (Pre-Entry)", AmberContainer, AmberWarn)
         status == "awaiting_market_data" -> when (monitoringPhase) {
             "manual_required" -> Triple("Manual Verify", AmberContainer, AmberWarn)
             "expired" -> Triple("Closed", NavyCardElevated, TextSecondary)

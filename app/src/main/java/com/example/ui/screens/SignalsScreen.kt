@@ -52,6 +52,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -126,11 +127,13 @@ fun SignalsScreen(
     val filter by viewModel.signalFilter.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val channels by viewModel.channels.collectAsStateWithLifecycle()
+    val channelGroups by viewModel.channelGroups.collectAsStateWithLifecycle()
     val pnlSummary by viewModel.filteredPnlSummary.collectAsStateWithLifecycle()
     val apiHealth by viewModel.apiHealth.collectAsStateWithLifecycle()
     val selectedIds by viewModel.selectedSignalIds.collectAsStateWithLifecycle()
     val charts by viewModel.charts.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
+    val batchProgress by viewModel.batchProgress.collectAsStateWithLifecycle()
 
     var expandedIds by remember { mutableStateOf(setOf<Long>()) }
     var showFilterSheet by remember { mutableStateOf(false) }
@@ -139,14 +142,24 @@ fun SignalsScreen(
     var fullscreenSignalId by remember { mutableStateOf<Long?>(null) }
 
     val needsReviewQueue by remember(signals) {
-        derivedStateOf { signals.filter { it.row.parsingStatus == "needs_review" } }
+        derivedStateOf {
+            signals.filter {
+                it.row.parsingStatus == "needs_review" ||
+                    it.row.manualReviewStatus == "required" ||
+                    it.row.verificationStatus == "manual_review"
+            }
+        }
     }
     val manualMarketCount by remember(signals) {
         derivedStateOf { signals.count { it.monitoringPhase == "manual_required" } }
     }
 
-    val activeFilterChips = remember(filter) {
+    val activeFilterChips = remember(filter, channelGroups) {
         buildList<Pair<String, () -> Unit>> {
+            if (filter.groupId != null) {
+                val grpName = channelGroups.firstOrNull { it.id == filter.groupId }?.name ?: "#${filter.groupId}"
+                add("Group: $grpName" to { viewModel.updateSignalFilter { it.copy(groupId = null) } })
+            }
             if (filter.channel.isNotEmpty()) add("Ch: ${filter.channel}" to { viewModel.updateSignalFilter { it.copy(channel = "") } })
             if (filter.status.isNotEmpty()) {
                 val statusLabel = when (filter.status) {
@@ -156,6 +169,7 @@ fun SignalsScreen(
                     "missed_entry_sl" -> "Near Entry → SL"
                     "entry_not_hit" -> "No Entry (Closed)"
                     "needs_review" -> "Needs Review"
+                    "manual_review" -> "Manual Review"
                     "scheduled" -> "Monitoring"
                     else -> filter.status
                 }
@@ -173,6 +187,10 @@ fun SignalsScreen(
             }
             if (filter.notificationFilter != "primary") add("Msg: ${filter.notificationFilter}" to { viewModel.updateSignalFilter { it.copy(notificationFilter = "primary") } })
             if (filter.pnlBasis != "tp1") add("Basis: ${filter.pnlBasis.uppercase()}" to { viewModel.updateSignalFilter { it.copy(pnlBasis = "tp1") } })
+            if (filter.executionMode != "standard") {
+                val modeLabel = if (filter.executionMode == "breakeven_strict_manual") "Strict Manual BE" else "BE + Re-Entry"
+                add("Mode: $modeLabel" to { viewModel.updateSignalFilter { it.copy(executionMode = "standard") } })
+            }
         }
     }
 
@@ -236,6 +254,44 @@ fun SignalsScreen(
                         ),
                         modifier = Modifier.testTag("filter_cat_${cat.lowercase().replace(" ", "_")}")
                     )
+                }
+            }
+
+            // Optional Row 1b: Channel Group Pill Strip
+            if (channelGroups.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = filter.groupId == null,
+                        onClick = { viewModel.updateSignalFilter { it.copy(groupId = null) } },
+                        label = { Text("All Groups") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = SignalBlueContainer,
+                            selectedLabelColor = SignalBlue
+                        ),
+                        modifier = Modifier.testTag("filter_sig_group_all")
+                    )
+                    channelGroups.forEach { grp ->
+                        FilterChip(
+                            selected = filter.groupId == grp.id,
+                            onClick = {
+                                viewModel.updateSignalFilter {
+                                    it.copy(groupId = if (it.groupId == grp.id) null else grp.id)
+                                }
+                            },
+                            label = { Text("${grp.name} (${grp.memberCount})") },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = SignalBlueContainer,
+                                selectedLabelColor = SignalBlue
+                            ),
+                            modifier = Modifier.testTag("filter_sig_group_${grp.id}")
+                        )
+                    }
                 }
             }
 
@@ -468,20 +524,30 @@ fun SignalsScreen(
                     }
                     Button(
                         onClick = { viewModel.processSelectedSignals() },
-                        enabled = !isBusy,
+                        enabled = !isBusy && !batchProgress.active,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         modifier = Modifier.testTag("signals_process_selected")
                     ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = "Process selected", modifier = Modifier.size(15.dp))
-                        Text(" Process (${selectedIds.size})", style = MaterialTheme.typography.labelSmall)
+                        val procText = if (batchProgress.active && batchProgress.action == "process" && batchProgress.total > 0) {
+                            " Processing ${batchProgress.completed}/${batchProgress.total}"
+                        } else {
+                            " Process (${selectedIds.size})"
+                        }
+                        Text(procText, style = MaterialTheme.typography.labelSmall)
                     }
                     FilledTonalButton(
                         onClick = { viewModel.reparseSelectedSignals() },
-                        enabled = !isBusy,
+                        enabled = !isBusy && !batchProgress.active,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         modifier = Modifier.testTag("signals_reparse_selected")
                     ) {
-                        Text("Re-parse", style = MaterialTheme.typography.labelSmall)
+                        val repText = if (batchProgress.active && batchProgress.action == "reparse" && batchProgress.total > 0) {
+                            "Re-parsing ${batchProgress.completed}/${batchProgress.total}"
+                        } else {
+                            "Re-parse"
+                        }
+                        Text(repText, style = MaterialTheme.typography.labelSmall)
                     }
                     Button(
                         onClick = { viewModel.deleteSelectedSignals() },
@@ -498,6 +564,56 @@ fun SignalsScreen(
                     ) {
                         Text("Clear", style = MaterialTheme.typography.labelSmall)
                     }
+                }
+            }
+
+            // Live Batch Progress Banner (Process / Re-parse 1/500, 2/500, ...)
+            AnimatedVisibility(visible = batchProgress.active && batchProgress.total > 0) {
+                val frac = (batchProgress.completed.toFloat() / batchProgress.total.coerceAtLeast(1).toFloat())
+                    .coerceIn(0f, 1f)
+                val pctInt = (frac * 100f).toInt()
+                val actionVerb = if (batchProgress.action == "reparse") "Re-parsing" else "Processing"
+                val statusText = if (batchProgress.message.isNotBlank()) {
+                    "$actionVerb ${batchProgress.message}"
+                } else {
+                    val symTag = batchProgress.symbol?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                    "$actionVerb ${batchProgress.completed}/${batchProgress.total}$symTag"
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(EmeraldContainer.copy(alpha = 0.25f))
+                        .border(1.dp, EmeraldAccent.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                        .testTag("signals_batch_progress"),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+                            color = EmeraldAccent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "$pctInt%",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+                            color = SignalBlue
+                        )
+                    }
+                    LinearProgressIndicator(
+                        progress = { frac },
+                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(999.dp)),
+                        color = EmeraldAccent,
+                        trackColor = NavyWell
+                    )
                 }
             }
         }
@@ -535,7 +651,19 @@ fun SignalsScreen(
                     StickyPnlTickerBar(
                         pnlSummary = pnlSummary,
                         activeBasis = filter.pnlBasis,
-                        onCycleBasis = { cyclePnlBasis() }
+                        activeEntryMode = filter.entryMode,
+                        activeExecutionMode = filter.executionMode,
+                        onCycleBasis = { cyclePnlBasis() },
+                        onCycleEntryMode = {
+                            val order = listOf("combined", "avg", "entry1", "entry2")
+                            val next = order[(order.indexOf(filter.entryMode) + 1) % order.size]
+                            viewModel.updateSignalFilter { it.copy(entryMode = next) }
+                        },
+                        onCycleExecutionMode = {
+                            val order = listOf("standard", "breakeven", "breakeven_strict_manual")
+                            val next = order[(order.indexOf(filter.executionMode) + 1) % order.size]
+                            viewModel.updateSignalFilter { it.copy(executionMode = next) }
+                        }
                     )
                 }
 
@@ -544,6 +672,8 @@ fun SignalsScreen(
                     SignalAccordionCard(
                         sig = sig,
                         activePnlBasis = filter.pnlBasis,
+                        activeEntryMode = filter.entryMode,
+                        activeExecutionMode = filter.executionMode,
                         isSelected = sig.row.id in selectedIds,
                         isExpanded = isExp,
                         chartData = charts[sig.row.id],
@@ -573,6 +703,7 @@ fun SignalsScreen(
         SignalsFilterSheet(
             filter = filter,
             channels = channels,
+            channelGroups = channelGroups,
             onUpdateFilter = { viewModel.updateSignalFilter(it) },
             onResetAll = { resetAllFilters() },
             onDismiss = { showFilterSheet = false }
@@ -625,13 +756,28 @@ fun SignalsScreen(
 private fun StickyPnlTickerBar(
     pnlSummary: FilteredPnlSummary,
     activeBasis: String,
-    onCycleBasis: () -> Unit
+    activeEntryMode: String = "combined",
+    activeExecutionMode: String = "standard",
+    onCycleBasis: () -> Unit,
+    onCycleEntryMode: () -> Unit = {},
+    onCycleExecutionMode: () -> Unit = {}
 ) {
     val basisLabel = when (activeBasis) {
         "tp2" -> "TP2"
         "tp3" -> "TP3"
         "highest_tp" -> "Best TP"
         else -> "TP1"
+    }
+    val entryLabel = when (activeEntryMode) {
+        "avg" -> "Avg"
+        "entry1" -> "E1"
+        "entry2" -> "E2"
+        else -> "Default"
+    }
+    val executionLabel = when (activeExecutionMode) {
+        "breakeven" -> "BE + Re-Entry"
+        "breakeven_strict_manual" -> "Strict Manual BE"
+        else -> "Standard"
     }
     Column(
         modifier = Modifier
@@ -655,6 +801,7 @@ private fun StickyPnlTickerBar(
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -669,6 +816,20 @@ private fun StickyPnlTickerBar(
                             color = if (pnlSummary.winRate >= 50.0) EmeraldAccent else AmberWarn
                         )
                         Surface(
+                            onClick = onCycleEntryMode,
+                            color = EmeraldContainer.copy(alpha = 0.7f),
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.55f)),
+                            modifier = Modifier.testTag("sticky_entry_mode_cycle")
+                        ) {
+                            Text(
+                                text = "Entry: $entryLabel ↻",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                                color = EmeraldAccent,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                        Surface(
                             onClick = onCycleBasis,
                             color = SignalBlueContainer,
                             shape = RoundedCornerShape(6.dp),
@@ -682,9 +843,51 @@ private fun StickyPnlTickerBar(
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                             )
                         }
+                        Surface(
+                            onClick = onCycleExecutionMode,
+                            color = if (activeExecutionMode == "standard") NavyCardElevated else AmberContainer.copy(alpha = 0.85f),
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, if (activeExecutionMode == "standard") NavyBorderActive else AmberWarn.copy(alpha = 0.65f)),
+                            modifier = Modifier.testTag("sticky_execution_mode_cycle")
+                        ) {
+                            Text(
+                                text = "$executionLabel ↻",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                                color = if (activeExecutionMode == "standard") TextSecondary else AmberWarn,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
                     }
+                    val e1e2Summary = buildList {
+                        if (pnlSummary.avgEntryPnlInr != 0.0 || pnlSummary.avgEntryPnlUsd != 0.0) {
+                            val parts = listOfNotNull(
+                                pnlSummary.avgEntryPnlInr.takeIf { it != 0.0 }?.let { formatPnl(it, "INR") },
+                                pnlSummary.avgEntryPnlUsd.takeIf { it != 0.0 }?.let { formatPnl(it, "USD") }
+                            )
+                            add("Avg: ${parts.joinToString("/")}")
+                        }
+                        if (pnlSummary.entry1PnlInr != 0.0 || pnlSummary.entry1PnlUsd != 0.0) {
+                            val parts = listOfNotNull(
+                                pnlSummary.entry1PnlInr.takeIf { it != 0.0 }?.let { formatPnl(it, "INR") },
+                                pnlSummary.entry1PnlUsd.takeIf { it != 0.0 }?.let { formatPnl(it, "USD") }
+                            )
+                            add("E1: ${parts.joinToString("/")}")
+                        }
+                        if (pnlSummary.entry2PnlInr != 0.0 || pnlSummary.entry2PnlUsd != 0.0) {
+                            val parts = listOfNotNull(
+                                pnlSummary.entry2PnlInr.takeIf { it != 0.0 }?.let { formatPnl(it, "INR") },
+                                pnlSummary.entry2PnlUsd.takeIf { it != 0.0 }?.let { formatPnl(it, "USD") }
+                            )
+                            add("E2: ${parts.joinToString("/")}")
+                        }
+                    }.joinToString(" • ")
+                    val beSticky = if (pnlSummary.breakevenCycles > 0) {
+                        val confStr = pnlSummary.avgBreakevenConfidence?.let { " • Conf $it (${pnlSummary.breakevenConfidenceTier ?: ""})" } ?: ""
+                        "  •  BE:${pnlSummary.breakevenCycles}$confStr"
+                    } else ""
                     Text(
-                        text = "TP1:${pnlSummary.tp1Hits}  TP2:${pnlSummary.tp2Hits}  TP3:${pnlSummary.tp3Hits}  TP→SL:${pnlSummary.tpThenSlHits}  SL:${pnlSummary.slOnlyHits}",
+                        text = "TP1:${pnlSummary.tp1Hits}  TP2:${pnlSummary.tp2Hits}  TP3:${pnlSummary.tp3Hits}  TP→SL:${pnlSummary.tpThenSlHits}  SL:${pnlSummary.slOnlyHits}$beSticky" +
+                            if (e1e2Summary.isNotEmpty()) "  •  $e1e2Summary" else "",
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontSize = 10.sp),
                         color = TextSecondary,
                         maxLines = 1,
@@ -715,6 +918,8 @@ private fun StickyPnlTickerBar(
 private fun SignalAccordionCard(
     sig: EnrichedSignal,
     activePnlBasis: String,
+    activeEntryMode: String = "combined",
+    activeExecutionMode: String = "standard",
     isSelected: Boolean,
     isExpanded: Boolean,
     chartData: SignalChartData?,
@@ -738,7 +943,7 @@ private fun SignalAccordionCard(
     val cardBorder = when {
         isSelected -> SignalBlue
         isExpanded -> NavyBorderActive
-        r.parsingStatus == "needs_review" -> AmberWarn.copy(alpha = 0.5f)
+        r.parsingStatus == "needs_review" || r.manualReviewStatus == "required" || r.verificationStatus == "manual_review" -> AmberWarn.copy(alpha = 0.5f)
         else -> NavyBorder
     }
 
@@ -786,6 +991,14 @@ private fun SignalAccordionCard(
                                 modifier = Modifier.weight(1f, fill = false)
                             )
                             DirectionPill(r.direction)
+                            sig.dteLabel?.let { dteLbl ->
+                                val (dteBg, dteFg) = when {
+                                    sig.isExpiredContract -> CoralContainer to CoralRed
+                                    sig.isExpiryDay || (sig.dteDays ?: 99L) <= 1L -> AmberContainer to AmberWarn
+                                    else -> SignalBlueContainer to SignalBlue
+                                }
+                                MicroBadge(dteLbl, dteBg, dteFg)
+                            }
                             if (isMarketNow) {
                                 MicroBadge("MKT", SignalBlueContainer, SignalBlue)
                             }
@@ -803,11 +1016,35 @@ private fun SignalAccordionCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        val expStr = sig.resolvedExpiryDate ?: r.expiryDate
+                        val lotVal = sig.lotSize
+                        if (!expStr.isNullOrBlank() || (lotVal != null && lotVal > 0.0 && !sig.lotSizeSource.isNullOrBlank())) {
+                            val metaParts = buildList {
+                                if (!expStr.isNullOrBlank()) add("Exp $expStr")
+                                if (lotVal != null && lotVal > 0.0 && !sig.lotSizeSource.isNullOrBlank()) {
+                                    add("Lot ${DefaultRulesEngine.formatG(lotVal)} (${sig.lotSizeSource})")
+                                }
+                            }
+                            Text(
+                                metaParts.joinToString(" • "),
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontSize = 10.sp),
+                                color = if (sig.lotSizeSource == "fallback_default") AmberWarn else TextMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
 
-                    val basisPnl = sig.pnlForBasis(activePnlBasis)
+                    val basisScene = sig.sceneForEntryMode(activeEntryMode, activePnlBasis, activeExecutionMode)
+                    val basisPnl = basisScene.pnl
+                    val effTradesCount = sig.effectiveTradesCount(activeExecutionMode)
+                    val showPnlBadge = if (activeEntryMode == "combined") {
+                        effTradesCount > 0 || basisPnl != 0.0
+                    } else {
+                        basisScene.entered || basisPnl != 0.0
+                    }
                     Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        if (sig.tradesCount > 0 || basisPnl != 0.0) {
+                        if (showPnlBadge) {
                             Text(
                                 text = formatPnl(basisPnl, sig.pnlCurrency),
                                 style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
@@ -842,8 +1079,9 @@ private fun SignalAccordionCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val effStatus = sig.effectiveStatus(activeExecutionMode)
                     VerificationStatusPill(
-                        status = r.verificationStatus,
+                        status = effStatus,
                         isManualNeeded = sig.isManualNeeded,
                         isAutoScheduled = sig.isAutoScheduled,
                         closedBySlAfterTp = sig.closedBySlAfterTp,
@@ -853,7 +1091,20 @@ private fun SignalAccordionCard(
                         nearDeltaLabel = nearDeltaLabel
                     )
                     MonitoringPhasePill(sig.monitoringPhase)
-                    if (r.parsingStatus == "needs_review") {
+                    val modeBeCycles = sig.breakevenCyclesForMode(activeExecutionMode, activeEntryMode)
+                    val (modeBeScore, modeBeTier) = sig.breakevenConfidenceForMode(activeExecutionMode, activeEntryMode)
+                    if (activeExecutionMode != "standard" && modeBeCycles > 0) {
+                        val tier = modeBeTier ?: ""
+                        val scoreTxt = modeBeScore?.let { " $tier $it" } ?: ""
+                        val (beBg, beFg) = when (tier) {
+                            "HIGH" -> EmeraldContainer to EmeraldAccent
+                            "MEDIUM" -> SignalBlueContainer to SignalBlue
+                            "LOW" -> AmberContainer to AmberWarn
+                            else -> NavyCardElevated to TextSecondary
+                        }
+                        StatusPill("BE×$modeBeCycles$scoreTxt", beBg, beFg)
+                    }
+                    if (r.parsingStatus == "needs_review" || r.manualReviewStatus == "required" || r.verificationStatus == "manual_review") {
                         Surface(
                             onClick = onEdit,
                             color = AmberContainer,
@@ -901,7 +1152,7 @@ private fun SignalAccordionCard(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         // Status banner
-                        val isBannerWarn = sig.isManualNeeded || r.parsingStatus == "waiting_setup"
+                        val isBannerWarn = sig.isManualNeeded || r.parsingStatus == "waiting_setup" || r.verificationStatus == "manual_review"
                         Text(
                             sig.statusReason,
                             style = MaterialTheme.typography.bodySmall,
@@ -960,8 +1211,10 @@ private fun SignalAccordionCard(
                             }
                         }
 
-                        // Multi-Entry Trade Legs
-                        if (sig.legs.isNotEmpty()) {
+                        // Multi-Entry & Average Entry Analysis
+                        val effLegs = sig.effectiveLegs(activeExecutionMode)
+                        val avgLeg = sig.effectiveAverageLegForMode(activeExecutionMode)
+                        if (effLegs.isNotEmpty() || avgLeg != null) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -971,27 +1224,73 @@ private fun SignalAccordionCard(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(
-                                    "Trade Legs (${sig.tradesCount} of ${sig.legs.size} triggered)",
+                                    "Entry Legs & Average Entry (Analysis)",
                                     style = MaterialTheme.typography.titleSmall
                                 )
-                                sig.legs.forEach { lg ->
+                                effLegs.forEach { lg ->
                                     val isRefLeg = lg.leg == 1 &&
                                         r.referenceEntryPrice != null &&
                                         kotlin.math.abs(lg.entryPrice - r.referenceEntryPrice) < 1e-8
                                     val legName = if (isRefLeg) "Entry 1 (Ref)" else "Entry ${lg.leg}"
+                                    val analysisSuffix = if (lg.analysisOnly) " [Analysis only]" else ""
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
                                         Text(
-                                            "$legName @ ${lg.entryPrice} (${lg.outcome})",
+                                            "$legName @ ${lg.entryPrice} (${lg.outcome})$analysisSuffix",
                                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
-                                            color = if (lg.entered) TextPrimary else TextSecondary
+                                            color = if (lg.entered && !lg.analysisOnly) TextPrimary else TextSecondary
                                         )
                                         Text(
-                                            if (lg.entered) formatPnl(lg.moneyPnl, lg.currency.ifEmpty { sig.pnlCurrency }) else "—",
+                                            if (lg.entered && lg.outcome != "manual_review") formatPnl(lg.moneyPnl, lg.currency.ifEmpty { sig.pnlCurrency }) else "—",
                                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
-                                            color = if (!lg.entered) TextSecondary else if (lg.moneyPnl >= 0.0) EmeraldAccent else CoralRed
+                                            color = if (!lg.entered || lg.outcome == "manual_review" || lg.analysisOnly) TextSecondary else if (lg.moneyPnl >= 0.0) EmeraldAccent else CoralRed
+                                        )
+                                    }
+                                    if (activeExecutionMode != "standard" && lg.breakevenConfidenceScore != null) {
+                                        val tier = lg.breakevenConfidenceTier ?: ""
+                                        val tierColor = when (tier) {
+                                            "HIGH" -> EmeraldAccent
+                                            "MEDIUM" -> SignalBlue
+                                            else -> AmberWarn
+                                        }
+                                        val actionLbl = if (lg.breakevenCycles > 0) "BE×${lg.breakevenCycles}" else "BE Skipped (Strict)"
+                                        Text(
+                                            text = "$actionLbl • $tier (${lg.breakevenConfidenceScore}/100) • Dwell ${lg.breakevenDwellBars}m, Buf ${DefaultRulesEngine.formatG(lg.breakevenPeakBufferPts)}, Pullback ${lg.breakevenPullbackBars}m",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontSize = 10.sp),
+                                            color = tierColor
+                                        )
+                                    }
+                                }
+                                if (avgLeg != null) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            "Avg Entry (Analysis) @ ${avgLeg.entryPrice} (${avgLeg.outcome})",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+                                            color = if (avgLeg.entered && avgLeg.outcome != "manual_review") AmberWarn else TextSecondary
+                                        )
+                                        Text(
+                                            if (avgLeg.entered && avgLeg.outcome != "manual_review") formatPnl(avgLeg.moneyPnl, avgLeg.currency.ifEmpty { sig.pnlCurrency }) else "—",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontWeight = FontWeight.Bold),
+                                            color = if (!avgLeg.entered || avgLeg.outcome == "manual_review") TextSecondary else if (avgLeg.moneyPnl >= 0.0) EmeraldAccent else CoralRed
+                                        )
+                                    }
+                                    if (activeExecutionMode != "standard" && avgLeg.breakevenConfidenceScore != null) {
+                                        val tier = avgLeg.breakevenConfidenceTier ?: ""
+                                        val tierColor = when (tier) {
+                                            "HIGH" -> EmeraldAccent
+                                            "MEDIUM" -> SignalBlue
+                                            else -> AmberWarn
+                                        }
+                                        val actionLbl = if (avgLeg.breakevenCycles > 0) "BE×${avgLeg.breakevenCycles}" else "BE Skipped (Strict)"
+                                        Text(
+                                            text = "$actionLbl • $tier (${avgLeg.breakevenConfidenceScore}/100) • Dwell ${avgLeg.breakevenDwellBars}m, Buf ${DefaultRulesEngine.formatG(avgLeg.breakevenPeakBufferPts)}, Pullback ${avgLeg.breakevenPullbackBars}m",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontSize = 10.sp),
+                                            color = tierColor
                                         )
                                     }
                                 }
@@ -1035,8 +1334,8 @@ private fun SignalAccordionCard(
                                             "${ev.label} @ ${ev.price ?: "—"}",
                                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
                                             color = when (ev.type) {
-                                                "tp_hit" -> EmeraldAccent
-                                                "sl_after_tp" -> AmberWarn
+                                                "tp_hit", "breakeven_exit", "breakeven_closed" -> EmeraldAccent
+                                                "sl_after_tp", "breakeven_rejected" -> AmberWarn
                                                 "sl_hit" -> CoralRed
                                                 else -> SignalBlue
                                             }

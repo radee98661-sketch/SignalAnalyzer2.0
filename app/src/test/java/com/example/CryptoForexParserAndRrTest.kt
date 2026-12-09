@@ -16,6 +16,7 @@ import com.example.data.repository.VerificationService
 import com.example.domain.model.Candle
 import com.example.domain.model.SourceNotificationRow
 import com.example.domain.parser.DefaultRulesEngine
+import com.example.domain.parser.ParserConstants
 import com.example.domain.parser.SignalParser
 import com.example.util.TimeUtils
 import kotlinx.coroutines.runBlocking
@@ -724,5 +725,128 @@ class CryptoForexParserAndRrTest {
         assertEquals(listOf(124600.0), p1352.additionalEntries)
         assertEquals(null, p1352.stopLoss)
         assertEquals(listOf(124100.0), p1352.targets)
+    }
+
+    @Test
+    fun `XAUUSD and XAU slash USD in Crypto channel parse cleanly keep Crypto category and route to Twelve Data`() = runBlocking {
+        val rawXauMsg = """
+            XAUUSD SELL NOW
+
+            Entry zone: 3652.6
+
+            TP1: 3650.5
+            TP2: 3648.4
+            TP3: 3638.6
+
+            SL: 3666.6
+        """.trimIndent()
+
+        val parsed = SignalParser.parseSignal(rawXauMsg, category = "Crypto")
+        assertEquals("parsed", parsed.status)
+        assertEquals("XAU/USD", parsed.symbol)
+        assertEquals("SELL", parsed.direction)
+        assertEquals(3652.6, parsed.entryPrice!!, 1e-6)
+        assertEquals(3666.6, parsed.stopLoss!!, 1e-6)
+        assertEquals(listOf(3650.5, 3648.4, 3638.6), parsed.targets)
+
+        val slashParsed = SignalParser.parseSignal(rawXauMsg.replace("XAUUSD", "XAU/USD"), category = "Crypto")
+        assertEquals("parsed", slashParsed.status)
+        assertEquals("XAU/USD", slashParsed.symbol)
+
+        // Regular crypto pairs remain untouched
+        val btcParsed = SignalParser.parseSignal("BUY BTC/USDT @ 95000 SL 94000 TP 97000", category = "Crypto")
+        assertEquals("BTCUSDT", btcParsed.symbol)
+
+        val now = TimeUtils.truncateToMinute(Instant.now().minus(10, ChronoUnit.MINUTES))
+        val (sigId, _) = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = now.toString(),
+                notificationTime = now.toString(),
+                channel = "US CRYPTO LEAKS",
+                category = "Crypto",
+                message = rawXauMsg,
+                notificationId = "xau-crypto-1"
+            )
+        )
+        assertNotNull(sigId)
+
+        val (btcId, _) = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = now.toString(),
+                notificationTime = now.toString(),
+                channel = "US CRYPTO LEAKS",
+                category = "Crypto",
+                message = "BUY BTC/USDT @ 95000 SL 94000 TP 97000",
+                notificationId = "btc-crypto-1"
+            )
+        )
+        assertNotNull(btcId)
+
+        val joinedXau = db.coreDao().getSignalJoinedById(sigId!!)!!
+        assertEquals("Crypto", joinedXau.category)
+        assertEquals("XAU/USD", joinedXau.symbol)
+
+        // Router checks symbol before category: XAU/USD in Crypto channel -> twelve_data, BTCUSDT -> binance
+        val (provXau, resXau) = verificationService.resolveSignalProvider(joinedXau, allowNetworkResolution = false)
+        assertEquals("twelve_data", provXau)
+        assertEquals("XAUUSD", resXau)
+
+        val joinedBtc = db.coreDao().getSignalJoinedById(btcId!!)!!
+        val (provBtc, resBtc) = verificationService.resolveSignalProvider(joinedBtc, allowNetworkResolution = false)
+        assertEquals("binance", provBtc)
+        assertEquals("BTCUSDT", resBtc)
+
+        // Candle fetching calls Twelve Data with XAU/USD and completes verification cleanly
+        val fetchedSymbols = mutableListOf<String>()
+        twelveDataHandler = { tdSym, _, _ ->
+            fetchedSymbols += tdSym
+            val candles = listOf(
+                Candle("twelve_data", tdSym, "FX", "1min", now.plusSeconds(60).toString(), 3651.0, 3653.0, 3651.0, 3652.0, 0.0),
+                Candle("twelve_data", tdSym, "FX", "1min", now.plusSeconds(120).toString(), 3652.0, 3652.5, 3635.0, 3636.0, 0.0)
+            )
+            candles to 1.0
+        }
+        val out = verificationService.processSignal(sigId, runType = "manual")
+        assertEquals(listOf("XAU/USD"), fetchedSymbols)
+        assertEquals("target_hit", out.status)
+    }
+
+    @Test
+    fun `MCX LEVEL range with 18 DEC expiry date and timestamps parses 8200-8220 rather than 18 or 68`() {
+        val msg = """
+            SELL CRUDE OIL FUTURE (18 DEC)
+            LEVEL -  8220-  8200
+            STOPLOSS -  PAID
+            TARGET -  8100
+            #CRUDEOIL
+        """.trimIndent()
+
+        val rawParsed = SignalParser.parseSignal(msg, category = "MCX")
+        assertEquals("parsed", rawParsed.status)
+        assertEquals("CRUDEOIL", rawParsed.symbol)
+        assertEquals("SELL", rawParsed.direction)
+        assertEquals("DEC", rawParsed.expiryDate)
+        assertEquals(8200.0, rawParsed.entryPrice!!, 1e-6)
+        assertEquals(listOf(8220.0), rawParsed.additionalEntries)
+        assertEquals(null, rawParsed.stopLoss)
+        assertEquals(listOf(8100.0), rawParsed.targets)
+
+        // With default SL seed, SL must be seeded off worst-case 8220 (+50 = 8270), never 18 + 50 = 68
+        val withSeed = SignalParser.parseSignal(msg, category = "MCX", slRules = ParserConstants.defaultSlSeed())
+        assertEquals(8200.0, withSeed.entryPrice!!, 1e-6)
+        assertEquals(listOf(8220.0), withSeed.additionalEntries)
+        assertEquals(8270.0, withSeed.stopLoss!!, 1e-6)
+        assertEquals(listOf(8100.0), withSeed.targets)
+
+        // Also ensure timestamps in message header don't leak into entry
+        val msgWithTimestamp = """
+            14:03:28 SELL CRUDE OIL FUTURE (18 DEC 2026)
+            LEVEL -  8220-  8200
+            STOPLOSS -  PAID
+            TARGET -  8100
+        """.trimIndent()
+        val parsedTs = SignalParser.parseSignal(msgWithTimestamp, category = "MCX")
+        assertEquals(8200.0, parsedTs.entryPrice!!, 1e-6)
+        assertEquals(listOf(8220.0), parsedTs.additionalEntries)
     }
 }

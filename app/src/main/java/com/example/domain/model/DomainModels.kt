@@ -88,6 +88,31 @@ data class TargetLevelPnl(
     val label: String get() = "TP$index"
 }
 
+data class BreakevenModeProjection(
+    val outcome: String,
+    val entered: Boolean = true,
+    val exitPrice: Double? = null,
+    val exitTime: String? = null,
+    val pointsPnl: Double = 0.0,
+    val moneyPnl: Double = 0.0,
+    val tp1Pnl: Double? = null,
+    val tp2Pnl: Double? = null,
+    val tp3Pnl: Double? = null,
+    val highestTpPnl: Double = 0.0,
+    val slPnl: Double = 0.0,
+    val targetsHit: List<Int> = emptyList(),
+    val closedBySlAfterTp: Boolean = false,
+    val breakevenCycles: Int = 0,
+    val confidenceScore: Int? = null,
+    val confidenceTier: String? = null,
+    val dwellBars: Int = 0,
+    val peakBufferPts: Double = 0.0,
+    val pullbackBars: Int = 0,
+    val reentryAt: String? = null,
+    val rejectedByStrict: Boolean = false,
+    val analysisOnly: Boolean = false
+)
+
 data class LegResult(
     val leg: Int,
     val entryPrice: Double,
@@ -107,7 +132,20 @@ data class LegResult(
     val tp2Pnl: Double? = null,
     val tp3Pnl: Double? = null,
     val highestTpPnl: Double = 0.0,
-    val slPnl: Double = 0.0
+    val slPnl: Double = 0.0,
+    val legType: String = "entry",
+    val analysisOnly: Boolean = false,
+    val breakevenCycles: Int = 0,
+    val breakevenConfidenceScore: Int? = null,
+    val breakevenConfidenceTier: String? = null,
+    val breakevenDwellBars: Int = 0,
+    val breakevenPeakBufferPts: Double = 0.0,
+    val breakevenPullbackBars: Int = 0,
+    val breakevenArmedAt: String? = null,
+    val breakevenExitAt: String? = null,
+    val reentryAt: String? = null,
+    val beSim: BreakevenModeProjection? = null,
+    val beStrictSim: BreakevenModeProjection? = null
 )
 
 data class NearEntryInfo(
@@ -130,7 +168,11 @@ data class VerificationTimeline(
     val legs: List<LegResult>,
     val closedBySlAfterTp: Boolean = false,
     val maxTpHit: Int = 0,
-    val nearEntry: NearEntryInfo? = null
+    val nearEntry: NearEntryInfo? = null,
+    val averageLeg: LegResult? = null,
+    val breakevenCycles: Int = 0,
+    val breakevenConfidenceScore: Int? = null,
+    val breakevenConfidenceTier: String? = null
 )
 
 data class VerificationResult(
@@ -142,6 +184,8 @@ data class VerificationResult(
 
 data class FilteredPnlSummary(
     val basis: String = "tp1",
+    val entryMode: String = "combined",
+    val executionMode: String = "standard",
     val totalSignals: Int = 0,
     val tp1Hits: Int = 0,
     val tp2Hits: Int = 0,
@@ -152,7 +196,16 @@ data class FilteredPnlSummary(
     val activeMonitoring: Int = 0,
     val winRate: Double = 0.0,
     val pnlInr: Double = 0.0,
-    val pnlUsd: Double = 0.0
+    val pnlUsd: Double = 0.0,
+    val entry1PnlInr: Double = 0.0,
+    val entry1PnlUsd: Double = 0.0,
+    val entry2PnlInr: Double = 0.0,
+    val entry2PnlUsd: Double = 0.0,
+    val avgEntryPnlInr: Double = 0.0,
+    val avgEntryPnlUsd: Double = 0.0,
+    val breakevenCycles: Int = 0,
+    val avgBreakevenConfidence: Double? = null,
+    val breakevenConfidenceTier: String? = null
 )
 
 data class FilteredChannelAnalyticsRow(
@@ -177,8 +230,22 @@ data class FilteredChannelAnalyticsRow(
     val todayPnlInr: Double = 0.0,
     val todayPnlUsd: Double = 0.0,
     val pnlBasis: String = "tp1",
+    val entryMode: String = "combined",
+    val executionMode: String = "standard",
+    val entry1WinRate: Double = 0.0,
+    val entry1PnlInr: Double = 0.0,
+    val entry1PnlUsd: Double = 0.0,
+    val entry2WinRate: Double = 0.0,
+    val entry2PnlInr: Double = 0.0,
+    val entry2PnlUsd: Double = 0.0,
+    val avgEntryWinRate: Double = 0.0,
+    val avgEntryPnlInr: Double = 0.0,
+    val avgEntryPnlUsd: Double = 0.0,
     val categories: List<String> = emptyList(),
-    val groups: List<String> = emptyList()
+    val groups: List<String> = emptyList(),
+    val breakevenCycles: Int = 0,
+    val avgBreakevenConfidence: Double? = null,
+    val breakevenConfidenceTier: String? = null
 )
 
 data class ChannelDirectoryItem(
@@ -235,7 +302,21 @@ data class ChannelGroupAnalyticsRow(
     val todayTotal: Int = 0,
     val todayTp: Int = 0,
     val todaySl: Int = 0,
-    val pnlBasis: String = "tp1"
+    val pnlBasis: String = "tp1",
+    val entryMode: String = "combined",
+    val executionMode: String = "standard",
+    val entry1WinRate: Double = 0.0,
+    val entry1PnlInr: Double = 0.0,
+    val entry1PnlUsd: Double = 0.0,
+    val entry2WinRate: Double = 0.0,
+    val entry2PnlInr: Double = 0.0,
+    val entry2PnlUsd: Double = 0.0,
+    val avgEntryWinRate: Double = 0.0,
+    val avgEntryPnlInr: Double = 0.0,
+    val avgEntryPnlUsd: Double = 0.0,
+    val breakevenCycles: Int = 0,
+    val avgBreakevenConfidence: Double? = null,
+    val breakevenConfidenceTier: String? = null
 )
 
 data class ApiProviderHealth(
@@ -329,4 +410,17 @@ data class AppEvent(
     val status: String? = null,
     val detail: String? = null,
     val timestamp: String
+)
+
+data class BatchProgressState(
+    val active: Boolean = false,
+    val action: String = "",
+    val jobId: String = "",
+    val completed: Int = 0,
+    val total: Int = 0,
+    val currentSignalId: Long? = null,
+    val symbol: String? = null,
+    val phase: String = "",
+    val message: String = "",
+    val updatedAt: String = ""
 )

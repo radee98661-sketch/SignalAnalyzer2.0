@@ -31,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.domain.model.ChannelGroupSummary
 import com.example.ui.theme.EmeraldAccent
 import com.example.ui.theme.NavyBorder
 import com.example.ui.theme.NavyCardElevated
@@ -50,6 +51,7 @@ import com.example.ui.viewmodel.SignalFilterState
 fun SignalsFilterSheet(
     filter: SignalFilterState,
     channels: List<String>,
+    channelGroups: List<ChannelGroupSummary> = emptyList(),
     onUpdateFilter: ((SignalFilterState) -> SignalFilterState) -> Unit,
     onResetAll: () -> Unit,
     onDismiss: () -> Unit
@@ -60,9 +62,13 @@ fun SignalsFilterSheet(
         "" to "All Statuses",
         "waiting_setup" to "Waiting for Setup",
         "needs_review" to "Needs Review",
+        "manual_review" to "Manual Review (Pre-Entry)",
         "manual_needed" to "Manual Needed",
         "scheduled" to "Monitoring",
         "entry_hit" to "Entry Hit",
+        "breakeven_waiting" to "Flat · Wait Re-entry",
+        "breakeven_closed" to "BE Closed (0 P&L)",
+        "missed_reentry" to "Missed Re-entry (Flat)",
         "target_hit" to "TP Hit",
         "stop_loss_hit" to "SL Hit",
         "missed_entry_hit" to "Near Entry (TP/SL)",
@@ -103,6 +109,11 @@ fun SignalsFilterSheet(
         "updates" to "Signal Updates",
         "references" to "Linked Teasers"
     )
+    val executionModeOptions = listOf(
+        "standard" to "Standard",
+        "breakeven" to "Breakeven + Re-Entry",
+        "breakeven_strict_manual" to "Strict Manual BE"
+    )
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -141,6 +152,31 @@ fun SignalsFilterSheet(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                if (channelGroups.isNotEmpty()) {
+                    FilterSectionTitle("Channel Group")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        FilterChip(
+                            selected = filter.groupId == null,
+                            onClick = { onUpdateFilter { it.copy(groupId = null) } },
+                            label = { Text("All Groups") },
+                            modifier = Modifier.testTag("filter_group_all")
+                        )
+                        channelGroups.forEach { grp ->
+                            FilterChip(
+                                selected = filter.groupId == grp.id,
+                                onClick = {
+                                    onUpdateFilter { it.copy(groupId = if (it.groupId == grp.id) null else grp.id) }
+                                },
+                                label = { Text("${grp.name} (${grp.memberCount})") },
+                                modifier = Modifier.testTag("filter_group_${grp.id}")
+                            )
+                        }
+                    }
+                }
+
                 if (channels.isNotEmpty()) {
                     FilterSectionTitle("Channel")
                     FlowRow(
@@ -221,6 +257,21 @@ fun SignalsFilterSheet(
                             onClick = { onUpdateFilter { it.copy(pnlBasis = key) } },
                             label = { Text(label) },
                             modifier = Modifier.testTag("filter_basis_$key")
+                        )
+                    }
+                }
+
+                FilterSectionTitle("Strategy / Execution Mode")
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    executionModeOptions.forEach { (key, label) ->
+                        FilterChip(
+                            selected = filter.executionMode == key,
+                            onClick = { onUpdateFilter { it.copy(executionMode = key) } },
+                            label = { Text(label) },
+                            modifier = Modifier.testTag("filter_execution_$key")
                         )
                     }
                 }

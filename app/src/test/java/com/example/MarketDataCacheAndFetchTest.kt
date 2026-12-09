@@ -338,6 +338,82 @@ class MarketDataCacheAndFetchTest {
             rangeEnd = monOpen
         )
         assertTrue(weekendGaps.isEmpty())
+
+        // Twelve Data XAUUSD/Forex 24x5 session opens Sunday 22:00 UTC (03:30 IST Monday) and
+        // crosses 00:00 UTC midnight continuously -> 23:40 UTC Sunday..02:42 UTC Monday MUST backfill
+        val sun2340Utc = Instant.parse("2026-12-06T23:40:00Z") // 07 Dec 05:10 IST
+        val mon0242Utc = Instant.parse("2026-12-07T02:42:00Z") // 07 Dec 08:12 IST
+        val tdOvernightGap = verificationService.findInteriorGapWindows(
+            provider = "twelve_data",
+            cachedTimestamps = listOf(
+                mon0242Utc.toString(),
+                mon0242Utc.plusSeconds(60).toString(),
+                mon0242Utc.plusSeconds(120).toString()
+            ),
+            rangeStart = sun2340Utc,
+            rangeEnd = mon0242Utc.plusSeconds(120)
+        )
+        assertEquals(1, tdOvernightGap.size)
+        assertEquals(sun2340Utc, tdOvernightGap.single().first)
+        assertEquals(mon0242Utc, tdOvernightGap.single().second)
+
+        // Twelve Data Friday close -> Sunday open (crossing Saturday) must STILL be skipped
+        val tdWeekendGap = verificationService.findInteriorGapWindows(
+            provider = "twelve_data",
+            cachedTimestamps = listOf("2026-12-04T20:55:00Z", "2026-12-06T23:00:00Z"),
+            rangeStart = Instant.parse("2026-12-04T20:55:00Z"),
+            rangeEnd = Instant.parse("2026-12-06T23:00:00Z")
+        )
+        assertTrue(tdWeekendGap.isEmpty())
+    }
+
+    @Test
+    fun `manual verify backfills missing XAUUSD candles between signal start and later cached bars across UTC midnight`() = runBlocking {
+        secretStore.putProviderSecrets("twelve_data", mapOf("api_key" to "td-test-key"))
+
+        // Pre-seed cache with older Friday candle AND Monday 08:12 IST (02:42 UTC) candles, leaving
+        // 07 Dec 05:10 IST (2026-12-06T23:40Z) -> 08:12 IST (02:42Z) empty inside [minDt..maxDt]
+        verificationService.storeCandles(
+            listOf(
+                Candle("twelve_data", "XAUUSD", "FOREX", "1min", "2026-12-04T12:00:00Z", 3780.0, 3782.0, 3779.0, 3781.0, 0.0),
+                Candle("twelve_data", "XAUUSD", "FOREX", "1min", "2026-12-07T02:42:00Z", 3773.0, 3775.0, 3771.0, 3774.0, 0.0),
+                Candle("twelve_data", "XAUUSD", "FOREX", "1min", "2026-12-07T05:00:00Z", 3770.0, 3782.6, 3768.0, 3772.0, 0.0)
+            )
+        )
+
+        val fetchedWindows = mutableListOf<Pair<Instant?, Instant?>>()
+        twelveDataHandler = { sym, _, start, end ->
+            fetchedWindows += start to end
+            assertEquals("XAU/USD", sym)
+            listOf(
+                Candle("twelve_data", sym, "FOREX", "1min", "2026-12-06T23:45:00Z", 3808.0, 3811.0, 3807.5, 3809.5, 0.0),
+                Candle("twelve_data", sym, "FOREX", "1min", "2026-12-06T23:46:00Z", 3809.5, 3809.8, 3789.5, 3790.0, 0.0)
+            ) to 1.0
+        }
+
+        val sigStartIso = "2026-12-06T23:40:07Z" // 07 Dec 2026, 05:10:07 am IST
+        val sigId = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = sigStartIso,
+                notificationTime = sigStartIso,
+                channel = "FOREX CREDIBLE TRADER",
+                category = "Forex",
+                message = "XAUUSD SELL NOW\nENTRY: 3810\nSL: 3830\nTP1: 3806",
+                notificationId = "xau-backfill-1"
+            )
+        ).first!!
+
+        val out = verificationService.processSignal(sigId, runType = "manual")
+        assertTrue(
+            "Expected manual verify to backfill 23:40Z..02:42Z window, got $fetchedWindows",
+            fetchedWindows.any { (s, e) ->
+                s != null && e != null && !s.isAfter(Instant.parse("2026-12-06T23:40:00Z")) && !e.isBefore(Instant.parse("2026-12-07T02:42:00Z"))
+            }
+        )
+        assertEquals("target_hit", out.status)
+
+        val chart = repo.getSignalChart(sigId)!!
+        assertEquals("2026-12-06T23:45:00Z", chart.candles.first().candleTimestamp)
     }
 
     @Test

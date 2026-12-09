@@ -71,12 +71,12 @@ object DefaultRulesEngine {
     }
 
     fun isForexPointFallbackSymbol(symbol: String?): Boolean {
-        val sym = (symbol ?: "").trim().uppercase(Locale.US)
+        val sym = (symbol ?: "").trim().uppercase(Locale.US).replace("/", "")
         return sym in FOREX_POINT_FALLBACK_SYMBOLS
     }
 
     fun forexPipSize(symbol: String?): Double {
-        val sym = (symbol ?: "").trim().uppercase(Locale.US)
+        val sym = (symbol ?: "").trim().uppercase(Locale.US).replace("/", "")
         if (sym == "XAUUSD" || sym == "GOLD") return 0.1
         if ("JPY" in sym || sym in setOf("XAGUSD", "SILVER", "USOIL", "UKOIL", "XTIUSD", "XBRUSD")) return 0.01
         if (sym in setOf("US30", "NAS100", "US100", "SPX500", "US500", "GER40", "UK100")) return 1.0

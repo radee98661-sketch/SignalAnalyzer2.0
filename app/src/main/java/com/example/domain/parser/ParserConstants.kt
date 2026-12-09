@@ -2,6 +2,7 @@ package com.example.domain.parser
 
 import com.example.domain.model.DefaultSlCategoryRule
 import com.example.domain.model.DefaultSlSymbolRule
+import java.util.Locale
 
 object ParserConstants {
 
@@ -37,27 +38,55 @@ object ParserConstants {
         "(?:JAN(?:UARY)?|FEB(?:RUARY)?|MAR(?:CH)?|APR(?:IL)?|MAY|JUN(?:E)?|JUL(?:Y)?|AUG(?:UST)?|SEP(?:TEMBER)?|OCT(?:OBER)?|NOV(?:EMBER)?|DEC(?:EMBER)?)"
 
     val MCX_COMMODITY_ALIASES: Map<String, String> = linkedMapOf(
+        "CRUDEOILMINI" to "CRUDEOILM",
+        "CRUDE OIL MINI" to "CRUDEOILM",
+        "CRUDE MINI" to "CRUDEOILM",
         "CRUDEOILM" to "CRUDEOILM",
         "CRUDEOIL" to "CRUDEOIL",
+        "CRUDE OIL" to "CRUDEOIL",
         "CRUDE" to "CRUDEOIL",
+        "NATURAL GAS MINI" to "NATGASMINI",
+        "NATGAS MINI" to "NATGASMINI",
         "NATURALGASM" to "NATURALGASM",
-        "NATURALGAS" to "NATURALGAS",
         "NATGASMINI" to "NATGASMINI",
+        "NATURAL GAS" to "NATURALGAS",
+        "NATURALGAS" to "NATURALGAS",
         "NATGAS" to "NATURALGAS",
-        "GOLDM" to "GOLDM",
         "GOLDPETAL" to "GOLDPETAL",
         "GOLDGUINEA" to "GOLDGUINEA",
+        "GOLD MINI" to "GOLDM",
+        "GOLDM" to "GOLDM",
         "GOLD" to "GOLD",
         "SILVERMIC" to "SILVERMIC",
+        "SILVER MINI" to "SILVERM",
         "SILVERM" to "SILVERM",
         "SILVER" to "SILVER",
         "COPPER" to "COPPER",
         "ZINC" to "ZINC",
+        "ALUMINIUM MINI" to "ALUMINI",
+        "ALUMINUM MINI" to "ALUMINI",
+        "ALUMINI" to "ALUMINI",
         "ALUMINIUM" to "ALUMINIUM",
         "ALUMINUM" to "ALUMINIUM",
+        "LEADMINI" to "LEADMINI",
         "LEAD" to "LEAD",
-        "NICKEL" to "NICKEL"
+        "NICKEL" to "NICKEL",
+        "CARDAMOM" to "CARDAMOM",
+        "COTTONOIL" to "COTTONOIL",
+        "COTTON" to "COTTON",
+        "ELECDMBL" to "ELECDMBL"
     )
+
+    fun mcxCommodityPattern(): String = MCX_COMMODITY_ALIASES.keys
+        .sortedByDescending { it.length }
+        .joinToString("|") { key ->
+            key.split(' ').joinToString("\\s+") { Regex.escape(it) }
+        }
+
+    fun normalizeMcxAlias(raw: String): String? {
+        val compact = Regex("\\s+").replace(raw.trim().uppercase(Locale.US), " ")
+        return MCX_COMMODITY_ALIASES[compact]
+    }
 
     val FOREX_SYMBOL_ALIASES: Map<String, String> = linkedMapOf(
         "GOLD" to "XAUUSD",
@@ -67,19 +96,32 @@ object ParserConstants {
         "XAG" to "XAGUSD",
         "XAGUSD" to "XAGUSD",
         "USOIL" to "USOIL",
+        "US OIL" to "USOIL",
         "WTI" to "USOIL",
         "WTIUSD" to "USOIL",
         "XTIUSD" to "USOIL",
         "UKOIL" to "UKOIL",
         "BRENT" to "UKOIL",
-        "XBRUSD" to "UKOIL"
+        "XBRUSD" to "UKOIL",
+        "NAS100" to "NAS100",
+        "US100" to "NAS100",
+        "USTEC" to "NAS100",
+        "NASDAQ100" to "NAS100",
+        "NASDAQ" to "NAS100",
+        "US30" to "US30",
+        "DJ30" to "US30",
+        "DOW30" to "US30",
+        "DOWJONES" to "US30",
+        "BTCUSD" to "BTCUSD"
     )
 
     val FOREX_PAIRS: Set<String> = linkedSetOf(
         "EURUSD", "GBPUSD", "USDJPY", "GBPJPY", "AUDUSD", "USDCAD", "USDCHF", "NZDUSD",
         "EURJPY", "EURGBP", "EURAUD", "EURCAD", "EURCHF", "GBPAUD", "GBPCAD", "GBPCHF",
         "AUDJPY", "AUDCAD", "AUDNZD", "CADJPY", "CHFJPY", "NZDJPY",
-        "XAUUSD", "XAGUSD", "USOIL", "UKOIL", "US30", "NAS100", "US100", "SPX500", "US500", "GER40", "UK100"
+        "XAUUSD", "XAGUSD", "USOIL", "UKOIL", "US30", "DJ30", "DOW30",
+        "NAS100", "US100", "USTEC", "NASDAQ100", "SPX500", "US500", "GER40", "UK100",
+        "BTCUSD", "ETHUSD"
     )
 
     fun defaultSlSeed(): MutableMap<String, DefaultSlCategoryRule> = linkedMapOf(
@@ -94,7 +136,7 @@ object ParserConstants {
             )
         ),
         "STOCK_OPTIONS" to DefaultSlCategoryRule(
-            categoryDefault = null, tp1 = null, tp2 = null, tp3 = null, lots = 1.0, lotSize = 500.0,
+            categoryDefault = null, tp1 = null, tp2 = null, tp3 = null, lots = 1.0, lotSize = null,
             symbols = linkedMapOf()
         ),
         "MCX" to DefaultSlCategoryRule(

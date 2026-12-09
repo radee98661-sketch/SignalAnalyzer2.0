@@ -157,6 +157,22 @@ object ProviderErrorClassifier {
         isAuthEndpoint: Boolean = false
     ): String {
         val lower = (bodyOrMessage ?: "").lowercase(Locale.US)
+        val isSymbolError = httpCode == 404 ||
+            "invalid symbol" in lower ||
+            "symbol is invalid" in lower ||
+            ("symbol" in lower && ("not found" in lower || "missing" in lower || "not supported" in lower))
+        if (isSymbolError) {
+            return "invalid_symbol"
+        }
+        val isPlanRestriction = (("plan" in lower && (
+            "upgrade" in lower || "exclusively" in lower || "grow" in lower ||
+                "pro" in lower || "enterprise" in lower || "not available" in lower ||
+                "consider upgrading" in lower || "not supported" in lower
+            )) || "not available on your current plan" in lower) &&
+            "daily" !in lower && "credit" !in lower
+        if (isPlanRestriction) {
+            return "plan_restricted"
+        }
         if ("daily" in lower && ("credit" in lower || "limit" in lower || "quota" in lower) ||
             "quota" in lower || "out of api credits" in lower || ("api credits" in lower && "exceed" in lower) ||
             ("plan" in lower && "upgrade" in lower)
@@ -301,6 +317,13 @@ interface MarketDataProviders {
     ): Pair<String, String> {
         throw ProviderError("FYERS auth_code exchange is not implemented in this stub.", null, "auth_error")
     }
+
+    suspend fun fetchYahooFinanceCandles(
+        symbol: String,
+        interval: String = "1m",
+        start: Instant,
+        end: Instant
+    ): List<Candle> = emptyList()
 }
 
 class OkHttpMarketDataProviders(
@@ -311,7 +334,8 @@ class OkHttpMarketDataProviders(
     private val fyersBaseUrl: String = "https://api-t1.fyers.in",
     private val fyersVagatorBaseUrl: String = "https://api-t2.fyers.in",
     private val fyersMasterBaseUrl: String = "https://public.fyers.in/sym_details",
-    private val clock: () -> Instant = { Instant.now() }
+    private val clock: () -> Instant = { Instant.now() },
+    private val yahooBaseUrl: String = "https://query1.finance.yahoo.com"
 ) : MarketDataProviders {
 
     private data class CachedAngelSession(
@@ -358,6 +382,10 @@ class OkHttpMarketDataProviders(
         end: Instant,
         config: Map<String, Any?>
     ): List<Candle> = withContext(Dispatchers.IO) {
+        val cleanSymbol = normalizeBinanceSymbol(symbol)
+        if (cleanSymbol.isBlank()) {
+            throw ProviderError("Binance cannot fetch candles: missing symbol.", null, "provider_error")
+        }
         if (interval !in BINANCE_INTERVALS) throw ProviderError("Unsupported Binance USD-M interval.")
         val endpoints = candidateBinanceEndpoints(config)
         var cursor = start.toEpochMilli()
@@ -379,7 +407,7 @@ class OkHttpMarketDataProviders(
                 triedHosts += base
                 val baseUrl = (base + path).toHttpUrlOrNull() ?: continue
                 val url = baseUrl.newBuilder()
-                    .addQueryParameter("symbol", symbol.uppercase(Locale.US))
+                    .addQueryParameter("symbol", cleanSymbol)
                     .addQueryParameter("interval", interval)
                     .addQueryParameter("startTime", cursor.toString())
                     .addQueryParameter("endTime", finish.toString())
@@ -447,7 +475,7 @@ class OkHttpMarketDataProviders(
                 val v = item.optString(5).toDoubleOrNull() ?: 0.0
                 out += Candle(
                     provider = "binance",
-                    symbol = symbol.uppercase(Locale.US),
+                    symbol = cleanSymbol,
                     exchange = exchLabel,
                     interval = interval,
                     candleTimestamp = Instant.ofEpochMilli(openMs).toString(),
@@ -475,6 +503,10 @@ class OkHttpMarketDataProviders(
         config: Map<String, Any?>,
         apiKey: String
     ): Pair<List<Candle>, Double> = withContext(Dispatchers.IO) {
+        val normalizedSym = normalizeTwelveDataSymbol(symbol)
+        if (normalizedSym.isBlank()) {
+            throw ProviderError("Twelve Data cannot fetch candles: missing symbol.", null, "provider_error")
+        }
         if (apiKey.isBlank()) throw ProviderError("Twelve Data API key is not configured.", null, "auth_error")
         if (interval !in TWELVE_DATA_INTERVALS) throw ProviderError("Unsupported Twelve Data interval.")
 
@@ -482,7 +514,7 @@ class OkHttpMarketDataProviders(
         val baseUrl = "$base/time_series".toHttpUrlOrNull()
             ?: throw ProviderError("Invalid Twelve Data base URL.")
         val builder = baseUrl.newBuilder()
-            .addQueryParameter("symbol", symbol)
+            .addQueryParameter("symbol", normalizedSym)
             .addQueryParameter("interval", interval)
             .addQueryParameter("apikey", apiKey)
             .addQueryParameter("format", "JSON")
@@ -547,7 +579,7 @@ class OkHttpMarketDataProviders(
             val v = x.optString("volume").toDoubleOrNull() ?: 0.0
             out += Candle(
                 provider = "twelve_data",
-                symbol = symbol,
+                symbol = normalizedSym,
                 exchange = "FOREX",
                 interval = interval,
                 candleTimestamp = ts.toString(),
@@ -712,6 +744,7 @@ class OkHttpMarketDataProviders(
         startIstFormatted: String,
         endIstFormatted: String
     ): List<Candle> = withContext(Dispatchers.IO) {
+        if (symbolToken.isBlank()) throw ProviderError("Angel One symbol token is required (missing symbol).", null, "provider_error")
         if (interval !in ANGEL_INTERVALS) throw ProviderError("Unsupported Angel One interval.")
         val body = JSONObject().apply {
             put("exchange", exchange)
@@ -1274,8 +1307,169 @@ class OkHttpMarketDataProviders(
         return dailyToken to clock().toString()
     }
 
+    override suspend fun fetchYahooFinanceCandles(
+        symbol: String,
+        interval: String,
+        start: Instant,
+        end: Instant
+    ): List<Candle> = withContext(Dispatchers.IO) {
+        val cleanSym = symbol.trim()
+        if (cleanSym.isBlank()) {
+            throw ProviderError("Yahoo Finance cannot fetch candles: missing symbol.", null, "provider_error")
+        }
+        val base = yahooBaseUrl.trim().ifBlank { "https://query1.finance.yahoo.com" }.trimEnd('/')
+        val baseUrl = "$base/v8/finance/chart".toHttpUrlOrNull()
+            ?: throw ProviderError("Invalid Yahoo Finance base URL.")
+
+        val maxChunk = Duration.ofDays(6)
+        val out = mutableListOf<Candle>()
+        var cursor = start
+        val effectiveEnd = if (end.isAfter(start)) end else start.plusSeconds(60)
+        while (cursor.isBefore(effectiveEnd)) {
+            val next = cursor.plus(maxChunk)
+            val sliceEnd = if (next.isBefore(effectiveEnd)) next else effectiveEnd
+            val period1 = cursor.epochSecond
+            val period2 = maxOf(period1 + 60L, sliceEnd.epochSecond)
+
+            val url = baseUrl.newBuilder()
+                .addPathSegment(cleanSym)
+                .addQueryParameter("interval", interval.ifBlank { "1m" })
+                .addQueryParameter("period1", period1.toString())
+                .addQueryParameter("period2", period2.toString())
+                .addQueryParameter("includePrePost", "true")
+                .build()
+
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) SignalAnalyzer/1.0")
+                .header("Accept", "application/json")
+                .get()
+                .build()
+
+            val payload: JSONObject = try {
+                client.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val cat = ProviderErrorClassifier.classify(resp.code, body)
+                        throw ProviderError(
+                            "Yahoo Finance HTTP ${resp.code} ($cleanSym): ${ProviderErrorClassifier.sanitize(body)}",
+                            resp.code,
+                            cat
+                        )
+                    }
+                    JSONObject(body)
+                }
+            } catch (e: ProviderError) {
+                throw e
+            } catch (e: IOException) {
+                throw ProviderError("Yahoo Finance network error ($cleanSym): ${ProviderErrorClassifier.sanitize(e.message)}", null, "network_error")
+            } catch (e: Exception) {
+                throw ProviderError("Yahoo Finance fetch failed ($cleanSym): ${ProviderErrorClassifier.sanitize(e.message)}", null, "provider_error")
+            }
+
+            val chart = payload.optJSONObject("chart")
+            val err = chart?.optJSONObject("error")
+            if (err != null && !err.optString("description").isNullOrBlank()) {
+                throw ProviderError("Yahoo Finance error ($cleanSym): ${err.optString("description")}", null, "provider_error")
+            }
+            val result = chart?.optJSONArray("result")?.optJSONObject(0)
+            val timestamps = result?.optJSONArray("timestamp")
+            val quote = result?.optJSONObject("indicators")?.optJSONArray("quote")?.optJSONObject(0)
+            if (timestamps != null && quote != null) {
+                val opens = quote.optJSONArray("open")
+                val highs = quote.optJSONArray("high")
+                val lows = quote.optJSONArray("low")
+                val closes = quote.optJSONArray("close")
+                val vols = quote.optJSONArray("volume")
+                for (i in 0 until timestamps.length()) {
+                    val epochSec = timestamps.optLong(i, -1L)
+                    if (epochSec <= 0L) continue
+                    if (opens == null || highs == null || lows == null || closes == null) continue
+                    if (opens.isNull(i) || highs.isNull(i) || lows.isNull(i) || closes.isNull(i)) continue
+                    val o = opens.optDouble(i)
+                    val h = highs.optDouble(i)
+                    val l = lows.optDouble(i)
+                    val c = closes.optDouble(i)
+                    if (o.isNaN() || h.isNaN() || l.isNaN() || c.isNaN()) continue
+                    val v = if (vols != null && !vols.isNull(i)) vols.optDouble(i, 0.0).let { if (it.isNaN()) 0.0 else it } else 0.0
+                    out += Candle(
+                        provider = "yahoo_finance",
+                        symbol = cleanSym,
+                        exchange = "FUTURES",
+                        interval = interval.ifBlank { "1m" },
+                        candleTimestamp = Instant.ofEpochSecond(epochSec).truncatedTo(ChronoUnit.MINUTES).toString(),
+                        open = o,
+                        high = h,
+                        low = l,
+                        close = c,
+                        volume = v
+                    )
+                }
+            }
+            if (!sliceEnd.isBefore(effectiveEnd)) break
+            cursor = sliceEnd
+        }
+        out
+    }
+
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
+        fun normalizeTwelveDataSymbol(symbol: String): String {
+            val raw = symbol.trim().uppercase(Locale.US)
+            if (raw.isEmpty()) return ""
+            val compact = raw.replace(Regex("[\\s/_\\-]+"), "")
+            return when (compact) {
+                "USOIL", "WTI", "WTIUSD", "XTIUSD" -> "WTI/USD"
+                "UKOIL", "BRENT", "BRENTUSD", "XBRUSD" -> "XBR/USD"
+                "NAS100", "US100", "USTEC", "NASDAQ100", "NASDAQ", "NDX" -> "NDX"
+                "US30", "DJ30", "DOW30", "DOWJONES", "DJI" -> "DJI"
+                "BTCUSD" -> "BTC/USD"
+                "ETHUSD" -> "ETH/USD"
+                "CL" -> "CL"
+                else -> if ("/" in raw) raw else if (Regex("^[A-Z]{6}$").matches(compact)) {
+                    "${compact.substring(0, 3)}/${compact.substring(3)}"
+                } else {
+                    raw
+                }
+            }
+        }
+
+        fun twelveDataCandidateSymbols(symbol: String): List<String> {
+            val primary = normalizeTwelveDataSymbol(symbol)
+            if (primary.isBlank()) return emptyList()
+            return if (primary == "WTI/USD") listOf("WTI/USD", "CL") else listOf(primary)
+        }
+
+        fun twelveDataFuturesFallbackSymbol(symbol: String): String? {
+            val compact = symbol.trim().uppercase(Locale.US).replace(Regex("[\\s/_\\-]+"), "")
+            return when (compact) {
+                "USOIL", "WTI", "WTIUSD", "XTIUSD", "CL" -> "CL=F"
+                "NAS100", "US100", "USTEC", "NASDAQ100", "NASDAQ", "NDX" -> "NQ=F"
+                "US30", "DJ30", "DOW30", "DOWJONES", "DJI" -> "YM=F"
+                else -> null
+            }
+        }
+
+        fun normalizeBinanceSymbol(symbol: String): String {
+            val compact = symbol.trim().uppercase(Locale.US).replace(Regex("[\\s/_\\-]+"), "")
+            if (compact.isEmpty()) return ""
+            return when (compact) {
+                "BTCUSD" -> "BTCUSDT"
+                "ETHUSD" -> "ETHUSDT"
+                "SOLUSD" -> "SOLUSDT"
+                "XRPUSD" -> "XRPUSDT"
+                "BNBUSD" -> "BNBUSDT"
+                "DOGEUSD" -> "DOGEUSDT"
+                "ADAUSD" -> "ADAUSDT"
+                "AVAXUSD" -> "AVAXUSDT"
+                "LINKUSD" -> "LINKUSDT"
+                "DOTUSD" -> "DOTUSDT"
+                "LTCUSD" -> "LTCUSDT"
+                "BCHUSD" -> "BCHUSDT"
+                else -> compact
+            }
+        }
 
         val BINANCE_INTERVALS = setOf("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "1d")
         val TWELVE_DATA_INTERVALS = setOf("1min", "5min", "15min", "1h", "4h", "1day")

@@ -1,5 +1,6 @@
 package com.example.util
 
+import com.example.domain.model.BreakevenModeProjection
 import com.example.domain.model.LegResult
 import com.example.domain.model.ParsedSignal
 import com.example.domain.model.TradeEvent
@@ -158,12 +159,19 @@ object JsonUtils {
         }
     }
 
-    fun legsToJson(legs: List<LegResult>): String {
+    fun legsToJson(legs: List<LegResult>, averageLeg: LegResult? = null): String {
+        val all = buildList {
+            addAll(legs)
+            if (averageLeg != null && legs.none { it.legType == "avg" || it.leg == 0 }) {
+                add(averageLeg.copy(leg = 0, legType = "avg"))
+            }
+        }
         val arr = JSONArray()
-        for (lg in legs) {
+        for (lg in all) {
             arr.put(
                 JSONObject().apply {
                     put("leg", lg.leg)
+                    put("leg_type", lg.legType)
                     put("entry_price", lg.entryPrice)
                     put("entered", lg.entered)
                     put("entry_hit_at", lg.entryHitAt ?: JSONObject.NULL)
@@ -182,10 +190,126 @@ object JsonUtils {
                     put("tp3_pnl", lg.tp3Pnl ?: JSONObject.NULL)
                     put("highest_tp_pnl", lg.highestTpPnl)
                     put("sl_pnl", lg.slPnl)
+                    put("analysis_only", lg.analysisOnly)
+                    put("breakeven_cycles", lg.breakevenCycles)
+                    put("breakeven_confidence_score", lg.breakevenConfidenceScore ?: JSONObject.NULL)
+                    put("breakeven_confidence_tier", lg.breakevenConfidenceTier ?: JSONObject.NULL)
+                    put("breakeven_dwell_bars", lg.breakevenDwellBars)
+                    put("breakeven_peak_buffer_pts", lg.breakevenPeakBufferPts)
+                    put("breakeven_pullback_bars", lg.breakevenPullbackBars)
+                    put("breakeven_armed_at", lg.breakevenArmedAt ?: JSONObject.NULL)
+                    put("breakeven_exit_at", lg.breakevenExitAt ?: JSONObject.NULL)
+                    put("reentry_at", lg.reentryAt ?: JSONObject.NULL)
+                    if (lg.beSim != null) put("be_sim", projectionToJson(lg.beSim))
+                    if (lg.beStrictSim != null) put("be_strict_sim", projectionToJson(lg.beStrictSim))
                 }
             )
         }
         return arr.toString()
+    }
+
+    private fun projectionToJson(p: BreakevenModeProjection): JSONObject = JSONObject().apply {
+        put("outcome", p.outcome)
+        put("entered", p.entered)
+        put("exit_price", p.exitPrice ?: JSONObject.NULL)
+        put("exit_time", p.exitTime ?: JSONObject.NULL)
+        put("points_pnl", p.pointsPnl)
+        put("money_pnl", p.moneyPnl)
+        put("tp1_pnl", p.tp1Pnl ?: JSONObject.NULL)
+        put("tp2_pnl", p.tp2Pnl ?: JSONObject.NULL)
+        put("tp3_pnl", p.tp3Pnl ?: JSONObject.NULL)
+        put("highest_tp_pnl", p.highestTpPnl)
+        put("sl_pnl", p.slPnl)
+        put("targets_hit", JSONArray(p.targetsHit))
+        put("closed_by_sl_after_tp", p.closedBySlAfterTp)
+        put("breakeven_cycles", p.breakevenCycles)
+        put("confidence_score", p.confidenceScore ?: JSONObject.NULL)
+        put("confidence_tier", p.confidenceTier ?: JSONObject.NULL)
+        put("dwell_bars", p.dwellBars)
+        put("peak_buffer_pts", p.peakBufferPts)
+        put("pullback_bars", p.pullbackBars)
+        put("reentry_at", p.reentryAt ?: JSONObject.NULL)
+        put("rejected_by_strict", p.rejectedByStrict)
+        put("analysis_only", p.analysisOnly)
+    }
+
+    private fun jsonObjToProjection(o: JSONObject?): BreakevenModeProjection? {
+        if (o == null) return null
+        val th = o.optJSONArray("targets_hit")
+        val hits = buildList {
+            if (th != null) {
+                for (j in 0 until th.length()) add(th.optInt(j))
+            }
+        }
+        return BreakevenModeProjection(
+            outcome = o.optString("outcome", "pending"),
+            entered = o.optBoolean("entered", false),
+            exitPrice = if (!o.has("exit_price") || o.isNull("exit_price")) null else o.optDouble("exit_price"),
+            exitTime = if (!o.has("exit_time") || o.isNull("exit_time")) null else o.optString("exit_time", null),
+            pointsPnl = o.optDouble("points_pnl", 0.0),
+            moneyPnl = o.optDouble("money_pnl", 0.0),
+            tp1Pnl = if (!o.has("tp1_pnl") || o.isNull("tp1_pnl")) null else o.optDouble("tp1_pnl"),
+            tp2Pnl = if (!o.has("tp2_pnl") || o.isNull("tp2_pnl")) null else o.optDouble("tp2_pnl"),
+            tp3Pnl = if (!o.has("tp3_pnl") || o.isNull("tp3_pnl")) null else o.optDouble("tp3_pnl"),
+            highestTpPnl = o.optDouble("highest_tp_pnl", 0.0),
+            slPnl = o.optDouble("sl_pnl", 0.0),
+            targetsHit = hits,
+            closedBySlAfterTp = o.optBoolean("closed_by_sl_after_tp", false),
+            breakevenCycles = o.optInt("breakeven_cycles", 0),
+            confidenceScore = if (!o.has("confidence_score") || o.isNull("confidence_score")) null else o.optInt("confidence_score"),
+            confidenceTier = if (!o.has("confidence_tier") || o.isNull("confidence_tier")) null else o.optString("confidence_tier").takeIf { it.isNotBlank() },
+            dwellBars = o.optInt("dwell_bars", 0),
+            peakBufferPts = o.optDouble("peak_buffer_pts", 0.0),
+            pullbackBars = o.optInt("pullback_bars", 0),
+            reentryAt = if (!o.has("reentry_at") || o.isNull("reentry_at")) null else o.optString("reentry_at", null),
+            rejectedByStrict = o.optBoolean("rejected_by_strict", false),
+            analysisOnly = o.optBoolean("analysis_only", false)
+        )
+    }
+
+    private fun jsonObjToLegResult(o: org.json.JSONObject, fallbackIdx: Int): LegResult {
+        val th = o.optJSONArray("targets_hit")
+        val targetsHit = buildList {
+            if (th != null) {
+                for (j in 0 until th.length()) add(th.optInt(j))
+            }
+        }
+        val legNum = o.optInt("leg", fallbackIdx)
+        val legType = o.optString("leg_type", if (legNum == 0) "avg" else "entry")
+        return LegResult(
+            leg = legNum,
+            entryPrice = o.optDouble("entry_price", 0.0),
+            entered = o.optBoolean("entered", false),
+            entryHitAt = if (o.isNull("entry_hit_at")) null else o.optString("entry_hit_at", null),
+            outcome = o.optString("outcome", "pending"),
+            exitPrice = if (o.isNull("exit_price")) null else o.optDouble("exit_price"),
+            exitTime = if (o.isNull("exit_time")) null else o.optString("exit_time", null),
+            pointsPnl = o.optDouble("points_pnl", 0.0),
+            targetsHit = targetsHit,
+            moneyPnl = o.optDouble("money_pnl", 0.0),
+            currency = o.optString("currency", "INR"),
+            positionLabel = if (o.has("position_label") && !o.isNull("position_label")) o.optString("position_label") else null,
+            closedBySlAfterTp = o.optBoolean("closed_by_sl_after_tp", false),
+            slHitAfterTpAt = if (!o.has("sl_hit_after_tp_at") || o.isNull("sl_hit_after_tp_at")) null else o.optString("sl_hit_after_tp_at", null),
+            tp1Pnl = if (!o.has("tp1_pnl") || o.isNull("tp1_pnl")) null else o.optDouble("tp1_pnl"),
+            tp2Pnl = if (!o.has("tp2_pnl") || o.isNull("tp2_pnl")) null else o.optDouble("tp2_pnl"),
+            tp3Pnl = if (!o.has("tp3_pnl") || o.isNull("tp3_pnl")) null else o.optDouble("tp3_pnl"),
+            highestTpPnl = o.optDouble("highest_tp_pnl", o.optDouble("money_pnl", 0.0)),
+            slPnl = o.optDouble("sl_pnl", 0.0),
+            legType = legType,
+            analysisOnly = o.optBoolean("analysis_only", false),
+            breakevenCycles = o.optInt("breakeven_cycles", 0),
+            breakevenConfidenceScore = if (!o.has("breakeven_confidence_score") || o.isNull("breakeven_confidence_score")) null else o.optInt("breakeven_confidence_score"),
+            breakevenConfidenceTier = if (!o.has("breakeven_confidence_tier") || o.isNull("breakeven_confidence_tier")) null else o.optString("breakeven_confidence_tier").takeIf { it.isNotBlank() },
+            breakevenDwellBars = o.optInt("breakeven_dwell_bars", 0),
+            breakevenPeakBufferPts = o.optDouble("breakeven_peak_buffer_pts", 0.0),
+            breakevenPullbackBars = o.optInt("breakeven_pullback_bars", 0),
+            breakevenArmedAt = if (!o.has("breakeven_armed_at") || o.isNull("breakeven_armed_at")) null else o.optString("breakeven_armed_at", null),
+            breakevenExitAt = if (!o.has("breakeven_exit_at") || o.isNull("breakeven_exit_at")) null else o.optString("breakeven_exit_at", null),
+            reentryAt = if (!o.has("reentry_at") || o.isNull("reentry_at")) null else o.optString("reentry_at", null),
+            beSim = jsonObjToProjection(o.optJSONObject("be_sim")),
+            beStrictSim = jsonObjToProjection(o.optJSONObject("be_strict_sim"))
+        )
     }
 
     fun jsonToLegs(raw: String?): List<LegResult> {
@@ -195,39 +319,27 @@ object JsonUtils {
             buildList {
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
-                    val th = o.optJSONArray("targets_hit")
-                    val targetsHit = buildList {
-                        if (th != null) {
-                            for (j in 0 until th.length()) add(th.optInt(j))
-                        }
-                    }
-                    add(
-                        LegResult(
-                            leg = o.optInt("leg", i + 1),
-                            entryPrice = o.optDouble("entry_price", 0.0),
-                            entered = o.optBoolean("entered", false),
-                            entryHitAt = if (o.isNull("entry_hit_at")) null else o.optString("entry_hit_at", null),
-                            outcome = o.optString("outcome", "pending"),
-                            exitPrice = if (o.isNull("exit_price")) null else o.optDouble("exit_price"),
-                            exitTime = if (o.isNull("exit_time")) null else o.optString("exit_time", null),
-                            pointsPnl = o.optDouble("points_pnl", 0.0),
-                            targetsHit = targetsHit,
-                            moneyPnl = o.optDouble("money_pnl", 0.0),
-                            currency = o.optString("currency", "INR"),
-                            positionLabel = if (o.has("position_label") && !o.isNull("position_label")) o.optString("position_label") else null,
-                            closedBySlAfterTp = o.optBoolean("closed_by_sl_after_tp", false),
-                            slHitAfterTpAt = if (!o.has("sl_hit_after_tp_at") || o.isNull("sl_hit_after_tp_at")) null else o.optString("sl_hit_after_tp_at", null),
-                            tp1Pnl = if (!o.has("tp1_pnl") || o.isNull("tp1_pnl")) null else o.optDouble("tp1_pnl"),
-                            tp2Pnl = if (!o.has("tp2_pnl") || o.isNull("tp2_pnl")) null else o.optDouble("tp2_pnl"),
-                            tp3Pnl = if (!o.has("tp3_pnl") || o.isNull("tp3_pnl")) null else o.optDouble("tp3_pnl"),
-                            highestTpPnl = o.optDouble("highest_tp_pnl", o.optDouble("money_pnl", 0.0)),
-                            slPnl = o.optDouble("sl_pnl", 0.0)
-                        )
-                    )
+                    val parsed = jsonObjToLegResult(o, i + 1)
+                    if (parsed.legType != "avg" && parsed.leg > 0) add(parsed)
                 }
             }
         } catch (_: Exception) {
             emptyList()
+        }
+    }
+
+    fun jsonToAverageLeg(raw: String?): LegResult? {
+        if (raw.isNullOrBlank()) return null
+        return try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val parsed = jsonObjToLegResult(o, i + 1)
+                if (parsed.legType == "avg" || parsed.leg == 0) return parsed
+            }
+            null
+        } catch (_: Exception) {
+            null
         }
     }
 

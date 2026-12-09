@@ -91,21 +91,50 @@ object SignalParser {
         val cleaned = stripLeverageNoise(raw)
 
         var symbol: String? = null
-        val mPair = Regex("#?\\$?([A-Z0-9]{2,15})\\s*[/_\\-]\\s*(USDT|USDC|BUSD|USD)\\b", RegexOption.IGNORE_CASE).find(cleaned)
-        if (mPair != null) {
-            val quoteRaw = mPair.groupValues[2].uppercase(Locale.US)
-            val quoteNorm = if (quoteRaw == "USD") "USDT" else quoteRaw
-            symbol = "${mPair.groupValues[1].uppercase(Locale.US)}$quoteNorm"
+        if (Regex("(?:#|\\$|\\b)XAU\\s*[/_\\-]?\\s*USD\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleaned)) {
+            symbol = "XAU/USD"
         }
         if (symbol == null) {
-            val mHash = Regex("#([A-Z0-9]{2,15})(?=[.\\s,:;\\-]|$)", RegexOption.IGNORE_CASE).find(cleaned)
-            if (mHash != null) {
-                val base = mHash.groupValues[1].uppercase(Locale.US)
-                symbol = if (base.endsWith("USDT") || base.endsWith("USDC") || base.endsWith("BUSD")) base else "${base}USDT"
+            val mFxAlias = Regex(
+                "(?:#|\\$|\\b)(US\\s+OIL|USOIL|UKOIL|XTIUSD|WTIUSD|WTI|NAS100|US100|USTEC|NASDAQ100|US30|DJ30|DOW30)\\b",
+                RegexOption.IGNORE_CASE
+            ).find(cleaned)
+            if (mFxAlias != null) {
+                val compact = mFxAlias.groupValues[1].uppercase(Locale.US).replace(Regex("\\s+"), " ")
+                symbol = ParserConstants.FOREX_SYMBOL_ALIASES[compact] ?: compact
             }
         }
         if (symbol == null) {
-            val mUsdt = Regex("\\b([A-Z0-9]{2,15}(?:USDT|USDC|BUSD))\\b", RegexOption.IGNORE_CASE).find(cleaned)
+            val mPair = Regex("#?\\$?([A-Z0-9]{2,15})\\s*[/_\\-]\\s*(USDT|USDC|BUSD|USD)\\b", RegexOption.IGNORE_CASE).find(cleaned)
+            if (mPair != null) {
+                val quoteRaw = mPair.groupValues[2].uppercase(Locale.US)
+                val quoteNorm = if (quoteRaw == "USD") "USDT" else quoteRaw
+                symbol = "${mPair.groupValues[1].uppercase(Locale.US)}$quoteNorm"
+            }
+        }
+        if (symbol == null) {
+            val mHash = Regex("#([A-Z0-9]{2,15})(?=[.\\s,:;\\-]|$)", RegexOption.IGNORE_CASE)
+                .findAll(cleaned)
+                .firstOrNull { m ->
+                    val b = m.groupValues[1].uppercase(Locale.US)
+                    b.any { it.isLetter() } &&
+                        !ParserConstants.NOISE_WORDS.matches(b) &&
+                        !ParserConstants.TEASER_STOPWORDS.matches(b)
+                }
+            if (mHash != null) {
+                val base = mHash.groupValues[1].uppercase(Locale.US)
+                symbol = when {
+                    base.endsWith("USDT") || base.endsWith("USDC") || base.endsWith("BUSD") -> base
+                    base.endsWith("USD") && base.length > 4 -> base
+                    else -> "${base}USDT"
+                }
+            }
+        }
+        if (symbol == null) {
+            val mUsdt = Regex(
+                "\\b([A-Z0-9]{2,15}(?:USDT|USDC|BUSD)|(?:BTC|ETH|SOL|BNB|XRP|DOGE|ADA|AVAX|LINK|DOT|LTC|BCH)USD)\\b",
+                RegexOption.IGNORE_CASE
+            ).find(cleaned)
             if (mUsdt != null) symbol = mUsdt.groupValues[1].uppercase(Locale.US)
         }
 
@@ -183,13 +212,29 @@ object SignalParser {
         }
 
         if (entryPrice == null && entryMode != "market_now") {
-            val mDirPrice = Regex("\\b(?:buy|sell|long|short)[ \\t]*[:\\-=]{1,2}[ \\t]*([^\\n]+)", RegexOption.IGNORE_CASE).find(working)
+            val mDirPrice = Regex(
+                "\\b(?:buy|sell|long|short)(?:[ \\t]+(?:now|limit|stop))?[ \\t]*[:\\-=]{1,2}[ \\t]*([^\\n]+)",
+                RegexOption.IGNORE_CASE
+            ).find(working)
             if (mDirPrice != null) {
                 val nums = extractCleanNumbers(mDirPrice.groupValues[1])
                 if (nums.isNotEmpty()) {
                     entryPrice = nums[0]
                     additionalEntries = nums.drop(1)
                     working = HybridOptionsParser.maskSpan(working, mDirPrice.range.first, mDirPrice.range.last + 1)
+                }
+            } else {
+                val mDirSpacePrice = Regex(
+                    "\\b(?:buy|sell|long|short)(?:[ \\t]+(?:now|limit|stop))?[ \\t]+([0-9,]+(?:\\.[0-9]+)?(?:[ \\t]*(?:-|/|to|or)[ \\t]*[0-9,]+(?:\\.[0-9]+)?)?)",
+                    RegexOption.IGNORE_CASE
+                ).find(working)
+                if (mDirSpacePrice != null) {
+                    val nums = extractCleanNumbers(mDirSpacePrice.groupValues[1])
+                    if (nums.isNotEmpty()) {
+                        entryPrice = nums[0]
+                        additionalEntries = nums.drop(1)
+                        working = HybridOptionsParser.maskSpan(working, mDirSpacePrice.range.first, mDirSpacePrice.range.last + 1)
+                    }
                 }
             }
         }
@@ -432,6 +477,9 @@ object SignalParser {
         } else if (upperToken.endsWith("BUSD") && upperToken.length > 5) {
             basePart = upperToken.removeSuffix("BUSD")
             normalizedSymbol = upperToken
+        } else if (upperToken.endsWith("USD") && upperToken.length > 4) {
+            basePart = upperToken.removeSuffix("USD")
+            normalizedSymbol = upperToken
         } else {
             basePart = upperToken
             normalizedSymbol = "${upperToken}USDT"
@@ -595,14 +643,25 @@ object SignalParser {
 
         // 1. Symbol extraction
         var symbol: String? = null
-        val mSlash = Regex("\\b([A-Z]{3})\\s*/\\s*([A-Z]{3})\\b", RegexOption.IGNORE_CASE).find(cleaned)
+        val mSlash = Regex("(?:#|\\$|\\b)([A-Z]{3})\\s*/\\s*([A-Z]{3})\\b", RegexOption.IGNORE_CASE).find(cleaned)
         if (mSlash != null) {
             val pair = "${mSlash.groupValues[1].uppercase(Locale.US)}${mSlash.groupValues[2].uppercase(Locale.US)}"
             symbol = ParserConstants.FOREX_SYMBOL_ALIASES[pair] ?: pair
         }
         if (symbol == null) {
-            for (tokMatch in Regex("\\b[A-Z0-9]{3,6}\\b").findAll(cleaned.uppercase(Locale.US))) {
-                val tok = tokMatch.value
+            val mSpaceAlias = Regex(
+                "(?:#|\\$|\\b)(US\\s+OIL|CRUDE\\s+OIL|XAU\\s+USD|XAG\\s+USD|DOW\\s+30)\\b",
+                RegexOption.IGNORE_CASE
+            ).find(cleaned)
+            if (mSpaceAlias != null) {
+                val compact = mSpaceAlias.groupValues[1].uppercase(Locale.US).replace(Regex("\\s+"), " ")
+                val noSpace = compact.replace(" ", "")
+                symbol = ParserConstants.FOREX_SYMBOL_ALIASES[compact] ?: ParserConstants.FOREX_SYMBOL_ALIASES[noSpace]
+            }
+        }
+        if (symbol == null) {
+            for (tokMatch in Regex("(?:#|\\$|\\b)([A-Z0-9]{3,12})\\b").findAll(cleaned.uppercase(Locale.US))) {
+                val tok = tokMatch.groupValues[1]
                 val alias = ParserConstants.FOREX_SYMBOL_ALIASES[tok]
                 if (alias != null) {
                     symbol = alias
@@ -803,9 +862,9 @@ object SignalParser {
         category: String = "MCX",
         slRules: Map<String, DefaultSlCategoryRule>? = null
     ): ParsedSignal {
-        val commPattern = ParserConstants.MCX_COMMODITY_ALIASES.keys.sortedByDescending { it.length }.joinToString("|")
+        val commPattern = ParserConstants.mcxCommodityPattern()
         val mComm = Regex("\\b($commPattern)\\b", RegexOption.IGNORE_CASE).find(block)
-        val symbol = mComm?.let { ParserConstants.MCX_COMMODITY_ALIASES[it.groupValues[1].uppercase(Locale.US)] }
+        val symbol = mComm?.let { ParserConstants.normalizeMcxAlias(it.groupValues[1]) }
 
         val direction: String? = when {
             Regex("\\b(?:SELL|SHORT)\\b", RegexOption.IGNORE_CASE).containsMatchIn(block) -> "SELL"
@@ -813,22 +872,29 @@ object SignalParser {
             else -> null
         }
 
+        val entryWorking = HybridOptionsParser.maskNoiseTokens(block)
         var entryPrice: Double? = null
         var additionalEntries: List<Double> = emptyList()
         var entryMode = "limit"
 
-        val mHdr = Regex("\\b(?:buy|sell|long|short)\\s+(?:mcx\\s+)?(?:$commPattern)[ \\t]*[:\\-]?[ \\t]*([^\\n]+)", RegexOption.IGNORE_CASE).find(block)
-        if (mHdr != null) {
-            val nums = extractCleanNumbers(mHdr.groupValues[1])
+        val mEnt = Regex(
+            "\\b(?:entry(?:\\s*(?:price|zone|area|level|range))?|entries|level|zone|range|at|cmp|near)[ \\t]*[:\\-=]{0,2}[ \\t]*([^\\n]+)",
+            RegexOption.IGNORE_CASE
+        ).find(entryWorking)
+        if (mEnt != null) {
+            val nums = extractCleanNumbers(mEnt.groupValues[1])
             if (nums.isNotEmpty()) {
                 entryPrice = nums[0]
                 additionalEntries = nums.drop(1)
             }
         }
         if (entryPrice == null) {
-            val mEnt = Regex("\\b(?:entry|at|cmp|near)[ \\t]*[:\\-]?[ \\t]*([^\\n]+)", RegexOption.IGNORE_CASE).find(block)
-            if (mEnt != null) {
-                val nums = extractCleanNumbers(mEnt.groupValues[1])
+            val mDirLevel = Regex(
+                "\\b(?:(?:buy|sell|long|short)[ \\t]+(?:level|zone|range|price|area|above|below|near|at|around)|(?:buy|sell|long|short)[ \\t]*:)[ \\t]*[:\\-=]?[ \\t]*([^\\n]+)",
+                RegexOption.IGNORE_CASE
+            ).find(entryWorking)
+            if (mDirLevel != null) {
+                val nums = extractCleanNumbers(mDirLevel.groupValues[1])
                 if (nums.isNotEmpty()) {
                     entryPrice = nums[0]
                     additionalEntries = nums.drop(1)
@@ -836,12 +902,12 @@ object SignalParser {
             }
         }
         if (entryPrice == null) {
-            val mDirLevel = Regex(
-                "\\b(?:(?:buy|sell|long|short)[ \\t]+(?:level|zone|range|price|area|above|below|near|at|around)|(?:buy|sell|long|short)[ \\t]*:)[ \\t]*[:\\-=]?[ \\t]*([^\\n]+)",
+            val mHdr = Regex(
+                "\\b(?:buy|sell|long|short)\\s+(?:mcx\\s+)?(?:$commPattern)(?:\\s+(?:futures?|fut))?[ \\t]*[:\\-@]?[ \\t]*([^\\n]+)",
                 RegexOption.IGNORE_CASE
-            ).find(block)
-            if (mDirLevel != null) {
-                val nums = extractCleanNumbers(mDirLevel.groupValues[1])
+            ).find(entryWorking)
+            if (mHdr != null) {
+                val nums = extractCleanNumbers(mHdr.groupValues[1])
                 if (nums.isNotEmpty()) {
                     entryPrice = nums[0]
                     additionalEntries = nums.drop(1)
@@ -853,18 +919,21 @@ object SignalParser {
             entryMode = "market_now"
         }
 
-        // Extract optional MCX contract month hint (e.g. "GOLD (FEBRUARY)", "SILVER (MARCH)", "GOLD DECEMBER FUT")
+        val cleanBlock = HybridOptionsParser.maskSignalDateLines(block)
+        // Extract explicit `EXPIRY:` label first (e.g. "EXPIRY: DECEMBER 2026", "EXPIRY: JANUARY 2027"),
+        // falling back to inline MCX contract month hints (e.g. "GOLD (FEBRUARY)", "(18 DEC)", "GOLD DECEMBER FUT").
+        val explicitExpiry = HybridOptionsParser.extractLabeledExpiryHint(cleanBlock)
         val mExpiryParen = Regex(
             "\\(\\s*(\\d{1,2}\\s*)?(${ParserConstants.MONTHS_PATTERN})(?:\\s*20\\d{2})?\\s*\\)",
             RegexOption.IGNORE_CASE
-        ).find(block)
-        val mExpiryInline = if (mExpiryParen == null && mComm != null) {
+        ).find(cleanBlock)
+        val mExpiryInline = if (explicitExpiry == null && mExpiryParen == null && mComm != null) {
             Regex(
                 "\\b(?:$commPattern)\\s+(?:\\d{1,2}\\s*)?(${ParserConstants.MONTHS_PATTERN})(?:\\s*(?:20\\d{2}|FUT(?:URES?)?))?\\b",
                 RegexOption.IGNORE_CASE
-            ).find(block)
+            ).find(cleanBlock)
         } else null
-        val expiryDate = (mExpiryParen?.groupValues?.get(2) ?: mExpiryInline?.groupValues?.get(1))
+        val expiryDate = explicitExpiry ?: (mExpiryParen?.groupValues?.get(2) ?: mExpiryInline?.groupValues?.get(1))
             ?.trim()
             ?.uppercase(Locale.US)
             ?.take(3)
@@ -877,7 +946,7 @@ object SignalParser {
 
         val targetsMutable = mutableListOf<Double>()
         val tpRe = Regex(
-            "^[^\\nA-Za-z0-9]{0,8}(?:targets?|tgt|tps?)\\s*(?:\\d+(?:st|nd|rd|th)?)?\\s*[:\\-=]?\\s*([^\\n]+)$",
+            "^[^\\nA-Za-z0-9]{0,8}(?:targets?|tgt|tps?)\\s*(?:\\d{1,2}(?:st|nd|rd|th)|\\d{1,2}(?=\\s*[:\\-=]))?\\s*[:\\-=]?\\s*([^\\n]+)$",
             setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE)
         )
         for (mTp in tpRe.findAll(block)) {
@@ -952,7 +1021,7 @@ object SignalParser {
         if (Regex("\\b(?:CE|PE|CALL|PUT)\\b", RegexOption.IGNORE_CASE).containsMatchIn(raw)) {
             return listOf(HybridOptionsParser.parseV34Hybrid(message, category = category, slRules = slRules))
         }
-        val commPattern = ParserConstants.MCX_COMMODITY_ALIASES.keys.sortedByDescending { it.length }.joinToString("|")
+        val commPattern = ParserConstants.mcxCommodityPattern()
         val headerRe = Regex(
             "^[ \\t]*(?:buy|sell|long|short)\\s+(?:mcx\\s+)?(?:$commPattern)\\b",
             setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE)

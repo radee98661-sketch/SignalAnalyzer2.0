@@ -15,17 +15,25 @@ import com.example.data.local.VerificationRunEntity
 import com.example.data.provider.FyersResolutionResult
 import com.example.data.provider.FyersSymbolMapper
 import com.example.data.provider.MarketDataProviders
+import com.example.data.provider.OkHttpMarketDataProviders
 import com.example.data.provider.ProviderError
 import com.example.data.provider.ProviderErrorClassifier
 import com.example.domain.model.AppEvent
+import com.example.domain.model.BatchProgressState
+import com.example.domain.model.BreakevenModeProjection
 import com.example.domain.model.Candle
 import com.example.domain.model.DefaultSlCategoryRule
+import com.example.domain.model.InstrumentProfile
 import com.example.domain.model.LegResult
 import com.example.domain.model.NearEntryInfo
 import com.example.domain.model.ParsedSignal
 import com.example.domain.model.TargetLevelPnl
 import com.example.domain.model.VerificationTimeline
 import com.example.domain.parser.DefaultRulesEngine
+import com.example.domain.parser.HybridOptionsParser
+import com.example.domain.parser.SignalParser
+import com.example.domain.verification.OptionsContractHelper
+import com.example.domain.verification.PriceScaleNormalizer
 import com.example.domain.verification.SignalLifecyclePolicy
 import com.example.domain.verification.VerifiableSignal
 import com.example.domain.verification.VerificationEngine
@@ -52,6 +60,8 @@ import java.time.temporal.ChronoField
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
+
+import com.example.domain.verification.BreakevenConfig
 
 data class ProcessSignalOutput(
     val signalId: Long,
@@ -168,6 +178,47 @@ class VerificationService(
     private fun isProviderConfiguredAndReady(provider: String): Boolean =
         isProviderConfigured(provider) && activeProviderCooldown(provider).first == null
 
+    suspend fun resolveBreakevenConfig(): BreakevenConfig {
+        val core = db.coreDao()
+        val enabled = core.getSetting("breakeven_enabled")?.trim()?.equals("true", ignoreCase = true) ?: false
+        if (!enabled) return BreakevenConfig(enabled = false)
+        val triggerMode = core.getSetting("breakeven_trigger_mode")?.trim()?.lowercase(Locale.US)?.ifBlank { "tp1_ratio" } ?: "tp1_ratio"
+        val rawVal = core.getSetting("breakeven_threshold_value")?.trim()?.toDoubleOrNull() ?: 50.0
+        val thresholdPct = if (triggerMode == "points") 50.0 else rawVal.coerceAtLeast(0.01)
+        val thresholdPoints = if (triggerMode == "points") rawVal.coerceAtLeast(0.0001) else 0.0
+        val strictManual = core.getSetting("breakeven_strict_manual")?.trim()?.equals("true", ignoreCase = true) ?: false
+        val minConf = core.getSetting("breakeven_min_confidence")?.trim()?.toIntOrNull()?.coerceIn(0, 100) ?: 60
+        return BreakevenConfig(
+            enabled = true,
+            triggerMode = triggerMode,
+            thresholdPct = thresholdPct,
+            thresholdPoints = thresholdPoints,
+            allowReentry = true,
+            maxCycles = 2,
+            strictManualBreakeven = strictManual,
+            minConfidenceScore = minConf
+        )
+    }
+
+    private suspend fun resolveBreakevenSimConfig(): BreakevenConfig {
+        val core = db.coreDao()
+        val triggerMode = core.getSetting("breakeven_trigger_mode")?.trim()?.lowercase(Locale.US)?.ifBlank { "tp1_ratio" } ?: "tp1_ratio"
+        val rawVal = core.getSetting("breakeven_threshold_value")?.trim()?.toDoubleOrNull() ?: 50.0
+        val thresholdPct = if (triggerMode == "points") 50.0 else rawVal.coerceAtLeast(0.01)
+        val thresholdPoints = if (triggerMode == "points") rawVal.coerceAtLeast(0.0001) else 0.0
+        val minConf = core.getSetting("breakeven_min_confidence")?.trim()?.toIntOrNull()?.coerceIn(0, 100) ?: 60
+        return BreakevenConfig(
+            enabled = true,
+            triggerMode = triggerMode,
+            thresholdPct = thresholdPct,
+            thresholdPoints = thresholdPoints,
+            allowReentry = true,
+            maxCycles = 2,
+            strictManualBreakeven = false,
+            minConfidenceScore = minConf
+        )
+    }
+
     private suspend fun resolveIndianProviderMode(): String {
         val core = db.coreDao()
         val indianMode = core.getSetting("indian_market_provider")?.trim()?.lowercase(Locale.US).orEmpty()
@@ -210,12 +261,12 @@ class VerificationService(
             }
         }
 
-        val category = (item.category ?: "").trim().lowercase(Locale.US)
+        val category = (item.category ?: "").trim().lowercase(Locale.US).replace('_', ' ')
         val strike = item.strikePrice
         val optType = (item.optionType ?: "").trim().uppercase(Locale.US)
         val isOption = strike != null && strike > 0.0 && optType in setOf("CE", "PE")
         val targetUnderlying = FyersSymbolMapper.normalizeUnderlying(symbol)
-        val prefix = if (targetUnderlying.length >= 5) targetUnderlying.take(5) else targetUnderlying
+        val sqlHint = if (targetUnderlying.length >= 5) targetUnderlying.take(5) else targetUnderlying
 
         val (angelExch, angelTypes) = segmentAndTypesFor(category, targetUnderlying, isOption)
         val fyersExchSeg = when (angelExch.firstOrNull()) {
@@ -223,25 +274,71 @@ class VerificationService(
             "MCX" -> "FYERS_MCX"
             else -> "FYERS_NSE"
         }
+        val fyersRawExch = when (angelExch.firstOrNull()) {
+            "BFO" -> "BSE"
+            "MCX" -> "MCX"
+            else -> "NSE"
+        }
         val allExchanges = (listOf(fyersExchSeg, "FYERS") + angelExch).distinct()
-        val allTypes = (angelTypes + listOf("OPTIDX", "OPTSTK", "OPTFUT", "FUTIDX", "FUTSTK", "FUTCOM")).distinct()
+        val allowedExchanges = (listOf(fyersExchSeg, fyersRawExch) + angelExch)
+            .map { it.uppercase(Locale.US) }
+            .toSet()
+        val queryTypes = angelTypes
 
         val rawCandidates = if (isOption && strike != null) {
-            marketDao.findOptionInstruments(allExchanges, allTypes, strike * 100.0, strike, "%$optType")
+            marketDao.findOptionInstruments(allExchanges, queryTypes, strike * 100.0, strike, "%$optType")
         } else {
-            marketDao.findFutureInstruments(allExchanges, allTypes, "%$prefix%")
+            marketDao.findFutureInstruments(allExchanges, queryTypes, "%$sqlHint%")
         }
         val filtered = rawCandidates.filter { r ->
-            val u = FyersSymbolMapper.normalizeUnderlying(rowUnderlying(r))
-            val tsym = Regex("[\\s\\-_]+").replace((r.tradingSymbol.ifBlank { r.symbol ?: "" }).uppercase(Locale.US), "")
-            u == targetUnderlying || u.startsWith(prefix) || targetUnderlying in tsym
+            FyersSymbolMapper.rowMatchesExactRootAndExchange(r, targetUnderlying, allowedExchanges)
         }
-        return FyersSymbolMapper.resolveFromSignal(item, filtered)
+        val res = FyersSymbolMapper.resolveFromSignal(item, filtered)
+        if (res is FyersResolutionResult.Unresolved && filtered.isEmpty() && rawCandidates.isNotEmpty()) {
+            val nearVariants = rawCandidates
+                .map { FyersSymbolMapper.extractRootFromTradingSymbol(it.tradingSymbol) }
+                .filter { it.isNotEmpty() && it != targetUnderlying && it.startsWith(sqlHint) }
+                .distinct()
+                .take(4)
+            if (nearVariants.isNotEmpty()) {
+                return res.copy(
+                    reason = "${res.reason} Similar variant symbols in master were not auto-selected: ${nearVariants.joinToString(", ")}."
+                )
+            }
+        }
+        return res
     }
 
     private fun fyersResultToWireSymbol(res: FyersResolutionResult): String = when (res) {
         is FyersResolutionResult.Resolved -> res.fyersSymbol
         is FyersResolutionResult.Unresolved -> "$FYERS_UNRESOLVED_PREFIX${res.reason}"
+    }
+
+    internal fun effectiveExpiryConstraint(item: SignalJoinedRow): Pair<LocalDate?, java.time.YearMonth?> {
+        val refDate = TimeUtils.notificationInstant(item.notificationTime, item.receivedAt)
+            .atOffset(istZone).toLocalDate()
+        val parsedResolved = item.resolvedExpiryDate?.takeIf { it.isNotBlank() }?.let {
+            OptionsContractHelper.parseExpiryHint(it, refDate)
+        }
+        if (parsedResolved != null) {
+            return if (parsedResolved.isMonthOnly) (null to parsedResolved.yearMonth) else (parsedResolved.date to null)
+        }
+        val parsedHint = item.expiryDate?.takeIf { it.isNotBlank() }?.let {
+            OptionsContractHelper.parseExpiryHint(it, refDate)
+        } ?: return (null to null)
+        return if (parsedHint.isMonthOnly) (null to parsedHint.yearMonth) else (parsedHint.date to null)
+    }
+
+    internal fun effectiveLockedExpiry(item: SignalJoinedRow): LocalDate? {
+        val (exactDate, monthHint) = effectiveExpiryConstraint(item)
+        if (exactDate != null) return exactDate
+        if (monthHint != null) {
+            val today = LocalDate.now(istZone)
+            if (monthHint.isBefore(java.time.YearMonth.from(today))) {
+                return monthHint.atEndOfMonth()
+            }
+        }
+        return null
     }
 
     suspend fun resolveSignalProvider(
@@ -250,11 +347,36 @@ class VerificationService(
     ): Pair<String, String> {
         val category = (item.category ?: "").trim().lowercase(Locale.US)
         val symbol = (item.symbol ?: "").trim().uppercase(Locale.US)
-        if (category == "crypto" || symbol.endsWith("USDT") || symbol.endsWith("USDC") || symbol.endsWith("BUSD")) {
-            return "binance" to symbol
+        if (symbol.isEmpty()) {
+            val defaultProvider = when (category) {
+                "crypto" -> "binance"
+                "forex", "fx" -> "twelve_data"
+                else -> if (resolveIndianProviderMode().startsWith("fyers")) "fyers" else "angel_one"
+            }
+            return defaultProvider to ""
         }
-        if (category == "forex" || category == "fx" || symbol in FOREX_ROUTED_SYMBOLS) {
-            return "twelve_data" to symbol
+        val compactSym = canonicalMarketSymbol(symbol)
+        if (compactSym == "BTCUSD") {
+            val btcusdPref = db.coreDao().getSetting("btcusd_provider")?.trim()?.lowercase(Locale.US)
+            val preferTwelveData = when (btcusdPref) {
+                "twelve_data" -> true
+                "binance" -> false
+                else -> (category == "forex" || category == "fx") && isProviderConfigured("twelve_data")
+            }
+            return if (preferTwelveData) {
+                "twelve_data" to "BTCUSD"
+            } else {
+                "binance" to "BTCUSDT"
+            }
+        }
+        if (compactSym in FOREX_ROUTED_SYMBOLS || symbol in FOREX_ROUTED_SYMBOLS) {
+            return "twelve_data" to compactSym
+        }
+        if (category == "crypto" || symbol.endsWith("USDT") || symbol.endsWith("USDC") || symbol.endsWith("BUSD")) {
+            return "binance" to OkHttpMarketDataProviders.normalizeBinanceSymbol(symbol)
+        }
+        if (category == "forex" || category == "fx") {
+            return "twelve_data" to compactSym
         }
 
         val marketDao = db.marketDao()
@@ -295,6 +417,26 @@ class VerificationService(
         val angelConfigured = isProviderConfigured("angel_one")
         val angelReady = isProviderConfiguredAndReady("angel_one")
 
+        val persistedContract = (item.resolvedContractSymbol ?: "").trim()
+        val persistedProv = (item.resolvedProvider ?: "").trim().lowercase(Locale.US)
+        val lockedExp = effectiveLockedExpiry(item)
+        val todayIst = LocalDate.now(istZone)
+        if (persistedContract.isNotBlank() &&
+            !persistedContract.startsWith(FYERS_UNRESOLVED_PREFIX) &&
+            ":" in persistedContract &&
+            persistedProv in setOf("angel_one", "fyers")
+        ) {
+            val isExpiredNow = lockedExp != null && lockedExp.isBefore(todayIst)
+            val modeAllowsPersisted = when (mode) {
+                "fyers", "fyers_only" -> persistedProv == "fyers"
+                "angel_one_only", "angel_one" -> persistedProv == "angel_one"
+                else -> true
+            }
+            if (isExpiredNow || modeAllowsPersisted) {
+                return persistedProv to persistedContract
+            }
+        }
+
         if (mode == "fyers" || mode == "fyers_only") {
             return "fyers" to fyersResultToWireSymbol(resolveFyersSymbolForSignal(item))
         }
@@ -334,20 +476,10 @@ class VerificationService(
         return "angel_one" to symbol
     }
 
-    private fun rowUnderlying(row: InstrumentEntity): String {
-        val rawName = try {
-            JSONObject(row.rawJson ?: "{}").optString("name", "").trim().uppercase(Locale.US)
-        } catch (_: Exception) {
-            ""
-        }
-        if (rawName.isNotEmpty()) return rawName
-        val tsym = (row.tradingSymbol.ifBlank { row.symbol ?: "" }).trim().uppercase(Locale.US)
-        val m = Regex("^([A-Z&\\-]+?)(?:\\d|$)").find(tsym)
-        return m?.groupValues?.get(1) ?: tsym
-    }
-
     private fun parseMasterExpiry(exp: String?): LocalDate? {
         if (exp.isNullOrBlank()) return null
+        val hint = OptionsContractHelper.parseExpiryHint(exp)
+        if (hint != null && !hint.isMonthOnly) return hint.date
         val clean = exp.trim().uppercase(Locale.US)
         val patterns = listOf("dMMMyyyy", "dMMMyy", "yyyy-MM-dd", "d-MMM-yyyy")
         for (p in patterns) {
@@ -422,41 +554,10 @@ class VerificationService(
     }
 
     private suspend fun extractSymbolCandidates(symbol: String, exchanges: List<String>, instTypes: List<String>): List<String> {
-        val clean = SYMBOL_ALIASES[symbol] ?: symbol
-        val rows = db.marketDao().getInstrumentsBySegmentsAndTypes(
-            exchanges.map { it.uppercase(Locale.US) },
-            instTypes.map { it.uppercase(Locale.US) }
-        )
-        val underlyings = rows.map { rowUnderlying(it) }.filter { it.isNotEmpty() }.toSortedSet()
-        if (clean in underlyings) return listOf(clean)
-
-        val matches = mutableListOf<String>()
-        val prefix = if (clean.length >= 6) clean.take(6) else clean
-        for (u in underlyings) {
-            if (u.startsWith(prefix) || clean in u || u in clean) matches += u
-        }
-        // Simple similarity fallback (Levenshtein ratio >= 0.72)
-        for (u in underlyings) {
-            if (u !in matches && similarityRatio(clean, u) >= 0.72) matches += u
-        }
-        return matches.ifEmpty { listOf(clean) }
-    }
-
-    private fun similarityRatio(a: String, b: String): Double {
-        if (a.isEmpty() && b.isEmpty()) return 1.0
-        val maxLen = maxOf(a.length, b.length)
-        val dp = IntArray(b.length + 1) { it }
-        for (i in 1..a.length) {
-            var prev = dp[0]
-            dp[0] = i
-            for (j in 1..b.length) {
-                val temp = dp[j]
-                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
-                dp[j] = minOf(dp[j] + 1, dp[j - 1] + 1, prev + cost)
-                prev = temp
-            }
-        }
-        return 1.0 - (dp[b.length].toDouble() / maxLen.toDouble())
+        val trimmedUpper = Regex("\\s+").replace(symbol.trim().uppercase(Locale.US), " ")
+        val aliased = SYMBOL_ALIASES[trimmedUpper] ?: trimmedUpper
+        val canonical = FyersSymbolMapper.normalizeUnderlying(aliased)
+        return listOf(canonical.ifBlank { trimmedUpper })
     }
 
     private suspend fun queryAngelCandidates(
@@ -470,16 +571,16 @@ class VerificationService(
         val market = db.marketDao()
         val exUpper = exchanges.map { it.uppercase(Locale.US) }
         val itUpper = instTypes.map { it.uppercase(Locale.US) }
+        val normTarget = FyersSymbolMapper.normalizeUnderlying(targetSymbol)
+        val sqlHint = if (normTarget.length >= 5) normTarget.take(5) else normTarget
         val rawList = if (isOption && strike != null) {
             market.findOptionInstruments(exUpper, itUpper, strike * 100.0, strike, "%$optType")
         } else {
-            market.findFutureInstruments(exUpper, itUpper, "%${targetSymbol.take(5)}%")
+            market.findFutureInstruments(exUpper, itUpper, "%$sqlHint%")
         }
-        val prefix = if (targetSymbol.length >= 6) targetSymbol.take(6) else targetSymbol
+        val exSet = exUpper.toSet()
         return rawList.filter { r ->
-            val u = rowUnderlying(r)
-            val tsym = Regex("[\\s\\-_]+").replace((r.tradingSymbol.ifBlank { r.symbol ?: "" }).uppercase(Locale.US), "")
-            u == targetSymbol || u.startsWith(prefix) || tsym.startsWith(prefix)
+            FyersSymbolMapper.rowMatchesExactRootAndExchange(r, normTarget, exSet)
         }
     }
 
@@ -572,7 +673,11 @@ class VerificationService(
         }
 
         val hintExpiry = Regex("[^A-Z0-9]").replace((item.expiryDate ?: "").uppercase(Locale.US), "")
-        val prefix = if (targetSymbol.length >= 6) targetSymbol.take(6) else targetSymbol
+        val (lockedExp, targetMonth) = effectiveExpiryConstraint(item)
+        val hasStrictExpiry = lockedExp != null || targetMonth != null || hintExpiry.any { it.isDigit() }
+        val normTarget = FyersSymbolMapper.normalizeUnderlying(targetSymbol)
+        val cleanTarget = Regex("[\\s\\-_]+").replace(normTarget, "")
+        val allowedExchanges = exchanges.map { it.uppercase(Locale.US) }.toSet()
 
         data class ScoredHit(
             val hintMatch: Boolean,
@@ -580,16 +685,20 @@ class VerificationService(
             val expDate: LocalDate,
             val exch: String,
             val tok: String,
-            val rawTsym: String
+            val rawTsym: String,
+            val lotSize: Double
         )
 
         val scored = mutableListOf<ScoredHit>()
         for (h in rawHits) {
             val exch = h.optString("exchange", exchanges.first()).trim().uppercase(Locale.US)
+            if (exch !in allowedExchanges) continue
             val rawTsym = h.optString("tradingsymbol", "").trim().uppercase(Locale.US)
             val tsym = Regex("[\\s\\-_]+").replace(rawTsym, "")
             val tok = h.optString("symboltoken", "").trim()
             if (tsym.isEmpty() || tok.isEmpty()) continue
+            val extractedRoot = FyersSymbolMapper.extractRootFromTradingSymbol(rawTsym).replace("-", "")
+            if (extractedRoot != normTarget.replace("-", "")) continue
 
             val expToken: String
             if (isOption) {
@@ -599,27 +708,36 @@ class VerificationService(
                     strikeNum.toString()
                 }
                 val m = Regex(
-                    "^(${Regex.escape(prefix)}[A-Z&]*?)(\\d{1,2}[A-Z]{3}(?:\\d{2}|\\d{4})?)(${Regex.escape(strikeStr)}(?:\\.0+)?)${Regex.escape(optType)}$"
+                    "^${Regex.escape(cleanTarget)}(\\d{1,2}[A-Z]{3}(?:\\d{2}|\\d{4})?)(${Regex.escape(strikeStr)}(?:\\.0+)?)${Regex.escape(optType)}$"
                 ).find(tsym) ?: continue
-                expToken = m.groupValues[2]
+                expToken = m.groupValues[1]
             } else {
-                val m = Regex("^(${Regex.escape(prefix)}[A-Z&]*?)(\\d{1,2}[A-Z]{3}(?:\\d{2}|\\d{4})?)FUT$").find(tsym)
+                val m = Regex("^${Regex.escape(cleanTarget)}(\\d{1,2}[A-Z]{3}(?:\\d{2}|\\d{4})?)FUT$").find(tsym)
                     ?: continue
-                expToken = m.groupValues[2]
+                expToken = m.groupValues[1]
             }
 
             val expDate = parseLiveExpiryToken(expToken, refDate)
-            val hintMatch = hintExpiry.isNotEmpty() && hintExpiry in expToken
-            scored += ScoredHit(hintMatch, !expDate.isBefore(refDate), expDate, exch, tok, rawTsym)
+            val hintMatch = when {
+                lockedExp != null -> expDate == lockedExp
+                targetMonth != null -> java.time.YearMonth.from(expDate) == targetMonth
+                else -> hintExpiry.isNotEmpty() && (hintExpiry in expToken || expToken in hintExpiry)
+            }
+            val rowLot = h.optString("lotsize", "").toDoubleOrNull()
+                ?: h.optString("lotSize", "").toDoubleOrNull()
+                ?: 0.0
+            scored += ScoredHit(hintMatch, !expDate.isBefore(refDate), expDate, exch, tok, rawTsym, rowLot)
         }
         if (scored.isEmpty()) return null
 
-        val active = scored.filter { it.isActive }
-        val pick = if (active.isNotEmpty()) {
-            val hinted = active.filter { it.hintMatch }
-            (hinted.ifEmpty { active }).minBy { it.expDate }
+        val pick = if (hasStrictExpiry) {
+            val strict = scored.filter { it.hintMatch }
+            if (strict.isEmpty()) return null
+            val strictActive = strict.filter { it.isActive }
+            if (strictActive.isNotEmpty()) strictActive.minBy { it.expDate } else strict.maxBy { it.expDate }
         } else {
-            scored.maxBy { it.expDate }
+            val active = scored.filter { it.isActive }
+            if (active.isNotEmpty()) active.minBy { it.expDate } else scored.maxBy { it.expDate }
         }
 
         val rawJson = JSONObject().apply {
@@ -627,6 +745,7 @@ class VerificationService(
             put("symbol", pick.rawTsym)
             put("token", pick.tok)
             put("exch_seg", pick.exch)
+            if (pick.lotSize > 0.0) put("lotsize", pick.lotSize)
         }.toString()
         db.marketDao().upsertInstrumentLiveSearch(
             symbol = pick.rawTsym,
@@ -636,11 +755,20 @@ class VerificationService(
             instType = instTypes.first(),
             expiry = pick.expDate.format(expiryFmtUpper).uppercase(Locale.US),
             strike = if (isOption) strikeNum * 100.0 else 0.0,
-            lotSize = 0.0,
+            lotSize = pick.lotSize,
             tickSize = 0.0,
             rawJson = rawJson,
             updatedAt = TimeUtils.utcNowIso()
         )
+        if (pick.lotSize > 0.0) {
+            db.marketDao().upsertInstrumentLotSize(
+                underlying = normTarget,
+                exchangeSegment = pick.exch,
+                lotSize = pick.lotSize,
+                source = "angel_one_live_search",
+                updatedAt = TimeUtils.utcNowIso()
+            )
+        }
         return "${pick.exch}:${pick.tok}"
     }
 
@@ -650,21 +778,32 @@ class VerificationService(
         val isOption = strike != null && strike > 0.0 && optType in setOf("CE", "PE")
 
         val (exchanges, instTypes) = segmentAndTypesFor(category, symbol, isOption)
-        val target = extractSymbolCandidates(symbol, exchanges, instTypes).first()
+        val exUpper = exchanges.map { it.uppercase(Locale.US) }.toSet()
+        val target = FyersSymbolMapper.normalizeUnderlying(extractSymbolCandidates(symbol, exchanges, instTypes).first())
         val prefix = if (target.length >= 5) target.take(5) else target
-        val rowsAll = db.marketDao().findFutureInstruments(exchanges, instTypes, "%$prefix%").filter { r ->
-            rowUnderlying(r) == target || r.tradingSymbol.uppercase(Locale.US).startsWith(prefix)
+        val rawSqlRows = db.marketDao().findFutureInstruments(exchanges, instTypes, "%$prefix%")
+        val rowsAll = rawSqlRows.filter { r ->
+            FyersSymbolMapper.rowMatchesExactRootAndExchange(r, target, exUpper)
         }
         if (rowsAll.isEmpty()) {
-            val crossHits = db.marketDao().findCrossSegmentInstruments("%$prefix%")
+            val variantHits = rawSqlRows
+                .map { it.tradingSymbol }
+                .distinct()
+                .take(4)
+            val crossHits = db.marketDao().findCrossSegmentInstruments("%$target%")
                 .map { "${it.exchangeSegment}:${it.tradingSymbol}" }
             val notes = mutableListOf<String>()
+            if (variantHits.isNotEmpty()) {
+                notes += "Nearby variants in ${exchanges.first()} not auto-selected: ${variantHits.joinToString(", ")}"
+            }
             if (crossHits.isNotEmpty()) notes += "Other segments have: ${crossHits.joinToString(", ")}"
-            else notes += "No '$prefix*' contracts exist in Angel One's master (likely not in F&O)"
+            if (variantHits.isEmpty() && crossHits.isEmpty()) {
+                notes += "No exact '$target' contracts exist in Angel One's master (${exchanges.first()} / ${instTypes.first()})"
+            }
             if (lastSearchScripSample.isNotEmpty()) notes += "searchScrip returned: ${lastSearchScripSample.joinToString(", ")}"
             if (lastMasterError != null) notes += "Master refresh error: $lastMasterError"
             val sDisp = strike?.let { DefaultRulesEngine.formatG(it) } ?: ""
-            return "Contract '$target $sDisp $optType' unavailable in ${exchanges.first()} (${instTypes.first()}). ${notes.joinToString("; ")}."
+            return "Exact contract '$target $sDisp $optType' unavailable in ${exchanges.first()} (${instTypes.first()}). ${notes.joinToString("; ")}."
         }
 
         if (isOption && strike != null) {
@@ -679,14 +818,22 @@ class VerificationService(
                 return "Strike ${DefaultRulesEngine.formatG(strike)} $optType not listed for $target. Nearest strikes in master: ${nearest.joinToString(", ") { DefaultRulesEngine.formatG(it) }}."
             }
         }
-        return "No matching $target contract found in Angel One ${exchanges.first()}."
+        return "No matching exact $target contract found in Angel One ${exchanges.first()}."
     }
 
-    private fun segmentAndTypesFor(category: String, symbol: String, isOption: Boolean): Pair<List<String>, List<String>> = when {
-        symbol in INDEX_BFO -> listOf("BFO") to listOf(if (isOption) "OPTIDX" else "FUTIDX")
-        category == "mcx" || symbol in MCX_SYMBOLS -> listOf("MCX") to listOf(if (isOption) "OPTFUT" else "FUTCOM")
-        symbol in INDEX_NFO -> listOf("NFO") to listOf(if (isOption) "OPTIDX" else "FUTIDX")
-        else -> listOf("NFO") to listOf(if (isOption) "OPTSTK" else "FUTSTK")
+    private fun segmentAndTypesFor(category: String, symbol: String, isOption: Boolean): Pair<List<String>, List<String>> {
+        val normSym = FyersSymbolMapper.normalizeUnderlying(symbol)
+        val cat = category.trim().lowercase(Locale.US).replace('_', ' ')
+        return when {
+            normSym in MCX_SYMBOLS || cat == "mcx" ->
+                listOf("MCX") to listOf(if (isOption) "OPTFUT" else "FUTCOM")
+            normSym in INDEX_BFO ->
+                listOf("BFO") to listOf(if (isOption) "OPTIDX" else "FUTIDX")
+            normSym in INDEX_NFO ->
+                listOf("NFO") to listOf(if (isOption) "OPTIDX" else "FUTIDX")
+            else ->
+                listOf("NFO") to listOf(if (isOption) "OPTSTK" else "FUTSTK")
+        }
     }
 
     private suspend fun autoResolveAngelInstrument(
@@ -730,23 +877,34 @@ class VerificationService(
         if (candidates.isEmpty()) return null
 
         val hintExpiry = Regex("[^A-Z0-9]").replace((item.expiryDate ?: "").uppercase(Locale.US), "")
+        val (lockedExp, targetMonth) = effectiveExpiryConstraint(item)
+        val hasStrictExpiry = lockedExp != null || targetMonth != null || hintExpiry.any { it.isDigit() }
         data class ScoredRow(val hintMatch: Boolean, val isActive: Boolean, val expDate: LocalDate, val row: InstrumentEntity)
 
         val scored = candidates.mapNotNull { r ->
             val expStr = (r.expiry ?: "").trim().uppercase(Locale.US)
+            val expClean = Regex("[^A-Z0-9]").replace(expStr, "")
             val expDate = parseMasterExpiry(expStr) ?: return@mapNotNull null
-            ScoredRow(hintExpiry.isNotEmpty() && hintExpiry in expStr, !expDate.isBefore(refDate), expDate, r)
+            val hintMatch = when {
+                lockedExp != null -> expDate == lockedExp
+                targetMonth != null -> java.time.YearMonth.from(expDate) == targetMonth
+                else -> hintExpiry.isNotEmpty() && (hintExpiry in expClean || expClean in hintExpiry)
+            }
+            ScoredRow(hintMatch, !expDate.isBefore(refDate), expDate, r)
         }
         if (scored.isEmpty()) {
+            if (hasStrictExpiry) return null
             val pick = candidates.first()
             return "${pick.exchangeSegment}:${pick.instrumentToken}"
         }
-        val active = scored.filter { it.isActive }
-        val best = if (active.isNotEmpty()) {
-            val hinted = active.filter { it.hintMatch }
-            (hinted.ifEmpty { active }).minBy { it.expDate }.row
+        val best = if (hasStrictExpiry) {
+            val strict = scored.filter { it.hintMatch }
+            if (strict.isEmpty()) return null
+            val strictActive = strict.filter { it.isActive }
+            if (strictActive.isNotEmpty()) strictActive.minBy { it.expDate }.row else strict.maxBy { it.expDate }.row
         } else {
-            scored.maxBy { it.expDate }.row
+            val active = scored.filter { it.isActive }
+            if (active.isNotEmpty()) active.minBy { it.expDate }.row else scored.maxBy { it.expDate }.row
         }
         return "${best.exchangeSegment}:${best.instrumentToken}"
     }
@@ -1227,17 +1385,10 @@ class VerificationService(
                     }
                 }
                 "twelve_data" -> {
-                    val tdSym = if (Regex("^[A-Z]{6}$").matches(cacheSym)) {
-                        "${cacheSym.substring(0, 3)}/${cacheSym.substring(3)}"
-                    } else cacheSym
-                    val windows = sliceTimeWindow(fetchStart, fetchEnd, Duration.ofMinutes(TWELVE_DATA_CHUNK_MINUTES))
-                    val collected = mutableListOf<Candle>()
-                    for ((idx, w) in windows.withIndex()) {
-                        val (fetched, _, _) = fetchTwelveDataWithFailover(tdSym, "1min", w.first, w.second, configMap)
-                        collected += fetched.map { it.copy(symbol = cacheSym) }
-                        if (idx + 1 < windows.size) delay(120)
+                    if (cacheSym.isBlank()) {
+                        throw ProviderError("Twelve Data cannot fetch candles: missing symbol.", null, "provider_error")
                     }
-                    collected
+                    fetchTwelveDataRangeWithFuturesFallback(cacheSym, fetchStart, fetchEnd, configMap)
                 }
                 "fyers" -> {
                     if (resolvedSym.startsWith(FYERS_UNRESOLVED_PREFIX) || ":" !in resolvedSym) {
@@ -1367,18 +1518,37 @@ class VerificationService(
             "twelve_data" -> {
                 val zdt = dt.atZone(ZoneOffset.UTC)
                 val dow = zdt.dayOfWeek
-                dow != DayOfWeek.SATURDAY && dow != DayOfWeek.SUNDAY
+                val hour = zdt.hour
+                when (dow) {
+                    DayOfWeek.SATURDAY -> false
+                    // Forex & Spot Metals (e.g. XAU/USD) open Sunday ~22:00 UTC (03:30 IST Monday)
+                    // and trade continuously until Friday ~22:00 UTC.
+                    DayOfWeek.SUNDAY -> hour >= 22
+                    DayOfWeek.FRIDAY -> hour < 22
+                    else -> true
+                }
             }
             else -> true
         }
     }
 
+    private fun spansTwelveDataWeekendClose(start: Instant, end: Instant): Boolean {
+        val sDate = start.atZone(ZoneOffset.UTC).toLocalDate()
+        val eDate = end.atZone(ZoneOffset.UTC).toLocalDate()
+        var cursor = sDate
+        while (!cursor.isAfter(eDate)) {
+            if (cursor.dayOfWeek == DayOfWeek.SATURDAY) return true
+            cursor = cursor.plusDays(1)
+        }
+        return false
+    }
+
     private fun isSameSessionInteriorGap(provider: String, start: Instant, end: Instant, exchange: String = ""): Boolean {
         val gapMins = Duration.between(start, end).toMinutes()
-        // Ignore overnight/holiday/weekend spans (> 4 hours) for session-based exchanges
-        if (gapMins <= 2 || gapMins > 240) return false
+        if (gapMins <= 2) return false
         return when (provider) {
             "angel_one", "fyers" -> {
+                if (gapMins > 240) return false
                 val sIst = start.atZone(istZone)
                 val eIst = end.atZone(istZone)
                 sIst.toLocalDate() == eIst.toLocalDate() &&
@@ -1386,13 +1556,14 @@ class VerificationService(
                     isWithinTradingSession(provider, end, exchange)
             }
             "twelve_data" -> {
-                val sUtc = start.atZone(ZoneOffset.UTC)
-                val eUtc = end.atZone(ZoneOffset.UTC)
-                sUtc.toLocalDate() == eUtc.toLocalDate() &&
+                // Twelve Data Forex/Spot Metals trade 24x5 across 00:00 UTC midnight;
+                // only skip weekend closures (Friday night -> Sunday night UTC).
+                if (gapMins > TWELVE_DATA_CHUNK_MINUTES) return false
+                !spansTwelveDataWeekendClose(start, end) &&
                     isWithinTradingSession(provider, start, exchange) &&
                     isWithinTradingSession(provider, end, exchange)
             }
-            else -> true
+            else -> gapMins <= 240
         }
     }
 
@@ -1424,6 +1595,7 @@ class VerificationService(
             "twelve_data" -> {
                 val nowUtc = now.atZone(ZoneOffset.UTC)
                 val dow = nowUtc.dayOfWeek
+                if (dow == DayOfWeek.SUNDAY && nowUtc.hour >= 22) return false
                 if (dow != DayOfWeek.SATURDAY && dow != DayOfWeek.SUNDAY) return false
                 val friday = if (dow == DayOfWeek.SATURDAY) nowUtc.toLocalDate().minusDays(1) else nowUtc.toLocalDate().minusDays(2)
                 val fridayClose = friday.atTime(20, 55).atZone(ZoneOffset.UTC).toInstant()
@@ -1433,13 +1605,127 @@ class VerificationService(
         }
     }
 
+    internal suspend fun fetchTwelveDataRangeWithFuturesFallback(
+        rawSym: String,
+        fetchStart: Instant,
+        fetchEnd: Instant,
+        configMap: Map<String, Any?>
+    ): List<Candle> {
+        val cacheSym = normalizeCacheSymbol("twelve_data", rawSym)
+        if (cacheSym.isBlank()) {
+            throw ProviderError("Twelve Data cannot fetch candles: missing symbol.", null, "provider_error")
+        }
+        val tdCandidates = OkHttpMarketDataProviders.twelveDataCandidateSymbols(cacheSym)
+        val futuresFallback = OkHttpMarketDataProviders.twelveDataFuturesFallbackSymbol(cacheSym)
+        val windows = sliceTimeWindow(fetchStart, fetchEnd, Duration.ofMinutes(TWELVE_DATA_CHUNK_MINUTES))
+
+        var lastErr: ProviderError? = null
+        for ((candIdx, tdSym) in tdCandidates.withIndex()) {
+            val collected = mutableListOf<Candle>()
+            var candErr: ProviderError? = null
+            try {
+                for ((idx, w) in windows.withIndex()) {
+                    val (fetched, _, _) = fetchTwelveDataWithFailover(tdSym, "1min", w.first, w.second, configMap)
+                    collected += fetched.map { it.copy(symbol = cacheSym) }
+                    if (idx + 1 < windows.size) delay(120)
+                }
+            } catch (e: ProviderError) {
+                candErr = e
+            } catch (e: Exception) {
+                val cat = ProviderErrorClassifier.classify(null, e.message, e is java.io.IOException)
+                candErr = ProviderError(e.message ?: "Twelve Data fetch failed", null, cat)
+            }
+            if (candErr == null && collected.isNotEmpty()) {
+                return collected
+            }
+            if (candErr != null) {
+                lastErr = candErr
+                val tryNextAlias = candIdx + 1 < tdCandidates.size &&
+                    (candErr.category == "invalid_symbol" || candErr.httpCode == 404)
+                if (tryNextAlias) continue
+                break
+            }
+            // Returned 0 candles with HTTP 200: try next TD alias if available
+            if (candIdx + 1 < tdCandidates.size) continue
+        }
+
+        if (futuresFallback != null) {
+            try {
+                val yfCandles = providers.fetchYahooFinanceCandles(futuresFallback, "1m", fetchStart, fetchEnd)
+                if (yfCandles.isNotEmpty()) {
+                    val reasonCat = lastErr?.category ?: "empty_candles"
+                    val reasonMsg = lastErr?.message ?: "Twelve Data returned 0 candles for ${tdCandidates.firstOrNull() ?: cacheSym}"
+                    recordApiCall(
+                        "yahoo_finance",
+                        "/v8/finance/chart",
+                        "success",
+                        200,
+                        "ok",
+                        0.0,
+                        yfCandles.size,
+                        null,
+                        "$futuresFallback -> $cacheSym"
+                    )
+                    logFailoverEvent(
+                        "twelve_data",
+                        tdCandidates.firstOrNull() ?: cacheSym,
+                        futuresFallback,
+                        reasonCat,
+                        reasonMsg
+                    )
+                    return yfCandles.map {
+                        it.copy(
+                            provider = "twelve_data",
+                            symbol = cacheSym,
+                            exchange = futuresFallback
+                        )
+                    }
+                }
+            } catch (e: ProviderError) {
+                recordApiCall(
+                    "yahoo_finance",
+                    "/v8/finance/chart",
+                    "error",
+                    e.httpCode,
+                    e.category,
+                    0.0,
+                    0,
+                    e.message,
+                    "$futuresFallback -> $cacheSym"
+                )
+            } catch (e: Exception) {
+                val cat = ProviderErrorClassifier.classify(null, e.message, e is java.io.IOException)
+                recordApiCall(
+                    "yahoo_finance",
+                    "/v8/finance/chart",
+                    "error",
+                    null,
+                    cat,
+                    0.0,
+                    0,
+                    e.message,
+                    "$futuresFallback -> $cacheSym"
+                )
+            }
+        }
+
+        if (lastErr != null) throw lastErr
+        return emptyList()
+    }
+
     suspend fun fetchCandlesForSignal(
         item: SignalJoinedRow,
         start: Instant,
         end: Instant,
         bypassEmptyCooldown: Boolean = false
     ): Int {
+        if (item.symbol.isNullOrBlank()) {
+            throw ProviderError("Missing symbol — edit or re-parse signal before fetching candles.", null, "provider_error")
+        }
         val (provider, resolvedSym) = resolveSignalProvider(item)
+        if (resolvedSym.isBlank()) {
+            throw ProviderError("Missing symbol — edit or re-parse signal before fetching candles.", null, "provider_error")
+        }
         return fetchCandlesForResolvedContract(
             provider = provider,
             resolvedSym = resolvedSym,
@@ -1448,6 +1734,248 @@ class VerificationService(
             sampleItem = item,
             bypassEmptyCooldown = bypassEmptyCooldown
         )
+    }
+
+    internal suspend fun resolveDynamicLotSize(
+        record: SignalJoinedRow,
+        provider: String,
+        resolvedSym: String,
+        rules: Map<String, DefaultSlCategoryRule>
+    ): Pair<Double, String> {
+        val catKey = DefaultRulesEngine.normalizeSlCategory(record.category, record.symbol, record.optionType)
+        val prof = DefaultRulesEngine.resolveInstrumentProfile(rules, record.category, record.symbol, record.optionType)
+        if (catKey !in setOf("OPTIONS", "STOCK_OPTIONS", "MCX")) {
+            return (prof.lotSize ?: 1.0) to "rule_default"
+        }
+
+        val market = db.marketDao()
+        val rawSym = (record.symbol ?: "").trim().uppercase(Locale.US)
+        val underlying = if (rawSym.isNotBlank()) FyersSymbolMapper.normalizeUnderlying(rawSym) else ""
+        val cleanResolved = resolvedSym.removePrefix(FYERS_UNRESOLVED_PREFIX).trim()
+
+        fun isUsableBrokerLot(lot: Double?, source: String): Boolean {
+            if (lot == null || lot <= 0.0) return false
+            // FYERS MCX_COM.csv reports minimum order lots (1.0) instead of point-to-INR multipliers
+            // (e.g. CRUDEOIL = 100 barrels); do not let that clobber MCX exchange multipliers.
+            if (catKey == "MCX" && source.startsWith("fyers", ignoreCase = true) && lot <= 1.0) {
+                return false
+            }
+            return true
+        }
+
+        // Priority 1: Active broker contract/instrument master metadata
+        var brokerLot = 0.0
+        var brokerSource = ""
+        var brokerExch = ""
+        if (provider == "angel_one" && ":" in cleanResolved) {
+            val (exchPart, tokPart) = cleanResolved.split(":", limit = 2)
+            val instRow = market.getInstrumentByTokenAndExchange(tokPart, exchPart)
+                ?: market.getInstrumentByToken(tokPart)
+            if (instRow != null && isUsableBrokerLot(instRow.lotSize, "angel_one_master")) {
+                brokerLot = instRow.lotSize!!
+                brokerSource = "angel_one_master"
+                brokerExch = instRow.exchangeSegment
+            }
+        } else if (provider == "fyers" && ":" in cleanResolved && !resolvedSym.startsWith(FYERS_UNRESOLVED_PREFIX)) {
+            val instRow = market.getInstrumentByToken(cleanResolved)
+                ?: market.getInstrumentByTokenAndExchange(cleanResolved, "FYERS_${cleanResolved.substringBefore(":")}")
+            if (instRow != null && isUsableBrokerLot(instRow.lotSize, "fyers_master")) {
+                brokerLot = instRow.lotSize!!
+                brokerSource = "fyers_master"
+                brokerExch = instRow.exchangeSegment
+            }
+        }
+
+        if (brokerLot <= 0.0 && underlying.isNotEmpty()) {
+            val preferredExchanges = when {
+                catKey == "MCX" -> listOf("MCX", "FYERS_MCX")
+                provider == "fyers" -> listOf("FYERS_NSE", "FYERS_BSE", "NFO", "BFO")
+                else -> listOf("NFO", "BFO", "FYERS_NSE", "FYERS_BSE")
+            }
+            val hit = market.findBestLotSizeInInstruments(
+                exchanges = preferredExchanges,
+                exchangesEmpty = if (preferredExchanges.isEmpty()) 1 else 0,
+                exactSymbol = underlying,
+                prefixLike = "$underlying%"
+            )
+            val hitSource = if (hit?.exchangeSegment?.startsWith("FYERS", ignoreCase = true) == true) {
+                "fyers_master"
+            } else {
+                "angel_one_master"
+            }
+            if (hit != null && isUsableBrokerLot(hit.lotSize, hitSource)) {
+                brokerLot = hit.lotSize!!
+                brokerSource = hitSource
+                brokerExch = hit.exchangeSegment
+            }
+        }
+
+        if (brokerLot > 0.0) {
+            if (underlying.isNotEmpty()) {
+                market.upsertInstrumentLotSize(
+                    underlying = underlying,
+                    exchangeSegment = brokerExch.ifBlank { catKey },
+                    lotSize = brokerLot,
+                    source = brokerSource,
+                    updatedAt = TimeUtils.utcNowIso()
+                )
+            }
+            return brokerLot to brokerSource
+        }
+
+        // Priority 2: Local cached instrument lot-size map (offline fallback) or persisted signal lot
+        if (underlying.isNotEmpty()) {
+            val cached = market.getInstrumentLotSize(underlying)
+            if (cached != null && isUsableBrokerLot(cached.lotSize, cached.source)) {
+                return cached.lotSize to "cached_lot_map"
+            }
+        }
+        val persistedLotSrc = record.resolvedLotSource ?: ""
+        if (isUsableLotFallback(record.resolvedLotSize, persistedLotSrc, catKey)) {
+            return record.resolvedLotSize!! to (record.resolvedLotSource ?: "cached_lot_map")
+        }
+
+        // Priority 3: User configured rule override or clearly labeled fallback default
+        if (prof.lotSize != null && prof.lotSize > 0.0) {
+            return prof.lotSize to "rule_default"
+        }
+        return 1.0 to "fallback_default"
+    }
+
+    private fun isUsableLotFallback(lot: Double?, source: String, catKey: String): Boolean {
+        if (lot == null || lot <= 0.0) return false
+        if (source == "fallback_default") return false
+        if (catKey == "MCX" && source.startsWith("fyers", ignoreCase = true) && lot <= 1.0) return false
+        return true
+    }
+
+    /**
+     * Repairs previously-ingested signals whose `expiry_date` / `resolved_expiry_date` came from a
+     * `DATE:` header line or whose MCX lot size was saved as `1.0` from FYERS `MCX_COM.csv`, and
+     * recalculates affected P&L totals. Safe to invoke idempotently on startup.
+     */
+    suspend fun repairPoisonedExpiryAndMcxLotRows(): Int {
+        val core = db.coreDao()
+        val market = db.marketDao()
+        if (core.getSetting("repair_date_expiry_mcx_lot_v1") == "done") return 0
+
+        val now = TimeUtils.utcNowIso()
+        market.deleteInvalidFyersMcxLots()
+        val rows = core.getSignalsForContractRepair()
+        var fixedCount = 0
+        var needRecalc = false
+
+        val dateValueRe = Regex(
+            "(?im)^[^\\nA-Za-z0-9]{0,8}(?:SIGNAL\\s+|CALL\\s+|TRADE\\s+|POST\\s+)?DATED?[ \\t]*[:=\\-][ \\t]*([^\\n]+)$"
+        )
+        for (row in rows) {
+            val msg = row.message.orEmpty()
+            val catKey = DefaultRulesEngine.normalizeSlCategory(row.category, row.symbol, row.optionType)
+            var updated = false
+
+            // 1. Detect expiry_date copied from a DATE: header line (e.g. "DATE: 8 DECEMBER 2026")
+            if (msg.isNotBlank() && !row.expiryDate.isNullOrBlank()) {
+                val dateMatch = dateValueRe.find(msg)
+                val dateHeaderToken = dateMatch?.groupValues?.get(1)?.trim()
+                val curExpNorm = OptionsContractHelper.normalizeMonthNames(row.expiryDate)
+                val hdrNorm = dateHeaderToken?.let { OptionsContractHelper.normalizeMonthNames(it) }
+                if (hdrNorm != null && (hdrNorm == curExpNorm || row.expiryDate.equals(dateHeaderToken, ignoreCase = true))) {
+                    val corrected = HybridOptionsParser.extractLabeledExpiryHint(msg)
+                        ?: SignalParser.parseSignal(msg, category = row.category.orEmpty()).expiryDate
+                    core.clearSignalResolvedContract(row.id, now)
+                    core.updateSignalExpiryOnly(row.id, corrected, now)
+                    updated = true
+                    needRecalc = true
+                }
+            }
+
+            // 2. Clear poisoned resolved_lot_size = 1.0 on MCX from fyers_master
+            if (catKey == "MCX" &&
+                (row.resolvedLotSource ?: "").startsWith("fyers", ignoreCase = true) &&
+                (row.resolvedLotSize ?: 0.0) <= 1.0
+            ) {
+                if (!updated) {
+                    core.updateSignalResolvedContract(
+                        id = row.id,
+                        resolvedUnderlying = row.resolvedUnderlying,
+                        resolvedExpiryDate = row.resolvedExpiryDate,
+                        resolvedContractSymbol = row.resolvedContractSymbol,
+                        resolvedProvider = row.resolvedProvider,
+                        resolvedLotSize = null,
+                        resolvedLotSource = null,
+                        updatedAt = now
+                    )
+                }
+                needRecalc = true
+                updated = true
+            }
+            if (updated) fixedCount++
+        }
+
+        if (needRecalc) {
+            val rules = DefaultRulesEngine.rulesFromJson(core.getSetting("default_sl_rules"))
+            recalculateAllTradeResultsPnl(rules)
+        }
+        core.upsertSetting(ApplicationSettingEntity("repair_date_expiry_mcx_lot_v1", "done", now))
+        return fixedCount
+    }
+
+    private suspend fun persistResolvedSignalContract(
+        record: SignalJoinedRow,
+        provider: String,
+        resolvedSym: String,
+        lotSize: Double,
+        lotSource: String
+    ) {
+        val catKey = DefaultRulesEngine.normalizeSlCategory(record.category, record.symbol, record.optionType)
+        if (catKey !in setOf("OPTIONS", "STOCK_OPTIONS", "MCX")) return
+        val market = db.marketDao()
+        val sigDate = TimeUtils.notificationInstant(record.notificationTime, record.receivedAt)
+            .atOffset(istZone).toLocalDate()
+        val underlying = (record.resolvedUnderlying ?: record.symbol)
+            ?.trim()?.takeIf { it.isNotBlank() }?.let { FyersSymbolMapper.normalizeUnderlying(it) }
+
+        val cleanSym = if (!resolvedSym.startsWith(FYERS_UNRESOLVED_PREFIX) && ":" in resolvedSym) {
+            resolvedSym
+        } else {
+            record.resolvedContractSymbol
+        }
+        val cleanProv = if (!cleanSym.isNullOrBlank()) {
+            if (!resolvedSym.startsWith(FYERS_UNRESOLVED_PREFIX) && ":" in resolvedSym) provider else record.resolvedProvider
+        } else null
+
+        var expIso = OptionsContractHelper.formatIsoDate(
+            OptionsContractHelper.parseExpiryLocalDate(record.resolvedExpiryDate, sigDate)
+        )
+        if (expIso == null && !cleanSym.isNullOrBlank() && ":" in cleanSym) {
+            val lookupRow = if (cleanProv == "angel_one") {
+                val (ex, tok) = cleanSym.split(":", limit = 2)
+                market.getInstrumentByTokenAndExchange(tok, ex) ?: market.getInstrumentByToken(tok)
+            } else {
+                market.getInstrumentByToken(cleanSym)
+            }
+            expIso = lookupRow?.expiry?.let {
+                OptionsContractHelper.formatIsoDate(OptionsContractHelper.parseExpiryLocalDate(it, sigDate))
+            }
+        }
+        if (expIso == null) {
+            expIso = OptionsContractHelper.formatIsoDate(
+                OptionsContractHelper.parseExpiryLocalDate(record.expiryDate, sigDate)
+            )
+        }
+
+        if (underlying != null || expIso != null || cleanSym != null || lotSize > 0.0) {
+            db.coreDao().updateSignalResolvedContract(
+                id = record.id,
+                resolvedUnderlying = underlying,
+                resolvedExpiryDate = expIso,
+                resolvedContractSymbol = cleanSym,
+                resolvedProvider = cleanProv,
+                resolvedLotSize = lotSize,
+                resolvedLotSource = lotSource,
+                updatedAt = TimeUtils.utcNowIso()
+            )
+        }
     }
 
     internal suspend fun fetchCandlesForResolvedContract(
@@ -1463,21 +1991,120 @@ class VerificationService(
         val desiredStart = TimeUtils.truncateToMinute(start)
         if (!end.isAfter(desiredStart.plusSeconds(30))) return 0
 
-        val normEnd = TimeUtils.truncateToMinute(end)
+        val lockedExp = sampleItem?.let { effectiveLockedExpiry(it) }
+        val todayIst = LocalDate.now(istZone)
+        val isExpiredContract = lockedExp != null && lockedExp.isBefore(todayIst)
+        val effectiveEnd = if (isExpiredContract) {
+            minOf(end, OptionsContractHelper.expiryCloseInstant(lockedExp!!))
+        } else {
+            end
+        }
+        val sigDateIso = sampleItem?.let {
+            TimeUtils.notificationInstant(it.notificationTime, it.receivedAt).atOffset(istZone).toLocalDate().toString()
+        }
+        val expIso = OptionsContractHelper.formatIsoDate(lockedExp)
+
+        val exchangeHint = if (":" in resolvedSym) resolvedSym.substringBefore(":") else ""
+        val cacheSym = normalizeCacheSymbol(
+            provider,
+            if (":" in resolvedSym) resolvedSym.substringAfter(":") else resolvedSym
+        )
+        val market = db.marketDao()
+
+        // Guard unresolved expired contracts cleanly before attempting any provider call
+        if (isExpiredContract &&
+            (resolvedSym.startsWith(FYERS_UNRESOLVED_PREFIX) || (provider in setOf("angel_one", "fyers") && ":" !in resolvedSym))
+        ) {
+            val hasCache = cacheSym.isNotBlank() &&
+                market.getCandleBounds(provider, cacheSym, MarketDao.ONE_MINUTE_INTERVALS) != null
+            throw ProviderError(
+                OptionsContractHelper.buildExpiredContractMessage(
+                    underlying = sampleItem?.symbol,
+                    contractSymbol = resolvedSym.takeIf { !it.startsWith(FYERS_UNRESOLVED_PREFIX) },
+                    expiryIso = expIso,
+                    signalDateIso = sigDateIso,
+                    hasPreservedCache = hasCache
+                ),
+                category = "expired_contract"
+            )
+        }
+
+        if (!effectiveEnd.isAfter(desiredStart.plusSeconds(30))) {
+            val boundsOnly = market.getCandleBounds(provider, cacheSym, MarketDao.ONE_MINUTE_INTERVALS)
+            if (isExpiredContract && boundsOnly == null) {
+                throw ProviderError(
+                    OptionsContractHelper.buildExpiredContractMessage(
+                        underlying = sampleItem?.symbol,
+                        contractSymbol = resolvedSym,
+                        expiryIso = expIso,
+                        signalDateIso = sigDateIso,
+                        hasPreservedCache = false
+                    ),
+                    category = "expired_contract"
+                )
+            }
+            return 0
+        }
+
+        val normEnd = TimeUtils.truncateToMinute(effectiveEnd)
         val contractKey = "contract|$provider|$resolvedSym|1m|$desiredStart|$normEnd|$bypassEmptyCooldown"
         return deduplicateInFlight(contractKey) {
-            val exchangeHint = if (":" in resolvedSym) resolvedSym.substringBefore(":") else ""
-            val cacheSym = normalizeCacheSymbol(
-                provider,
-                if (":" in resolvedSym) resolvedSym.substringAfter(":") else resolvedSym
-            )
-            val market = db.marketDao()
             val bounds = market.getCandleBounds(provider, cacheSym, MarketDao.ONE_MINUTE_INTERVALS)
             val minDt = TimeUtils.parseUtcInstant(bounds?.minTs)
             val maxDt = TimeUtils.parseUtcInstant(bounds?.maxTs)
 
+            if (isExpiredContract) {
+                val expCloseThreshold = OptionsContractHelper.expiryCloseInstant(lockedExp!!).minusSeconds(300)
+                if (minDt != null && maxDt != null && !desiredStart.isBefore(minDt) && !maxDt.isBefore(expCloseThreshold)) {
+                    // Pre-expiry cache already preserves this expired contract up to expiry close — zero wasted network calls.
+                    return@deduplicateInFlight 0
+                }
+                return@deduplicateInFlight try {
+                    val fetched = if (minDt == null || maxDt == null) {
+                        fetchProviderRange(provider, resolvedSym, cacheSym, desiredStart, effectiveEnd, sampleItem)
+                    } else {
+                        var sum = 0
+                        if (desiredStart.isBefore(minDt)) {
+                            sum += fetchProviderRange(provider, resolvedSym, cacheSym, desiredStart, minDt, sampleItem)
+                        }
+                        if (effectiveEnd.isAfter(maxDt.plusSeconds(60))) {
+                            sum += fetchProviderRange(provider, resolvedSym, cacheSym, maxDt, effectiveEnd, sampleItem)
+                        }
+                        sum
+                    }
+                    val postBounds = market.getCandleBounds(provider, cacheSym, MarketDao.ONE_MINUTE_INTERVALS)
+                    if (postBounds == null || (bypassEmptyCooldown && fetched == 0)) {
+                        throw ProviderError(
+                            OptionsContractHelper.buildExpiredContractMessage(
+                                underlying = sampleItem?.symbol,
+                                contractSymbol = resolvedSym,
+                                expiryIso = expIso,
+                                signalDateIso = sigDateIso,
+                                hasPreservedCache = postBounds != null
+                            ),
+                            category = "expired_contract"
+                        )
+                    }
+                    fetched
+                } catch (e: ProviderError) {
+                    if (e.category == "expired_contract") throw e
+                    val postBounds = market.getCandleBounds(provider, cacheSym, MarketDao.ONE_MINUTE_INTERVALS)
+                    throw ProviderError(
+                        OptionsContractHelper.buildExpiredContractMessage(
+                            underlying = sampleItem?.symbol,
+                            contractSymbol = resolvedSym,
+                            expiryIso = expIso,
+                            signalDateIso = sigDateIso,
+                            hasPreservedCache = postBounds != null
+                        ),
+                        httpCode = e.httpCode,
+                        category = "expired_contract"
+                    )
+                }
+            }
+
             if (minDt == null || maxDt == null) {
-                val fetched = fetchProviderRange(provider, resolvedSym, cacheSym, desiredStart, end, sampleItem)
+                val fetched = fetchProviderRange(provider, resolvedSym, cacheSym, desiredStart, effectiveEnd, sampleItem)
                 if (fetched > 0) failover.clearEmptyForwardFetch(provider, cacheSym)
                 return@deduplicateInFlight fetched
             }
@@ -1489,7 +2116,7 @@ class VerificationService(
 
             // Inspect and backfill any interior 1m gaps inside the already-bounded overlap window
             val overlapStart = if (desiredStart.isAfter(minDt)) desiredStart else minDt
-            val overlapEnd = if (end.isBefore(maxDt)) end else maxDt
+            val overlapEnd = if (effectiveEnd.isBefore(maxDt)) effectiveEnd else maxDt
             if (overlapEnd.isAfter(overlapStart.plusSeconds(120))) {
                 val existingTs = market.getCandleTimestampsInRange(
                     provider,
@@ -1502,17 +2129,35 @@ class VerificationService(
                 for ((gStart, gEnd) in gapWindows) {
                     fetchedTotal += fetchProviderRange(provider, resolvedSym, cacheSym, gStart, gEnd, sampleItem)
                 }
+                // On manual re-process / chart refresh, if cached candles inside the signal window
+                // still begin noticeably after desiredStart (and during a valid session), explicitly
+                // try fetching the missing head slice so the chart isn't stuck starting late.
+                if (bypassEmptyCooldown && overlapStart == desiredStart) {
+                    val firstInOverlap = existingTs.mapNotNull { TimeUtils.parseUtcInstant(it) }.minOrNull()
+                    if (firstInOverlap != null &&
+                        Duration.between(overlapStart, firstInOverlap).toMinutes() > 2 &&
+                        isWithinTradingSession(provider, overlapStart, exchangeHint) &&
+                        gapWindows.none { !it.first.isAfter(overlapStart.plusSeconds(60)) }
+                    ) {
+                        val headSpanOk = provider != "twelve_data" || !spansTwelveDataWeekendClose(overlapStart, firstInOverlap)
+                        val sameDayIndian = provider == "twelve_data" ||
+                            overlapStart.atZone(istZone).toLocalDate() == firstInOverlap.atZone(istZone).toLocalDate()
+                        if (headSpanOk && sameDayIndian) {
+                            fetchedTotal += fetchProviderRange(provider, resolvedSym, cacheSym, overlapStart, firstInOverlap, sampleItem)
+                        }
+                    }
+                }
             }
 
-            val isMaxRecentForming = !maxDt.isBefore(end.minus(Duration.ofMinutes(FORMING_BAR_WINDOW_MINUTES)))
-            val needsForward = end.isAfter(maxDt.plusSeconds(30)) &&
-                (bypassEmptyCooldown || !isClosedMarketAlreadyCovered(provider, exchangeHint, maxDt, end))
+            val isMaxRecentForming = !maxDt.isBefore(effectiveEnd.minus(Duration.ofMinutes(FORMING_BAR_WINDOW_MINUTES)))
+            val needsForward = effectiveEnd.isAfter(maxDt.plusSeconds(30)) &&
+                (bypassEmptyCooldown || !isClosedMarketAlreadyCovered(provider, exchangeHint, maxDt, effectiveEnd))
             val recentFormingRefresh = bypassEmptyCooldown && isMaxRecentForming
             if ((needsForward || recentFormingRefresh) && (bypassEmptyCooldown || !failover.isForwardFetchCooledDown(provider, cacheSym))) {
                 // Only re-include the last 2 minutes when maxDt is actually a recent/forming bar
                 val tailAnchor = if (isMaxRecentForming) maxDt.minusSeconds(120) else maxDt
                 val forwardStart = if (desiredStart.isAfter(tailAnchor)) desiredStart else tailAnchor
-                val forwardFetched = fetchProviderRange(provider, resolvedSym, cacheSym, forwardStart, end, sampleItem)
+                val forwardFetched = fetchProviderRange(provider, resolvedSym, cacheSym, forwardStart, effectiveEnd, sampleItem)
                 fetchedTotal += forwardFetched
                 if (forwardFetched == 0 && !bypassEmptyCooldown) {
                     // Market likely closed / no new candle formed yet — avoid burning credits every automatic tick
@@ -1567,7 +2212,7 @@ class VerificationService(
         )
 
         var entryPrice = record.entryPrice
-        val additionalEntries = JsonUtils.jsonToDoubleList(record.additionalEntries)
+        var additionalEntries = JsonUtils.jsonToDoubleList(record.additionalEntries)
         var stopLoss = record.stopLoss
         var targets = JsonUtils.jsonToDoubleList(record.targets)
         val entryMode = record.entryMode.trim().lowercase(Locale.US).ifEmpty { "limit" }
@@ -1586,21 +2231,19 @@ class VerificationService(
         val candleStart = if (refSigStart != null && refSigStart.isBefore(fullSigStart)) refSigStart else fullSigStart
 
         var resolvedLabel = resolvedSym
-        var instLotFromMaster = 0.0
         if (provider == "angel_one" && ":" in resolvedSym) {
             val (exchPart, tokPart) = resolvedSym.split(":", limit = 2)
             val instRow = market.getInstrumentByTokenAndExchange(tokPart, exchPart)
                 ?: market.getInstrumentByToken(tokPart)
-            if (instRow != null) {
-                if (instRow.tradingSymbol.isNotBlank()) {
-                    resolvedLabel = "$exchPart:${instRow.tradingSymbol} (token $tokPart)"
-                }
-                instLotFromMaster = instRow.lotSize ?: 0.0
+            if (instRow != null && instRow.tradingSymbol.isNotBlank()) {
+                resolvedLabel = "$exchPart:${instRow.tradingSymbol} (token $tokPart)"
             }
         }
 
         var fetchError: String? = preFetchError
-        if (!skipNetworkFetch &&
+        if (record.symbol.isNullOrBlank() && fetchError == null) {
+            fetchError = "Missing symbol — edit or re-parse signal before fetching candles."
+        } else if (!skipNetworkFetch &&
             !record.symbol.isNullOrBlank() && !record.direction.isNullOrBlank() &&
             (entryPrice != null || entryMode == "market_now")
         ) {
@@ -1701,12 +2344,6 @@ class VerificationService(
             optionType = record.optionType,
             entryExpiryHours = entryExpiryHours
         )
-        val allEntriesOrdered = buildList {
-            entryPrice?.let { add(it) }
-            for (extra in additionalEntries) {
-                if (extra !in this) add(extra)
-            }
-        }
         val teaserRefEntries = if (refStartIso != null) {
             buildList {
                 record.referenceEntryPrice?.let { add(it) }
@@ -1721,15 +2358,77 @@ class VerificationService(
                 }
             }
         } else emptyList()
+        val rawEntriesOrdered = buildList {
+            entryPrice?.let { add(it) }
+            for (extra in additionalEntries) {
+                if (extra !in this) add(extra)
+            }
+        }
+
+        // Non-intrusive pre-verification decimal scale normalization for omitted-decimal levels
+        // (e.g. STRKUSDT ENTRY 4100-4000 / SL 3900 against ~0.04 candles).
+        if (candles.isNotEmpty()) {
+            val scaleOutcome = PriceScaleNormalizer.normalizeIfDecimalOmitted(
+                entryPrice = entryPrice,
+                additionalEntries = additionalEntries,
+                stopLoss = stopLoss,
+                targets = targets,
+                referenceEntryPrice = record.referenceEntryPrice,
+                candles = candles,
+                signalStartIso = fullStartIso,
+                parsingStatus = record.parsingStatus,
+                entryMode = entryMode,
+                existingScaleFactor = record.priceScaleFactor,
+                existingRawLevelsJson = record.rawLevelsJson
+            )
+            if (scaleOutcome.applied) {
+                entryPrice = scaleOutcome.scaledEntryPrice
+                additionalEntries = scaleOutcome.scaledAdditionalEntries
+                stopLoss = scaleOutcome.scaledStopLoss
+                targets = scaleOutcome.scaledTargets
+                val scaledExpl = PriceScaleNormalizer.appendScaleNote(record.parsingExplanation, scaleOutcome.note)
+                val nowScaleIso = TimeUtils.utcNowIso()
+                core.updateSignalScaledLevels(
+                    id = signalId,
+                    entryPrice = entryPrice,
+                    additionalEntries = JsonUtils.doubleListToJson(additionalEntries),
+                    stopLoss = stopLoss,
+                    targets = JsonUtils.doubleListToJson(targets),
+                    referenceEntryPrice = scaleOutcome.scaledReferenceEntryPrice,
+                    priceScaleFactor = scaleOutcome.scaleFactor,
+                    rawLevelsJson = scaleOutcome.rawLevelsJson,
+                    explanation = scaledExpl,
+                    updatedAt = nowScaleIso
+                )
+                core.insertSystemLog(
+                    SystemLogEntity(
+                        createdAt = nowScaleIso,
+                        severity = "INFO",
+                        source = "verification",
+                        message = "Signal $signalId (${record.symbol ?: "?"}): ${scaleOutcome.note}"
+                    )
+                )
+                eventBus.emit(AppEvent("signal.changed", signalId, "scaled", scaleOutcome.note, nowScaleIso))
+            }
+        }
+
+        val allEntriesOrdered = buildList {
+            entryPrice?.let { add(it) }
+            for (extra in additionalEntries) {
+                if (extra !in this) add(extra)
+            }
+        }
         val entryStartTimesIso = if (allEntriesOrdered.isEmpty() && entryMode == "market_now") {
             listOf(fullStartIso)
         } else {
-            allEntriesOrdered.map { ep ->
+            allEntriesOrdered.mapIndexed { idx, ep ->
+                val rawEp = rawEntriesOrdered.getOrNull(idx) ?: ep
                 val isRefLeg = refStartIso != null &&
-                    teaserRefEntries.any { abs(ep - it) < 1e-8 }
+                    teaserRefEntries.any { abs(rawEp - it) < 1e-8 }
                 if (isRefLeg) refStartIso else fullStartIso
             }
         }
+        val beConfig = resolveBreakevenConfig()
         val vRes = VerificationEngine.verifyDetailed(
             signal = VerifiableSignal(
                 direction = record.direction,
@@ -1738,11 +2437,14 @@ class VerificationService(
                 stopLoss = stopLoss,
                 targets = targets,
                 entryMode = entryMode,
-                entryStartTimesIso = entryStartTimesIso
+                entryStartTimesIso = entryStartTimesIso,
+                breakevenConfig = beConfig
             ),
             candles = candles,
             tolerance = tolerance,
-            entryCutoffIso = entryValidUntil.toString()
+            entryCutoffIso = entryValidUntil.toString(),
+            allowPreEntryTrigger = record.manualReviewStatus.equals("resolved", ignoreCase = true),
+            breakevenConfig = beConfig
         )
 
         var status = vRes.status
@@ -1755,6 +2457,11 @@ class VerificationService(
         var missedTpLevel: Int? = null
         var missedOutcomeTime: String? = null
         val evalNow = Instant.now()
+        if (status == "breakeven_waiting" && !evalNow.isBefore(entryValidUntil)) {
+            status = "breakeven_closed"
+            detail = "Entry validity window (${entryExpiryHours}h / same-day cutoff) expired while flat after Cycle 1 breakeven (0 P&L). Trade automatically closed."
+            candleTime = candles.lastOrNull()?.candleTimestamp ?: entryValidUntil.toString()
+        }
         if (status == "pending" && candles.isNotEmpty() && !evalNow.isBefore(entryValidUntil)) {
             val near = vRes.timeline.nearEntry
             if (near != null) {
@@ -1792,18 +2499,11 @@ class VerificationService(
         // Calculate per-level TP1/TP2/TP3 & SL money P&L and TP1-focused realized headline P&L
         val catKey = DefaultRulesEngine.normalizeSlCategory(record.category, record.symbol, record.optionType)
         val prof = DefaultRulesEngine.resolveInstrumentProfile(rules, record.category, record.symbol, record.optionType)
-        val symUpper = (record.symbol ?: "").trim().uppercase(Locale.US)
-        val symLookupKey = if (catKey == "MCX") "$symUpper:${if (!record.optionType.isNullOrBlank()) "OPT" else "FUT"}" else symUpper
-        val symOverride = rules[catKey]?.symbols?.get(symLookupKey)
-            ?: if (catKey == "FOREX" && symUpper == "GOLD") rules[catKey]?.symbols?.get("XAUUSD")
-            else if (catKey == "FOREX" && symUpper == "SILVER") rules[catKey]?.symbols?.get("XAGUSD")
-            else null
-        val hasExplicitSymLot = symOverride?.lotSize != null && symOverride.lotSize > 0.0
-
-        val effectiveLotSize = when {
-            !hasExplicitSymLot && instLotFromMaster > 0.0 -> instLotFromMaster
-            prof.lotSize != null && prof.lotSize > 0.0 -> prof.lotSize
-            else -> 1.0
+        val (effectiveLotSize, lotSource) = resolveDynamicLotSize(record, provider, resolvedSym, rules)
+        if (!skipNetworkFetch) {
+            persistResolvedSignalContract(record, provider, resolvedSym, effectiveLotSize, lotSource)
+        } else if (record.resolvedLotSize == null && effectiveLotSize > 0.0) {
+            persistResolvedSignalContract(record, provider, resolvedSym, effectiveLotSize, lotSource)
         }
 
         val pnlCurrency = if (catKey == "FOREX" || catKey == "CRYPTO") "USD" else "INR"
@@ -1829,63 +2529,153 @@ class VerificationService(
             "${DefaultRulesEngine.formatG(prof.lots)} lot × ${DefaultRulesEngine.formatG(effectiveLotSize)}"
         }
 
-        var highestTpTotalPnl = 0.0
-        var tp1RealizedTotal = 0.0
-        val enrichedLegs = mutableListOf<LegResult>()
-        var enteredCount = 0
-
-        for (lg in vRes.timeline.legs) {
-            val ep = if (lg.entryPrice > 0.0) lg.entryPrice else (entryPrice ?: 0.0)
-            val legTp1 = targets.getOrNull(0)?.let { if (ep > 0.0) calcMoney(ep, it) else null }
-            val legTp2 = targets.getOrNull(1)?.let { if (ep > 0.0) calcMoney(ep, it) else null }
-            val legTp3 = targets.getOrNull(2)?.let { if (ep > 0.0) calcMoney(ep, it) else null }
-            val legSl = stopLoss?.let { if (ep > 0.0) calcMoney(ep, it) else 0.0 } ?: 0.0
-
-            if (!lg.entered) {
-                enrichedLegs += lg.copy(
-                    currency = pnlCurrency,
-                    positionLabel = if (ep > 0.0) positionLabelFor(ep) else null,
-                    tp1Pnl = legTp1,
-                    tp2Pnl = legTp2,
-                    tp3Pnl = legTp3,
-                    highestTpPnl = 0.0,
-                    slPnl = legSl
-                )
-                continue
-            }
-            enteredCount++
-            val pts = lg.pointsPnl
-            val legHighestPnl = if (catKey == "CRYPTO" && ep > 0.0) {
-                DefaultRulesEngine.roundValue(pts * (prof.usdAmount / ep), 2)
-            } else {
-                DefaultRulesEngine.roundValue(pts * (prof.lots * effectiveLotSize), 2)
-            }
-            val legHeadlinePnl = when {
-                lg.outcome == "target_hit" && 1 in lg.targetsHit && legTp1 != null -> legTp1
-                lg.outcome == "target_hit" -> legHighestPnl
-                lg.outcome == "stop_loss_hit" -> legHighestPnl
-                else -> 0.0
-            }
-            highestTpTotalPnl = DefaultRulesEngine.roundValue(highestTpTotalPnl + legHighestPnl, 2)
-            tp1RealizedTotal = DefaultRulesEngine.roundValue(tp1RealizedTotal + legHeadlinePnl, 2)
-            enrichedLegs += lg.copy(
-                moneyPnl = legHeadlinePnl,
-                currency = pnlCurrency,
-                positionLabel = positionLabelFor(ep),
-                tp1Pnl = legTp1,
-                tp2Pnl = legTp2,
-                tp3Pnl = legTp3,
-                highestTpPnl = legHighestPnl,
-                slPnl = legSl
+        val enrichedLegs = vRes.timeline.legs.map { lg ->
+            enrichLegSizing(
+                lg = lg,
+                fallbackEntryPrice = entryPrice ?: 0.0,
+                stopLoss = stopLoss,
+                targets = targets,
+                pnlCurrency = pnlCurrency,
+                catKey = catKey,
+                prof = prof,
+                effectiveLotSize = effectiveLotSize,
+                calcMoney = ::calcMoney,
+                positionLabelFor = ::positionLabelFor
             )
         }
 
-        // Compute per-level TP1/TP2/TP3/SL summary across entered legs (or projected from Entry 1 if not yet entered)
-        val activeLegsForMatrix = enrichedLegs.filter { it.entered }.ifEmpty {
-            val baseEntry = entryPrice ?: 0.0
-            if (baseEntry > 0.0) listOf(
-                LegResult(1, baseEntry, false, null, "pending", null, null, 0.0, emptyList())
-            ) else emptyList()
+        val avgEntryFallback = allEntriesOrdered.takeIf { it.isNotEmpty() }
+            ?.let { DefaultRulesEngine.roundValue(it.average(), 6) }
+            ?: (entryPrice ?: 0.0)
+        val enrichedAvgLeg = vRes.timeline.averageLeg?.let { avgLg ->
+            enrichLegSizing(
+                lg = avgLg,
+                fallbackEntryPrice = avgEntryFallback,
+                stopLoss = stopLoss,
+                targets = targets,
+                pnlCurrency = pnlCurrency,
+                catKey = catKey,
+                prof = prof,
+                effectiveLotSize = effectiveLotSize,
+                calcMoney = ::calcMoney,
+                positionLabelFor = ::positionLabelFor
+            )
+        }
+
+        // Pre-compute non-intrusive breakeven & strict-manual-breakeven simulation overlays
+        // so users can toggle Standard / Breakeven+Re-Entry / Strict Manual BE live without mutating Standard results.
+        fun legToProjection(
+            rawLeg: LegResult,
+            fallbackEp: Double,
+            isStrict: Boolean
+        ): BreakevenModeProjection {
+            val adjLeg = if (rawLeg.outcome == "breakeven_waiting" && !evalNow.isBefore(entryValidUntil)) {
+                rawLeg.copy(outcome = "breakeven_closed", exitTime = rawLeg.breakevenExitAt ?: entryValidUntil.toString())
+            } else rawLeg
+            val sized = enrichLegSizing(
+                lg = adjLeg,
+                fallbackEntryPrice = fallbackEp,
+                stopLoss = stopLoss,
+                targets = targets,
+                pnlCurrency = pnlCurrency,
+                catKey = catKey,
+                prof = prof,
+                effectiveLotSize = effectiveLotSize,
+                calcMoney = ::calcMoney,
+                positionLabelFor = ::positionLabelFor
+            )
+            return BreakevenModeProjection(
+                outcome = sized.outcome,
+                entered = sized.entered,
+                exitPrice = sized.exitPrice,
+                exitTime = sized.exitTime,
+                pointsPnl = sized.pointsPnl,
+                moneyPnl = sized.moneyPnl,
+                tp1Pnl = sized.tp1Pnl,
+                tp2Pnl = sized.tp2Pnl,
+                tp3Pnl = sized.tp3Pnl,
+                highestTpPnl = sized.highestTpPnl,
+                slPnl = sized.slPnl,
+                targetsHit = sized.targetsHit,
+                closedBySlAfterTp = sized.closedBySlAfterTp,
+                breakevenCycles = sized.breakevenCycles,
+                confidenceScore = sized.breakevenConfidenceScore,
+                confidenceTier = sized.breakevenConfidenceTier,
+                dwellBars = sized.breakevenDwellBars,
+                peakBufferPts = sized.breakevenPeakBufferPts,
+                pullbackBars = sized.breakevenPullbackBars,
+                reentryAt = sized.reentryAt,
+                rejectedByStrict = isStrict && sized.breakevenCycles == 0 && sized.breakevenConfidenceScore != null,
+                analysisOnly = sized.analysisOnly
+            )
+        }
+
+        val isManualReviewHold = status == "manual_review"
+        val simVerifiableSig = VerifiableSignal(
+            direction = record.direction,
+            entryPrice = entryPrice,
+            additionalEntries = additionalEntries,
+            stopLoss = stopLoss,
+            targets = targets,
+            entryMode = entryMode,
+            entryStartTimesIso = entryStartTimesIso
+        )
+        val (simBeLegs, simBeAvg) = if (candles.isNotEmpty() && !isManualReviewHold && (entryPrice != null || entryMode == "market_now")) {
+            val baseSimCfg = resolveBreakevenSimConfig()
+            val beRes = VerificationEngine.verifyDetailed(
+                signal = simVerifiableSig,
+                candles = candles,
+                tolerance = tolerance,
+                entryCutoffIso = entryValidUntil.toString(),
+                allowPreEntryTrigger = record.manualReviewStatus.equals("resolved", ignoreCase = true),
+                breakevenConfig = baseSimCfg.copy(enabled = true, strictManualBreakeven = false)
+            )
+            beRes.timeline.legs to beRes.timeline.averageLeg
+        } else emptyList<LegResult>() to null
+
+        val (simStrictLegs, simStrictAvg) = if (candles.isNotEmpty() && !isManualReviewHold && (entryPrice != null || entryMode == "market_now")) {
+            val baseSimCfg = resolveBreakevenSimConfig()
+            val strictRes = VerificationEngine.verifyDetailed(
+                signal = simVerifiableSig,
+                candles = candles,
+                tolerance = tolerance,
+                entryCutoffIso = entryValidUntil.toString(),
+                allowPreEntryTrigger = record.manualReviewStatus.equals("resolved", ignoreCase = true),
+                breakevenConfig = baseSimCfg.copy(enabled = true, strictManualBreakeven = true)
+            )
+            strictRes.timeline.legs to strictRes.timeline.averageLeg
+        } else emptyList<LegResult>() to null
+
+        val finalLegsWithSims = enrichedLegs.mapIndexed { idx, lg ->
+            val fallbackEp = lg.entryPrice.takeIf { it > 0.0 } ?: (entryPrice ?: 0.0)
+            val beProj = simBeLegs.getOrNull(idx)?.let { legToProjection(it, fallbackEp, isStrict = false) }
+            val strictProj = simStrictLegs.getOrNull(idx)?.let { legToProjection(it, fallbackEp, isStrict = true) }
+            lg.copy(beSim = beProj, beStrictSim = strictProj)
+        }
+        val finalAvgWithSims = enrichedAvgLeg?.let { avgLg ->
+            val beProj = simBeAvg?.let { legToProjection(it, avgEntryFallback, isStrict = false) }
+            val strictProj = simStrictAvg?.let { legToProjection(it, avgEntryFallback, isStrict = true) }
+            avgLg.copy(beSim = beProj, beStrictSim = strictProj)
+        }
+
+        val mainLegs = enrichedLegs.filter { it.entered && !it.analysisOnly }
+        val enteredCount = if (isManualReviewHold) 0 else mainLegs.size
+        val highestTpTotalPnl = if (isManualReviewHold) 0.0 else DefaultRulesEngine.roundValue(
+            mainLegs.sumOf { it.highestTpPnl },
+            2
+        )
+        val tp1RealizedTotal = if (isManualReviewHold) 0.0 else DefaultRulesEngine.roundValue(
+            mainLegs.sumOf { it.moneyPnl },
+            2
+        )
+
+        // Default TP1/TP2/TP3/SL P&L matrix sums across active main entered legs (or all entries if pending/unfilled),
+        // excluding legs marked analysisOnly after a prior entry hit TP directly.
+        val activeLegsForMatrix = mainLegs.ifEmpty {
+            if (enrichedLegs.isNotEmpty()) enrichedLegs
+            else allEntriesOrdered.mapIndexed { idx, ep ->
+                LegResult(idx + 1, ep, false, null, "pending", null, null, 0.0, emptyList())
+            }
         }
         val tpHitTimeByNum = mutableMapOf<Int, String>()
         for (ev in vRes.timeline.events) {
@@ -1924,7 +2714,7 @@ class VerificationService(
             )
         } else 0.0
 
-        // Headline realized P&L focuses on TP1 (or SL loss if SL hit before TP1)
+        // Headline realized P&L reflects standard combined entries while Average Entry stays available for analysis
         val totalPnl = tp1RealizedTotal
 
         val initialWait = core.getSetting("verification_initial_wait_minutes")?.toIntOrNull() ?: 15
@@ -1942,11 +2732,15 @@ class VerificationService(
 
         val enrichedTimeline = vRes.timeline.copy(
             events = finalEvents,
-            legs = enrichedLegs
+            legs = finalLegsWithSims,
+            averageLeg = finalAvgWithSims
         )
         val now = TimeUtils.utcNowIso()
 
         core.updateSignalVerificationStatus(signalId, status, status, now)
+        if (isManualReviewHold && !record.manualReviewStatus.equals("resolved", ignoreCase = true)) {
+            core.updateSignalManualReviewStatus(signalId, "required", now)
+        }
         verDao.insertSignalAnalysis(
             SignalAnalysisEntity(signalId = signalId, analyzedAt = now, decision = status, detail = detail, candleTime = candleTime)
         )
@@ -1961,7 +2755,7 @@ class VerificationService(
             pnlAmount = totalPnl,
             pnlCurrency = pnlCurrency,
             tradesCount = enteredCount,
-            legsJson = JsonUtils.legsToJson(enrichedLegs),
+            legsJson = JsonUtils.legsToJson(finalLegsWithSims, finalAvgWithSims),
             maxTpHit = enrichedTimeline.maxTpHit,
             allTargetsHit = if (enrichedTimeline.allTargetsHit) 1 else 0,
             closedBySlAfterTp = if (enrichedTimeline.closedBySlAfterTp) 1 else 0,
@@ -2000,6 +2794,10 @@ class VerificationService(
                 )
                 val statusNote = if (enrichedTimeline.closedBySlAfterTp) "target_hit_sl_closed" else status
                 when {
+                    status == "manual_review" -> {
+                        verDao.markScheduleManualRequired(sched.id, detail.take(250), now)
+                        eventBus.emit(AppEvent("schedule.changed", signalId, "manual_required", detail, now))
+                    }
                     isDone -> {
                         verDao.completeScheduleCycle(sched.id, "completed", now, null, statusNote, now)
                         eventBus.emit(AppEvent("schedule.changed", signalId, "completed", statusNote, now))
@@ -2093,6 +2891,7 @@ class VerificationService(
         end: Instant,
         bypassEmptyCooldown: Boolean
     ): Pair<String, String>? {
+        if (error.category == "expired_contract") return null
         if (!failover.shouldFailover(error.category, error.httpCode)) return null
         val mode = resolveIndianProviderMode()
         if (mode == "angel_one_only" || mode == "angel_one" || mode == "fyers_only" || mode == "fyers") {
@@ -2101,6 +2900,15 @@ class VerificationService(
         val targetProvider: String
         val targetSym: String
         when (failedProvider) {
+            "twelve_data" -> {
+                val canonical = canonicalMarketSymbol(record.symbol.orEmpty())
+                if (canonical == "BTCUSD") {
+                    targetProvider = "binance"
+                    targetSym = "BTCUSDT"
+                } else {
+                    return null
+                }
+            }
             "angel_one" -> {
                 if (!isProviderConfiguredAndReady("fyers")) return null
                 val fyersRes = resolveFyersSymbolForSignal(record)
@@ -2149,12 +2957,15 @@ class VerificationService(
     private suspend fun coalesceAndPrefetchBatch(
         items: List<CoalescedBatchItem>,
         batchNow: Instant,
-        bypassEmptyCooldown: Boolean
+        bypassEmptyCooldown: Boolean,
+        onGroupDone: (completedGroups: Int, totalGroups: Int, symbol: String?) -> Unit = { _, _, _ -> }
     ): BatchPrefetchResult {
         if (items.isEmpty()) return BatchPrefetchResult(emptyMap(), emptyMap())
         val groupErrors = ConcurrentHashMap<String, String?>()
         val groupOverrides = ConcurrentHashMap<String, Pair<String, String>>()
         val byProvider = items.groupBy { it.provider }
+        val totalGroups = items.groupBy { it.groupKey }.size
+        val doneGroups = java.util.concurrent.atomic.AtomicInteger(0)
         coroutineScope {
             for ((_, providerItems) in byProvider) {
                 launch {
@@ -2183,6 +2994,8 @@ class VerificationService(
                                 // keep error reason so signals with cached data still evaluate locally.
                                 groupErrors[groupKey] = cooldownReason ?: "${sample.provider} temporarily in cooldown."
                             }
+                            val doneNow = doneGroups.incrementAndGet()
+                            onGroupDone(doneNow, totalGroups, sample.record.symbol)
                             continue
                         }
                         try {
@@ -2212,6 +3025,9 @@ class VerificationService(
                             }
                         } catch (e: Exception) {
                             groupErrors[groupKey] = e.message?.take(400) ?: "provider fetch error"
+                        } finally {
+                            val doneNow = doneGroups.incrementAndGet()
+                            onGroupDone(doneNow, totalGroups, sample.record.symbol)
                         }
                     }
                 }
@@ -2220,7 +3036,13 @@ class VerificationService(
         return BatchPrefetchResult(groupErrors, groupOverrides)
     }
 
-    suspend fun processSignalsBatch(signalIds: List<Long>, runType: String = "manual"): List<ProcessSignalOutput> {
+    suspend fun processSignalsBatch(
+        signalIds: List<Long>,
+        runType: String = "manual",
+        jobId: String = "",
+        emitProgress: Boolean = false,
+        onProgress: suspend (completed: Int, total: Int, phase: String, signalId: Long?, symbol: String?) -> Unit = { _, _, _, _, _ -> }
+    ): List<ProcessSignalOutput> {
         val cleanIds = signalIds.distinct()
         if (cleanIds.isEmpty()) return emptyList()
         val ordered = db.coreDao().getSignalIdsOrderedOldestFirst(cleanIds).toMutableList()
@@ -2229,45 +3051,85 @@ class VerificationService(
             if (id !in found) ordered += id
         }
 
+        val total = ordered.size
+        val effectiveJobId = jobId.ifBlank { "proc-${System.currentTimeMillis()}" }
+        fun pushProgress(active: Boolean, completed: Int, phase: String, signalId: Long?, symbol: String?, msg: String) {
+            if (!emitProgress) return
+            eventBus.updateBatchProgress(
+                BatchProgressState(
+                    active = active,
+                    action = "process",
+                    jobId = effectiveJobId,
+                    completed = completed,
+                    total = total,
+                    currentSignalId = signalId,
+                    symbol = symbol,
+                    phase = phase,
+                    message = msg,
+                    updatedAt = TimeUtils.utcNowIso()
+                )
+            )
+        }
+
         val core = db.coreDao()
         val batchNow = Instant.now()
         val resolvedBySig = mutableMapOf<String, Pair<String, String>>()
         val resolvedBySignalId = mutableMapOf<Long, Pair<String, String>>()
+        val symbolBySignalId = mutableMapOf<Long, String?>()
         val coalescedItems = mutableListOf<CoalescedBatchItem>()
+        val results = ArrayList<ProcessSignalOutput>(total)
 
-        for (sid in ordered) {
-            val rec = core.getSignalJoinedById(sid) ?: continue
-            if (!isVerifiableRecord(rec)) continue
-            val sigKey = contractSignature(rec)
-            val resolved = resolvedBySig.getOrPut(sigKey) {
-                resolveSignalProvider(rec, allowNetworkResolution = true)
+        pushProgress(true, 0, "prefetch", null, null, "0/$total (Preparing candles...)")
+        onProgress(0, total, "prefetch", null, null)
+
+        try {
+            for (sid in ordered) {
+                val rec = core.getSignalJoinedById(sid) ?: continue
+                symbolBySignalId[sid] = rec.symbol
+                if (!isVerifiableRecord(rec)) continue
+                val sigKey = contractSignature(rec)
+                val resolved = resolvedBySig.getOrPut(sigKey) {
+                    resolveSignalProvider(rec, allowNetworkResolution = true)
+                }
+                resolvedBySignalId[sid] = resolved
+                val sigStart = effectiveCandleStart(rec)
+                coalescedItems += CoalescedBatchItem(sid, rec, resolved.first, resolved.second, sigStart)
             }
-            resolvedBySignalId[sid] = resolved
-            val sigStart = effectiveCandleStart(rec)
-            coalescedItems += CoalescedBatchItem(sid, rec, resolved.first, resolved.second, sigStart)
-        }
 
-        val prefetch = coalesceAndPrefetchBatch(
-            items = coalescedItems,
-            batchNow = batchNow,
-            bypassEmptyCooldown = runType.equals("manual", ignoreCase = true)
-        )
-        val groupKeyBySignalId = coalescedItems.associate { it.signalId to it.groupKey }
-
-        return ordered.map { sid ->
-            val gKey = groupKeyBySignalId[sid]
-            val preResolved = (gKey?.let { prefetch.resolvedOverrides[it] }) ?: resolvedBySignalId[sid]
-            if (preResolved != null && gKey != null) {
-                processSignal(
-                    signalId = sid,
-                    runType = runType,
-                    preResolved = preResolved,
-                    skipNetworkFetch = true,
-                    preFetchError = prefetch.errors[gKey]
-                )
-            } else {
-                processSignal(sid, runType)
+            val prefetch = coalesceAndPrefetchBatch(
+                items = coalescedItems,
+                batchNow = batchNow,
+                bypassEmptyCooldown = runType.equals("manual", ignoreCase = true)
+            ) { doneGroups, totalGroups, sym ->
+                val symTag = sym?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                pushProgress(true, 0, "prefetch", null, sym, "0/$total • Fetching candles $doneGroups/$totalGroups$symTag")
             }
+            val groupKeyBySignalId = coalescedItems.associate { it.signalId to it.groupKey }
+
+            for ((idx, sid) in ordered.withIndex()) {
+                val gKey = groupKeyBySignalId[sid]
+                val preResolved = (gKey?.let { prefetch.resolvedOverrides[it] }) ?: resolvedBySignalId[sid]
+                val out = if (preResolved != null && gKey != null) {
+                    processSignal(
+                        signalId = sid,
+                        runType = runType,
+                        preResolved = preResolved,
+                        skipNetworkFetch = true,
+                        preFetchError = prefetch.errors[gKey]
+                    )
+                } else {
+                    processSignal(sid, runType)
+                }
+                results += out
+                val completed = idx + 1
+                val sym = symbolBySignalId[sid]
+                val symTag = sym?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                pushProgress(true, completed, "evaluating", sid, sym, "$completed/$total$symTag")
+                onProgress(completed, total, "evaluating", sid, sym)
+            }
+            return results
+        } finally {
+            pushProgress(false, results.size, "done", null, null, "${results.size}/$total")
         }
     }
 
@@ -2317,6 +3179,11 @@ class VerificationService(
 
             val allTargetsHit = (rec.allTargetsHit ?: 0) == 1
             val closedBySlAfterTp = (rec.closedBySlAfterTp ?: 0) == 1
+            if (rec.verificationStatus == "manual_review") {
+                verDao.markScheduleManualRequired(sched.id, rec.tradeDetail?.take(250) ?: "Manual review needed", nowIso)
+                changed++
+                continue
+            }
             val isTerminal = rec.verificationStatus in TERMINAL_STATUSES ||
                 (rec.verificationStatus == "target_hit" && (allTargetsHit || closedBySlAfterTp))
             if (isTerminal) {
@@ -2674,7 +3541,10 @@ class VerificationService(
 
             val nextStatus: String
             val nextTime: String?
-            if (isDone) {
+            if (result.status == "manual_review") {
+                nextStatus = "manual_required"
+                nextTime = null
+            } else if (isDone) {
                 nextStatus = if (isTerminal) "completed" else "expired"
                 nextTime = null
             } else if (!hasEntered && !eligibleForAuto) {
@@ -2760,7 +3630,137 @@ class VerificationService(
             finalizeSchedule(info.job, info.record, info.provider, result)
         }
 
+        // 3. Scoped incremental option strike pre-caching (ATM +/- N around active pre-expiry option signals)
+        try {
+            val windowN = (settings["option_precache_window"]?.toIntOrNull() ?: 3).coerceIn(1, 5)
+            val preEnabled = (settings["option_precache_enabled"] ?: "true").equals("true", ignoreCase = true)
+            if (preEnabled) {
+                precacheOptionStrikesForActiveSignals(maxStrikesEachSide = windowN)
+            }
+        } catch (_: Exception) {
+        }
+
         return processed
+    }
+
+    /**
+     * Scoped incremental background pre-caching for active (non-expired) option signals:
+     * caches 1m candles in `[lastCachedTimestamp -> min(now, expiryClose)]` across `ATM +/- N`
+     * strikes on that signal's exact expiry, respecting provider rate limits and cooldowns.
+     */
+    suspend fun precacheOptionStrikesForActiveSignals(
+        maxStrikesEachSide: Int = 3,
+        maxContractsPerCycle: Int = 6,
+        now: Instant = Instant.now()
+    ): Int {
+        if (maxStrikesEachSide <= 0 || maxContractsPerCycle <= 0) return 0
+        val core = db.coreDao()
+        val market = db.marketDao()
+        val todayIst = LocalDate.now(istZone)
+        val activeSignals = core.getOptionSignalsJoinedForPreCache(limit = 60).filter { sig ->
+            sig.isDuplicate == 0 &&
+                sig.parsingStatus !in setOf("waiting_setup", "teaser_linked") &&
+                sig.strikePrice != null && sig.strikePrice > 0.0 &&
+                !sig.optionType.isNullOrBlank() &&
+                DefaultRulesEngine.normalizeSlCategory(sig.category, sig.symbol, sig.optionType) in
+                setOf("OPTIONS", "STOCK_OPTIONS", "MCX") &&
+                SignalLifecyclePolicy.isEligibleForAutoMonitoring(
+                    signalStart = TimeUtils.notificationInstant(sig.notificationTime, sig.receivedAt),
+                    now = now,
+                    category = sig.category,
+                    symbol = sig.symbol,
+                    optionType = sig.optionType
+                )
+        }
+        if (activeSignals.isEmpty()) return 0
+
+        var totalFetched = 0
+        var contractsFetched = 0
+        val seenContracts = mutableSetOf<String>()
+
+        for (sig in activeSignals) {
+            if (contractsFetched >= maxContractsPerCycle) break
+            val sigDate = TimeUtils.notificationInstant(sig.notificationTime, sig.receivedAt)
+                .atOffset(istZone).toLocalDate()
+            val expDate = effectiveLockedExpiry(sig) ?: continue
+            if (expDate.isBefore(todayIst)) continue // Pre-expiry only!
+
+            val rawSym = (sig.symbol ?: "").trim().uppercase(Locale.US)
+            if (rawSym.isEmpty()) continue
+            val underlying = FyersSymbolMapper.normalizeUnderlying(rawSym)
+            val optType = (sig.optionType ?: "CE").trim().uppercase(Locale.US)
+            val anchorStrike = sig.strikePrice ?: continue
+            val expIso = OptionsContractHelper.formatIsoDate(expDate) ?: continue
+
+            val (exchList, instTypes) = segmentAndTypesFor(sig.category.orEmpty(), underlying, true)
+            val allExch = (exchList + listOf("FYERS_NSE", "FYERS_BSE", "FYERS_MCX")).distinct()
+            val masterRows = market.findInstrumentsForUnderlying(allExch, instTypes, "$underlying%")
+                .filter { r ->
+                    FyersSymbolMapper.rowMatchesExactRootAndExchange(r, underlying, allExch.toSet()) &&
+                        OptionsContractHelper.parseExpiryLocalDate(r.expiry, sigDate) == expDate
+                }
+            val availableStrikes = masterRows.mapNotNull { r ->
+                val rawS = r.strike ?: 0.0
+                if (rawS <= 0.0) null else if (rawS >= 10000.0 && anchorStrike < 1000.0) rawS / 100.0 else if (rawS > anchorStrike * 50.0) rawS / 100.0 else rawS
+            }.distinct().sorted()
+            val step = OptionsContractHelper.inferStrikeStep(underlying, availableStrikes, anchorStrike)
+
+            // Order strikes closest to anchor first within [-maxStrikesEachSide .. +maxStrikesEachSide]
+            val targetStrikes = (-maxStrikesEachSide..maxStrikesEachSide)
+                .map { k -> anchorStrike + k * step }
+                .filter { it > 0.0 }
+                .map { t ->
+                    if (availableStrikes.isNotEmpty()) availableStrikes.minBy { abs(it - t) } else t
+                }
+                .distinct()
+                .sortedBy { abs(it - anchorStrike) }
+
+            val expClose = OptionsContractHelper.expiryCloseInstant(expDate)
+            val windowEnd = minOf(now, expClose)
+            val sessionOpen = todayIst.atTime(9, 15).atZone(istZone).toInstant()
+
+            for (strike in targetStrikes) {
+                if (contractsFetched >= maxContractsPerCycle) break
+                val syntheticRow = sig.copy(
+                    strikePrice = strike,
+                    optionType = optType,
+                    resolvedUnderlying = underlying,
+                    resolvedExpiryDate = expIso,
+                    resolvedContractSymbol = null,
+                    resolvedProvider = null
+                )
+                val (provider, resolvedSym) = resolveSignalProvider(syntheticRow, allowNetworkResolution = false)
+                if (provider !in setOf("angel_one", "fyers")) continue
+                if (resolvedSym.startsWith(FYERS_UNRESOLVED_PREFIX) || ":" !in resolvedSym) continue
+                if (activeProviderCooldown(provider).first != null) continue
+
+                val cacheSym = normalizeCacheSymbol(provider, resolvedSym.substringAfter(":"))
+                val dedupKey = "$provider|$cacheSym"
+                if (!seenContracts.add(dedupKey)) continue
+
+                val bounds = market.getCandleBounds(provider, cacheSym, MarketDao.ONE_MINUTE_INTERVALS)
+                val lastCachedDt = TimeUtils.parseUtcInstant(bounds?.maxTs)
+                val incrementalStart = if (lastCachedDt != null) {
+                    lastCachedDt.minusSeconds(60)
+                } else {
+                    val sigStart = TimeUtils.truncateToMinute(TimeUtils.notificationInstant(sig.notificationTime, sig.receivedAt))
+                    if (sigStart.isBefore(sessionOpen)) sigStart else sessionOpen
+                }
+                if (!windowEnd.isAfter(incrementalStart.plusSeconds(90))) continue
+                val exchHint = resolvedSym.substringBefore(":")
+                if (lastCachedDt != null && isClosedMarketAlreadyCovered(provider, exchHint, lastCachedDt, windowEnd)) continue
+
+                try {
+                    totalFetched += fetchProviderRange(provider, resolvedSym, cacheSym, incrementalStart, windowEnd, null)
+                    contractsFetched++
+                } catch (e: ProviderError) {
+                    if (e.category in setOf("rate_limited", "quota_exhausted", "auth_error")) {
+                        return totalFetched
+                    }
+                }
+            }
+        }
+        return totalFetched
     }
 
     /**
@@ -2783,31 +3783,10 @@ class VerificationService(
                 val record = core.getSignalJoinedById(tr.signalId) ?: continue
                 val catKey = DefaultRulesEngine.normalizeSlCategory(record.category, record.symbol, record.optionType)
                 val prof = DefaultRulesEngine.resolveInstrumentProfile(rules, record.category, record.symbol, record.optionType)
-                val symUpper = (record.symbol ?: "").trim().uppercase(Locale.US)
-                val symLookupKey = if (catKey == "MCX") "$symUpper:${if (!record.optionType.isNullOrBlank()) "OPT" else "FUT"}" else symUpper
-                val symOverride = rules[catKey]?.symbols?.get(symLookupKey)
-                    ?: if (catKey == "FOREX" && symUpper == "GOLD") rules[catKey]?.symbols?.get("XAUUSD")
-                    else if (catKey == "FOREX" && symUpper == "SILVER") rules[catKey]?.symbols?.get("XAGUSD")
-                    else null
-                val hasExplicitSymLot = symOverride?.lotSize != null && symOverride.lotSize > 0.0
-
-                var instLotFromMaster = 0.0
-                if (!hasExplicitSymLot && catKey in setOf("OPTIONS", "STOCK_OPTIONS", "MCX")) {
-                    val (provider, resolvedSym) = resolveSignalProvider(record, allowNetworkResolution = false)
-                    if (provider == "angel_one" && ":" in resolvedSym) {
-                        val (exchPart, tokPart) = resolvedSym.split(":", limit = 2)
-                        val instRow = market.getInstrumentByTokenAndExchange(tokPart, exchPart)
-                            ?: market.getInstrumentByToken(tokPart)
-                        if (instRow != null) {
-                            instLotFromMaster = instRow.lotSize ?: 0.0
-                        }
-                    }
-                }
-
-                val effectiveLotSize = when {
-                    !hasExplicitSymLot && instLotFromMaster > 0.0 -> instLotFromMaster
-                    prof.lotSize != null && prof.lotSize > 0.0 -> prof.lotSize
-                    else -> 1.0
+                val (provider, resolvedSym) = resolveSignalProvider(record, allowNetworkResolution = false)
+                val (effectiveLotSize, lotSource) = resolveDynamicLotSize(record, provider, resolvedSym, rules)
+                if (catKey in setOf("OPTIONS", "STOCK_OPTIONS", "MCX")) {
+                    persistResolvedSignalContract(record, provider, resolvedSym, effectiveLotSize, lotSource)
                 }
                 val pnlCurrency = if (catKey == "FOREX" || catKey == "CRYPTO") "USD" else "INR"
                 val dirUpper = (record.direction ?: "").trim().uppercase(Locale.US)
@@ -2836,62 +3815,48 @@ class VerificationService(
                 }
 
                 val storedLegs = JsonUtils.jsonToLegs(tr.legsJson)
-                var highestTpTotalPnl = 0.0
-                var tp1RealizedTotal = 0.0
-                val recalculatedLegs = mutableListOf<LegResult>()
-
-                for (lg in storedLegs) {
-                    val ep = if (lg.entryPrice > 0.0) lg.entryPrice else (entryPrice ?: 0.0)
-                    val legTp1 = targets.getOrNull(0)?.let { if (ep > 0.0) calcMoney(ep, it) else null }
-                    val legTp2 = targets.getOrNull(1)?.let { if (ep > 0.0) calcMoney(ep, it) else null }
-                    val legTp3 = targets.getOrNull(2)?.let { if (ep > 0.0) calcMoney(ep, it) else null }
-                    val legSl = stopLoss?.let { if (ep > 0.0) calcMoney(ep, it) else 0.0 } ?: 0.0
-
-                    if (!lg.entered) {
-                        recalculatedLegs += lg.copy(
-                            currency = pnlCurrency,
-                            positionLabel = if (ep > 0.0) positionLabelFor(ep) else null,
-                            tp1Pnl = legTp1,
-                            tp2Pnl = legTp2,
-                            tp3Pnl = legTp3,
-                            highestTpPnl = 0.0,
-                            slPnl = legSl
-                        )
-                        continue
-                    }
-
-                    val pts = lg.pointsPnl
-                    val legHighestPnl = if (catKey == "CRYPTO" && ep > 0.0) {
-                        DefaultRulesEngine.roundValue(pts * (prof.usdAmount / ep), 2)
-                    } else {
-                        DefaultRulesEngine.roundValue(pts * (prof.lots * effectiveLotSize), 2)
-                    }
-                    val legHeadlinePnl = when {
-                        lg.outcome == "target_hit" && 1 in lg.targetsHit && legTp1 != null -> legTp1
-                        lg.outcome == "target_hit" -> legHighestPnl
-                        lg.outcome == "stop_loss_hit" -> legHighestPnl
-                        else -> 0.0
-                    }
-                    highestTpTotalPnl = DefaultRulesEngine.roundValue(highestTpTotalPnl + legHighestPnl, 2)
-                    tp1RealizedTotal = DefaultRulesEngine.roundValue(tp1RealizedTotal + legHeadlinePnl, 2)
-                    recalculatedLegs += lg.copy(
-                        moneyPnl = legHeadlinePnl,
-                        currency = pnlCurrency,
-                        positionLabel = if (ep > 0.0) positionLabelFor(ep) else lg.positionLabel,
-                        tp1Pnl = legTp1,
-                        tp2Pnl = legTp2,
-                        tp3Pnl = legTp3,
-                        highestTpPnl = legHighestPnl,
-                        slPnl = legSl
+                val storedAvgLeg = JsonUtils.jsonToAverageLeg(tr.legsJson)
+                val recalculatedLegs = storedLegs.map { lg ->
+                    enrichLegSizing(
+                        lg = lg,
+                        fallbackEntryPrice = entryPrice ?: 0.0,
+                        stopLoss = stopLoss,
+                        targets = targets,
+                        pnlCurrency = pnlCurrency,
+                        catKey = catKey,
+                        prof = prof,
+                        effectiveLotSize = effectiveLotSize,
+                        calcMoney = ::calcMoney,
+                        positionLabelFor = ::positionLabelFor
                     )
                 }
 
-                val activeLegsForMatrix = recalculatedLegs.filter { it.entered }.ifEmpty {
-                    val baseEntry = entryPrice ?: 0.0
-                    if (baseEntry > 0.0) listOf(
-                        LegResult(1, baseEntry, false, null, "pending", null, null, 0.0, emptyList())
-                    ) else emptyList()
+                val extras = JsonUtils.jsonToDoubleList(record.additionalEntries)
+                val allEntriesList = buildList {
+                    entryPrice?.let { add(it) }
+                    for (ex in extras) if (ex !in this) add(ex)
                 }
+                val avgFallback = allEntriesList.takeIf { it.isNotEmpty() }
+                    ?.let { DefaultRulesEngine.roundValue(it.average(), 6) }
+                    ?: (entryPrice ?: 0.0)
+                val effectiveAvgSource = storedAvgLeg
+                    ?: (if (recalculatedLegs.size == 1) recalculatedLegs.first().copy(leg = 0, legType = "avg") else null)
+                val recalculatedAvgLeg = effectiveAvgSource?.let { avgLg ->
+                    enrichLegSizing(
+                        lg = avgLg,
+                        fallbackEntryPrice = avgFallback,
+                        stopLoss = stopLoss,
+                        targets = targets,
+                        pnlCurrency = pnlCurrency,
+                        catKey = catKey,
+                        prof = prof,
+                        effectiveLotSize = effectiveLotSize,
+                        calcMoney = ::calcMoney,
+                        positionLabelFor = ::positionLabelFor
+                    )
+                }
+
+                val activeLegsForMatrix = recalculatedLegs.filter { it.entered && !it.analysisOnly }.ifEmpty { recalculatedLegs }
                 val oldTpLevelsByIndex = JsonUtils.jsonToTpLevels(tr.tpLevelsJson).associateBy { it.index }
                 val newTpLevels = targets.mapIndexed { idx, tPrice ->
                     val tpNum = idx + 1
@@ -2923,14 +3888,33 @@ class VerificationService(
                     )
                 } else 0.0
 
-                val finalHeadlinePnl = if (storedLegs.isNotEmpty()) tp1RealizedTotal else tr.pnlAmount
-                val finalHighestTpPnl = if (storedLegs.isNotEmpty()) highestTpTotalPnl else tr.highestTpPnlAmount
+                val isHoldReview = record.verificationStatus == "manual_review"
+                val finalLegsForSave = if (isHoldReview) {
+                    recalculatedLegs.map { lg ->
+                        if (lg.entered) lg.copy(outcome = "manual_review", moneyPnl = 0.0, highestTpPnl = 0.0, targetsHit = emptyList()) else lg
+                    }
+                } else recalculatedLegs
+                val finalAvgForSave = if (isHoldReview && recalculatedAvgLeg != null && recalculatedAvgLeg.entered) {
+                    recalculatedAvgLeg.copy(outcome = "manual_review", moneyPnl = 0.0, highestTpPnl = 0.0, targetsHit = emptyList())
+                } else recalculatedAvgLeg
+
+                val enteredRecalcLegs = finalLegsForSave.filter { it.entered && !it.analysisOnly }
+                val finalHeadlinePnl = when {
+                    isHoldReview -> 0.0
+                    finalLegsForSave.isNotEmpty() -> DefaultRulesEngine.roundValue(enteredRecalcLegs.sumOf { it.moneyPnl }, 2)
+                    else -> tr.pnlAmount
+                }
+                val finalHighestTpPnl = when {
+                    isHoldReview -> 0.0
+                    finalLegsForSave.isNotEmpty() -> DefaultRulesEngine.roundValue(enteredRecalcLegs.sumOf { it.highestTpPnl }, 2)
+                    else -> tr.highestTpPnlAmount
+                }
 
                 verDao.updateTradeResultSizingPnl(
                     signalId = tr.signalId,
                     pnlAmount = finalHeadlinePnl,
                     pnlCurrency = pnlCurrency,
-                    legsJson = JsonUtils.legsToJson(recalculatedLegs),
+                    legsJson = JsonUtils.legsToJson(finalLegsForSave, finalAvgForSave),
                     tp1PnlAmount = tp1PnlAmount,
                     tp2PnlAmount = tp2PnlAmount,
                     tp3PnlAmount = tp3PnlAmount,
@@ -2943,6 +3927,90 @@ class VerificationService(
             }
         }
         return updated
+    }
+
+    private fun enrichLegSizing(
+        lg: LegResult,
+        fallbackEntryPrice: Double,
+        stopLoss: Double?,
+        targets: List<Double>,
+        pnlCurrency: String,
+        catKey: String,
+        prof: InstrumentProfile,
+        effectiveLotSize: Double,
+        calcMoney: (Double, Double) -> Double,
+        positionLabelFor: (Double) -> String
+    ): LegResult {
+        val ep = if (lg.entryPrice > 0.0) lg.entryPrice else fallbackEntryPrice
+        val legTp1 = targets.getOrNull(0)?.let { if (ep > 0.0) calcMoney(ep, it) else null }
+        val legTp2 = targets.getOrNull(1)?.let { if (ep > 0.0) calcMoney(ep, it) else null }
+        val legTp3 = targets.getOrNull(2)?.let { if (ep > 0.0) calcMoney(ep, it) else null }
+        val legSl = stopLoss?.let { if (ep > 0.0) calcMoney(ep, it) else 0.0 } ?: 0.0
+
+        if (!lg.entered) {
+            return lg.copy(
+                currency = pnlCurrency,
+                positionLabel = if (ep > 0.0) positionLabelFor(ep) else lg.positionLabel,
+                tp1Pnl = legTp1,
+                tp2Pnl = legTp2,
+                tp3Pnl = legTp3,
+                highestTpPnl = 0.0,
+                slPnl = legSl
+            )
+        }
+        val pts = lg.pointsPnl
+        val legHighestPnl = if (catKey == "CRYPTO" && ep > 0.0) {
+            DefaultRulesEngine.roundValue(pts * (prof.usdAmount / ep), 2)
+        } else {
+            DefaultRulesEngine.roundValue(pts * (prof.lots * effectiveLotSize), 2)
+        }
+        val legHeadlinePnl = when {
+            lg.outcome == "target_hit" && 1 in lg.targetsHit && legTp1 != null -> legTp1
+            lg.outcome == "target_hit" -> legHighestPnl
+            lg.outcome == "stop_loss_hit" -> legHighestPnl
+            else -> 0.0
+        }
+        return lg.copy(
+            moneyPnl = legHeadlinePnl,
+            currency = pnlCurrency,
+            positionLabel = if (ep > 0.0) positionLabelFor(ep) else lg.positionLabel,
+            tp1Pnl = legTp1,
+            tp2Pnl = legTp2,
+            tp3Pnl = legTp3,
+            highestTpPnl = legHighestPnl,
+            slPnl = legSl,
+            beSim = lg.beSim?.let { sim -> resizeProjection(sim, ep, stopLoss, targets, catKey, prof, effectiveLotSize, calcMoney) },
+            beStrictSim = lg.beStrictSim?.let { sim -> resizeProjection(sim, ep, stopLoss, targets, catKey, prof, effectiveLotSize, calcMoney) }
+        )
+    }
+
+    private fun resizeProjection(
+        sim: BreakevenModeProjection,
+        ep: Double,
+        stopLoss: Double?,
+        targets: List<Double>,
+        catKey: String,
+        prof: InstrumentProfile,
+        effectiveLotSize: Double,
+        calcMoney: (Double, Double) -> Double
+    ): BreakevenModeProjection {
+        val tp1 = targets.getOrNull(0)?.let { if (ep > 0.0) calcMoney(ep, it) else null }
+        val tp2 = targets.getOrNull(1)?.let { if (ep > 0.0) calcMoney(ep, it) else null }
+        val tp3 = targets.getOrNull(2)?.let { if (ep > 0.0) calcMoney(ep, it) else null }
+        val sl = stopLoss?.let { if (ep > 0.0) calcMoney(ep, it) else 0.0 } ?: 0.0
+        if (!sim.entered) return sim.copy(tp1Pnl = tp1, tp2Pnl = tp2, tp3Pnl = tp3, highestTpPnl = 0.0, slPnl = sl, moneyPnl = 0.0)
+        val highPnl = if (catKey == "CRYPTO" && ep > 0.0) {
+            DefaultRulesEngine.roundValue(sim.pointsPnl * (prof.usdAmount / ep), 2)
+        } else {
+            DefaultRulesEngine.roundValue(sim.pointsPnl * (prof.lots * effectiveLotSize), 2)
+        }
+        val headline = when {
+            sim.outcome == "target_hit" && 1 in sim.targetsHit && tp1 != null -> tp1
+            sim.outcome == "target_hit" -> highPnl
+            sim.outcome == "stop_loss_hit" -> highPnl
+            else -> 0.0
+        }
+        return sim.copy(moneyPnl = headline, tp1Pnl = tp1, tp2Pnl = tp2, tp3Pnl = tp3, highestTpPnl = highPnl, slPnl = sl)
     }
 
     private fun jsonObjectToMap(raw: String): Map<String, Any?> {
@@ -2969,13 +4037,25 @@ class VerificationService(
         const val TWELVE_DATA_CHUNK_MINUTES = 4500L
         const val FYERS_UNRESOLVED_PREFIX = "UNRESOLVED|"
 
+        fun canonicalMarketSymbol(symbol: String): String {
+            val compact = symbol.trim().uppercase(Locale.US).replace(Regex("[\\s/_\\-]+"), "")
+            return when (compact) {
+                "USOIL", "WTI", "WTIUSD", "XTIUSD", "CL" -> "USOIL"
+                "UKOIL", "BRENT", "BRENTUSD", "XBRUSD" -> "UKOIL"
+                "NAS100", "US100", "USTEC", "NASDAQ100", "NASDAQ", "NDX" -> "NAS100"
+                "US30", "DJ30", "DOW30", "DOWJONES", "DJI" -> "US30"
+                else -> compact
+            }
+        }
+
         fun normalizeCacheSymbol(provider: String, symbol: String): String {
             val trimmed = symbol.trim()
+            if (trimmed.isEmpty()) return ""
             if (provider.equals("twelve_data", ignoreCase = true)) {
-                return trimmed.replace("/", "").uppercase(Locale.US)
+                return canonicalMarketSymbol(trimmed)
             }
             if (provider.equals("binance", ignoreCase = true)) {
-                return trimmed.uppercase(Locale.US)
+                return OkHttpMarketDataProviders.normalizeBinanceSymbol(trimmed)
             }
             if (provider.equals("fyers", ignoreCase = true)) {
                 return trimmed.substringAfter(":").uppercase(Locale.US)
@@ -2997,20 +4077,34 @@ class VerificationService(
             return out
         }
 
-        val TERMINAL_STATUSES = setOf("stop_loss_hit", "ambiguous", "entry_not_hit", "missed_entry_tp", "missed_entry_sl")
+        val TERMINAL_STATUSES = setOf("stop_loss_hit", "ambiguous", "entry_not_hit", "missed_entry_tp", "missed_entry_sl", "manual_review", "breakeven_closed", "missed_reentry")
         val INDEX_BFO = setOf("SENSEX", "BANKEX")
-        val INDEX_NFO = setOf("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50")
-        val MCX_SYMBOLS = setOf(
-            "CRUDEOIL", "CRUDEOILM", "NATURALGAS", "NATGASMINI",
-            "GOLD", "GOLDM", "GOLDPETAL", "GOLDGUINEA",
-            "SILVER", "SILVERM", "SILVERMIC",
-            "COPPER", "ZINC", "ALUMINIUM", "LEAD", "NICKEL"
-        )
+        val INDEX_NFO = setOf("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "NIFTYIT")
+        val MCX_SYMBOLS = FyersSymbolMapper.MCX_SYMBOLS
         val FOREX_ROUTED_SYMBOLS = setOf(
             "XAUUSD", "XAGUSD", "EURUSD", "GBPUSD", "USDJPY",
-            "AUDUSD", "USDCAD", "USDCHF", "NZDUSD", "USOIL", "UKOIL"
+            "AUDUSD", "USDCAD", "USDCHF", "NZDUSD",
+            "USOIL", "WTI", "WTIUSD", "XTIUSD", "UKOIL", "BRENT", "XBRUSD",
+            "NAS100", "US100", "USTEC", "NASDAQ100", "NDX",
+            "US30", "DJ30", "DOW30", "DJI",
+            "SPX500", "US500", "GER40", "UK100"
         )
         val SYMBOL_ALIASES = mapOf(
+            "CRUDE" to "CRUDEOIL",
+            "CRUDE OIL" to "CRUDEOIL",
+            "CRUDE-OIL" to "CRUDEOIL",
+            "CRUDEOILMINI" to "CRUDEOILM",
+            "CRUDE OIL MINI" to "CRUDEOILM",
+            "NATGAS" to "NATURALGAS",
+            "NATURAL GAS" to "NATURALGAS",
+            "NATURAL-GAS" to "NATURALGAS",
+            "NATGAS MINI" to "NATGASMINI",
+            "NATURAL GAS MINI" to "NATGASMINI",
+            "ALUMINUM" to "ALUMINIUM",
+            "NIFTY50" to "NIFTY",
+            "NIFTY 50" to "NIFTY",
+            "NIFTYBANK" to "BANKNIFTY",
+            "NIFTY BANK" to "BANKNIFTY",
             "NAVINFLOUR" to "NAVINFLUOR",
             "BAJAJFIN" to "BAJAJFINSV",
             "TATAMOTOR" to "TATAMOTORS",

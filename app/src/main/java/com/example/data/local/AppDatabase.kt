@@ -32,9 +32,10 @@ import com.example.util.TimeUtils
         VerificationScheduleEntity::class,
         VerificationRunEntity::class,
         ParsingRunEntity::class,
-        SystemLogEntity::class
+        SystemLogEntity::class,
+        InstrumentLotSizeEntity::class
     ],
-    version = 7,
+    version = 9,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -99,6 +100,11 @@ abstract class AppDatabase : RoomDatabase() {
             "forex_rr_1to1_enabled" to "true",
             "forex_default_sl_points" to "10",
             "forex_default_sl_pips" to "100",
+            "breakeven_enabled" to "false",
+            "breakeven_trigger_mode" to "tp1_ratio",
+            "breakeven_threshold_value" to "50",
+            "breakeven_strict_manual" to "false",
+            "breakeven_min_confidence" to "60",
             "default_sl_rules" to DefaultRulesEngine.rulesToJson(ParserConstants.defaultSlSeed())
         )
         for ((k, v) in defaults) {
@@ -238,6 +244,35 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE signals ADD COLUMN price_scale_factor REAL")
+                db.execSQL("ALTER TABLE signals ADD COLUMN raw_levels_json TEXT")
+            }
+        }
+
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE signals ADD COLUMN resolved_underlying TEXT")
+                db.execSQL("ALTER TABLE signals ADD COLUMN resolved_expiry_date TEXT")
+                db.execSQL("ALTER TABLE signals ADD COLUMN resolved_contract_symbol TEXT")
+                db.execSQL("ALTER TABLE signals ADD COLUMN resolved_provider TEXT")
+                db.execSQL("ALTER TABLE signals ADD COLUMN resolved_lot_size REAL")
+                db.execSQL("ALTER TABLE signals ADD COLUMN resolved_lot_source TEXT")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `instrument_lot_sizes` (
+                        `underlying` TEXT NOT NULL PRIMARY KEY,
+                        `exchange_segment` TEXT NOT NULL,
+                        `lot_size` REAL NOT NULL,
+                        `source` TEXT NOT NULL,
+                        `updated_at` TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         @Volatile
         private var instance: AppDatabase? = null
 
@@ -248,7 +283,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     DB_NAME
                 )
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
                     .fallbackToDestructiveMigration(false)
                     .build()
                     .also { instance = it }

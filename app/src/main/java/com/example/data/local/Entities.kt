@@ -131,6 +131,14 @@ data class SignalEntity(
     @ColumnInfo(name = "reference_raw_notification_id") val referenceRawNotificationId: Long? = null,
     @ColumnInfo(name = "reference_signal_time") val referenceSignalTime: String? = null,
     @ColumnInfo(name = "reference_entry_price") val referenceEntryPrice: Double? = null,
+    @ColumnInfo(name = "price_scale_factor") val priceScaleFactor: Double? = null,
+    @ColumnInfo(name = "raw_levels_json") val rawLevelsJson: String? = null,
+    @ColumnInfo(name = "resolved_underlying") val resolvedUnderlying: String? = null,
+    @ColumnInfo(name = "resolved_expiry_date") val resolvedExpiryDate: String? = null,
+    @ColumnInfo(name = "resolved_contract_symbol") val resolvedContractSymbol: String? = null,
+    @ColumnInfo(name = "resolved_provider") val resolvedProvider: String? = null,
+    @ColumnInfo(name = "resolved_lot_size") val resolvedLotSize: Double? = null,
+    @ColumnInfo(name = "resolved_lot_source") val resolvedLotSource: String? = null,
     @ColumnInfo(name = "updated_at") val updatedAt: String
 )
 
@@ -417,4 +425,13 @@ data class SystemLogEntity(
     val severity: String,
     val source: String,
     val message: String
+)
+
+@Entity(tableName = "instrument_lot_sizes")
+data class InstrumentLotSizeEntity(
+    @PrimaryKey val underlying: String,
+    @ColumnInfo(name = "exchange_segment") val exchangeSegment: String,
+    @ColumnInfo(name = "lot_size") val lotSize: Double,
+    val source: String,
+    @ColumnInfo(name = "updated_at") val updatedAt: String
 )

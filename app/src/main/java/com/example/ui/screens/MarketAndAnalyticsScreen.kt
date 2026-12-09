@@ -278,6 +278,22 @@ private fun AnalyticsTab(viewModel: MainViewModel) {
                             modifier = Modifier.testTag("analytics_basis_$k")
                         )
                     }
+                    listOf("combined" to "Entry: Default", "avg" to "Entry: Average", "entry1" to "Entry: E1", "entry2" to "Entry: E2").forEach { (k, lbl) ->
+                        FilterChip(
+                            selected = filter.entryMode == k,
+                            onClick = { viewModel.updateAnalyticsFilter { it.copy(entryMode = k) } },
+                            label = { Text(lbl) },
+                            modifier = Modifier.testTag("analytics_entry_$k")
+                        )
+                    }
+                    listOf("standard" to "Standard", "breakeven" to "BE + Re-Entry", "breakeven_strict_manual" to "Strict Manual BE").forEach { (k, lbl) ->
+                        FilterChip(
+                            selected = filter.executionMode == k,
+                            onClick = { viewModel.updateAnalyticsFilter { it.copy(executionMode = k) } },
+                            label = { Text(lbl) },
+                            modifier = Modifier.testTag("analytics_execution_$k")
+                        )
+                    }
                 }
 
                 // Channel chips
@@ -387,7 +403,8 @@ private fun AnalyticsTab(viewModel: MainViewModel) {
                         )
                     }
                     Text(
-                        "TP1: ${grp.tp1Hits}  •  TP2: ${grp.tp2Hits}  •  TP3: ${grp.tp3Hits}  •  SL: ${grp.slOnlyHits}  •  Pending: ${grp.pendingCount}",
+                        "TP1: ${grp.tp1Hits}  •  TP2: ${grp.tp2Hits}  •  TP3: ${grp.tp3Hits}  •  SL: ${grp.slOnlyHits}  •  Pending: ${grp.pendingCount}" +
+                            if (grp.breakevenCycles > 0) "  •  BE×${grp.breakevenCycles} (${grp.breakevenConfidenceTier ?: ""} ${grp.avgBreakevenConfidence ?: ""})" else "",
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
                         color = EmeraldAccent
                     )
@@ -424,6 +441,11 @@ private fun AnalyticsTab(viewModel: MainViewModel) {
                             )
                         }
                     }
+                    Text(
+                        text = "Scenes — Avg: ${grp.avgEntryWinRate}% (${if (hasInrGrp) formatPnl(grp.avgEntryPnlInr, "INR") else formatPnl(grp.avgEntryPnlUsd, "USD")}) • E1: ${grp.entry1WinRate}% (${if (hasInrGrp) formatPnl(grp.entry1PnlInr, "INR") else formatPnl(grp.entry1PnlUsd, "USD")}) • E2: ${grp.entry2WinRate}% (${if (hasInrGrp) formatPnl(grp.entry2PnlInr, "INR") else formatPnl(grp.entry2PnlUsd, "USD")})",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                        color = TextSecondary
+                    )
                 }
             }
         }
@@ -510,6 +532,19 @@ private fun AnalyticsTab(viewModel: MainViewModel) {
                     Text("TP→SL: ${ch.tpThenSlHits} • SL Only: ${ch.stops} • Pending: ${ch.pending}", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                     Text("Today TP:${ch.todayTp} SL:${ch.todaySl}", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
                 }
+                if (ch.breakevenCycles > 0) {
+                    val tier = ch.breakevenConfidenceTier ?: ""
+                    val scoreStr = ch.avgBreakevenConfidence?.let { "Avg Conf $it ($tier)" } ?: ""
+                    Text(
+                        text = "Breakeven Cycles: ${ch.breakevenCycles}${if (scoreStr.isNotEmpty()) " • $scoreStr" else ""}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                        color = when (tier) {
+                            "HIGH" -> EmeraldAccent
+                            "MEDIUM" -> SignalBlue
+                            else -> AmberWarn
+                        }
+                    )
+                }
                 HorizontalDivider(color = NavyBorder)
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Column {
@@ -529,6 +564,11 @@ private fun AnalyticsTab(viewModel: MainViewModel) {
                         )
                     }
                 }
+                Text(
+                    text = "Avg: ${ch.avgEntryWinRate}% (${if (hasInr) formatPnl(ch.avgEntryPnlInr, "INR") else formatPnl(ch.avgEntryPnlUsd, "USD")}) • E1: ${ch.entry1WinRate}% (${if (hasInr) formatPnl(ch.entry1PnlInr, "INR") else formatPnl(ch.entry1PnlUsd, "USD")}) • E2: ${ch.entry2WinRate}% (${if (hasInr) formatPnl(ch.entry2PnlInr, "INR") else formatPnl(ch.entry2PnlUsd, "USD")})",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                    color = TextSecondary
+                )
             }
         }
     }

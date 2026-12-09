@@ -7,12 +7,14 @@ import com.example.data.local.RawNotificationEntity
 import com.example.data.local.SignalEntity
 import com.example.data.local.SystemLogEntity
 import com.example.data.local.VerificationScheduleEntity
+import com.example.data.provider.FyersSymbolMapper
 import com.example.domain.model.AppEvent
 import com.example.domain.model.DefaultSlCategoryRule
 import com.example.domain.model.ParsedSignal
 import com.example.domain.model.SourceNotificationRow
 import com.example.domain.parser.DefaultRulesEngine
 import com.example.domain.parser.SignalParser
+import com.example.domain.verification.OptionsContractHelper
 import com.example.domain.verification.SignalLifecyclePolicy
 import com.example.util.JsonUtils
 import com.example.util.TimeUtils
@@ -459,6 +461,14 @@ class SignalIngestionService(
                 // Apply default SL/TP or Forex 1:1 RR ONCE after symbol inheritance & teaser entry merge
                 item = DefaultRulesEngine.applyPostParseRules(item, rawCat, slRules, effForexRrConfig)
 
+                val sigRefDate = incomingTime.atZone(SignalLifecyclePolicy.IST_ZONE).toLocalDate()
+                val initialResolvedUnderlying = item.symbol?.trim()?.takeIf { it.isNotEmpty() }
+                    ?.let { FyersSymbolMapper.normalizeUnderlying(it) }
+                val parsedIngestHint = OptionsContractHelper.parseExpiryHint(item.expiryDate, sigRefDate)
+                val initialResolvedExpiry = if (parsedIngestHint != null && !parsedIngestHint.isMonthOnly) {
+                    OptionsContractHelper.formatIsoDate(parsedIngestHint.date)
+                } else null
+
                 val signalId = core.insertSignal(
                     SignalEntity(
                         rawNotificationId = rawId,
@@ -480,6 +490,8 @@ class SignalIngestionService(
                         referenceRawNotificationId = refRawId,
                         referenceSignalTime = refSignalTimeIso,
                         referenceEntryPrice = refEntryPrice,
+                        resolvedUnderlying = initialResolvedUnderlying,
+                        resolvedExpiryDate = initialResolvedExpiry,
                         updatedAt = nowIso
                     )
                 )

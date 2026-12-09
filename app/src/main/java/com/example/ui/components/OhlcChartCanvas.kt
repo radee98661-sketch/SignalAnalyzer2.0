@@ -115,7 +115,13 @@ fun OhlcChartCanvas(
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
-                if (!chartData.detail.isNullOrBlank()) {
+                if (!chartData.expiredNotice.isNullOrBlank()) {
+                    Text(
+                        chartData.expiredNotice,
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = CoralRed
+                    )
+                } else if (!chartData.detail.isNullOrBlank()) {
                     Text(chartData.detail, style = MaterialTheme.typography.bodySmall, color = AmberWarn)
                 }
             }
@@ -182,12 +188,14 @@ fun OhlcChartCanvas(
             val isTp = ev.type == "tp_hit"
             val isSlAfterTp = ev.type == "sl_after_tp"
             val isSl = ev.type == "sl_hit" || ev.type == "ambiguous"
-            val isNearMiss = ev.type in setOf("near_entry", "missed_tp_hit", "missed_sl_hit")
+            val isNearMiss = ev.type in setOf("near_entry", "missed_tp_hit", "missed_sl_hit", "pre_entry_tp", "pre_entry_sl")
             val lbl = when {
                 ev.type == "entry_hit" -> ev.leg?.let { "E$it" } ?: "ENTRY"
                 ev.type == "near_entry" -> "NEAR"
                 ev.type == "missed_tp_hit" -> "~TP"
                 ev.type == "missed_sl_hit" -> "~SL"
+                ev.type == "pre_entry_tp" -> "PRE-TP"
+                ev.type == "pre_entry_sl" -> "PRE-SL"
                 isTp -> ev.label.substringBefore(" ")
                 isSlAfterTp -> "SL*"
                 isSl -> "SL"
@@ -272,6 +280,18 @@ fun OhlcChartCanvas(
             .padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
+        if (!chartData.expiredNotice.isNullOrBlank()) {
+            Text(
+                text = chartData.expiredNotice,
+                style = MaterialTheme.typography.labelSmall,
+                color = AmberWarn,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(AmberWarn.copy(alpha = 0.14f))
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
+            )
+        }
         // Controls toolbar
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -548,6 +568,9 @@ fun OhlcChartCanvas(
                 )
                 chartData.additionalEntries.forEachIndexed { idx, v ->
                     drawLevel(v, "E${idx + 2}", SignalBlue, android.graphics.Color.parseColor("#60A5FA"))
+                }
+                if (chartData.additionalEntries.isNotEmpty() && chartData.averageEntryPrice != null) {
+                    drawLevel(chartData.averageEntryPrice, "AVG", AmberWarn, android.graphics.Color.parseColor("#F59E0B"))
                 }
                 drawLevel(chartData.stopLoss, "SL", CoralRed, android.graphics.Color.parseColor("#FF7285"))
                 chartData.targets.forEachIndexed { idx, v ->

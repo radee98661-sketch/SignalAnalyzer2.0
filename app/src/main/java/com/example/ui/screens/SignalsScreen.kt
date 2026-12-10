@@ -1022,7 +1022,7 @@ private fun SignalAccordionCard(
                             val metaParts = buildList {
                                 if (!expStr.isNullOrBlank()) add("Exp $expStr")
                                 if (lotVal != null && lotVal > 0.0 && !sig.lotSizeSource.isNullOrBlank()) {
-                                    add("Lot ${DefaultRulesEngine.formatG(lotVal)} (${sig.lotSizeSource})")
+                                    add("Lot ${DefaultRulesEngine.formatG(lotVal)} (${DefaultRulesEngine.formatLotSizeSourceLabel(sig.lotSizeSource)})")
                                 }
                             }
                             Text(

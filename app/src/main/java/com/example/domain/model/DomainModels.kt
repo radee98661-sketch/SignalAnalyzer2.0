@@ -28,6 +28,7 @@ data class DefaultSlSymbolRule(
     val tp3: Double? = null,
     val lots: Double? = null,
     val lotSize: Double? = null,
+    val lotSizeSource: String? = null,
     val usdAmount: Double? = null
 )
 
@@ -52,7 +53,9 @@ data class InstrumentProfile(
     val tp3: Double?,
     val lots: Double,
     val lotSize: Double?,
-    val usdAmount: Double
+    val usdAmount: Double,
+    val symbolLotSize: Double? = null,
+    val lotSizeSource: String? = null
 )
 
 data class Candle(

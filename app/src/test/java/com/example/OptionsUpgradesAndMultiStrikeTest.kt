@@ -345,7 +345,8 @@ class OptionsUpgradesAndMultiStrikeTest {
         )
         val (_, verification, repo) = buildServices(providers)
 
-        // 1. Angel One master refresh resolves actual lot sizes (stock RELIANCE = 250, index NIFTY = 75 overriding seed 65)
+        // 1. Angel One master refresh resolves actual lot sizes when Settings box is empty (RELIANCE = 250),
+        //    while non-empty seeded NIFTY (65) remains locked until explicitly cleared
         repo.refreshAngelInstrumentMaster()
         val relSigId = insertOptionSignal("RELIANCE", 1300.0, "CE", category = "Stock Options")
         val nifSigId = insertOptionSignal("NIFTY", 24500.0, "CE", category = "Index Options")
@@ -360,35 +361,53 @@ class OptionsUpgradesAndMultiStrikeTest {
         assertEquals(250.0, relLot, 1e-6)
         assertEquals("angel_one_master", relSrc)
 
-        val (nifLot, nifSrc) = verification.resolveDynamicLotSize(
+        // NIFTY has seeded builtin_default = 65 -> locked first
+        val (nifLockedLot, nifLockedSrc) = verification.resolveDynamicLotSize(
             db.coreDao().getSignalJoinedById(nifSigId)!!,
             "angel_one",
             "NFO:44222",
             rules
         )
+        assertEquals(65.0, nifLockedLot, 1e-6)
+        assertEquals("builtin_default", nifLockedSrc)
+
+        // Clearing NIFTY Lot Size box allows Angel One master (75) to fill & auto-save it
+        val rulesWithEmptyNifty = repo.getDefaultSlRules()
+        rulesWithEmptyNifty["OPTIONS"]!!.symbols["NIFTY"] =
+            rulesWithEmptyNifty["OPTIONS"]!!.symbols["NIFTY"]!!.copy(lotSize = null, lotSizeSource = null)
+        repo.saveDefaultSlRules(rulesWithEmptyNifty)
+        val (nifLot, nifSrc) = verification.resolveDynamicLotSize(
+            db.coreDao().getSignalJoinedById(nifSigId)!!,
+            "angel_one",
+            "NFO:44222",
+            repo.getDefaultSlRules()
+        )
         assertEquals(75.0, nifLot, 1e-6)
         assertEquals("angel_one_master", nifSrc)
 
-        // 2. FYERS master refresh resolves INFY = 400 and BANKNIFTY = 35
+        // 2. FYERS master refresh resolves INFY = 400 when empty
         repo.refreshFyersSymbolMaster(segments = listOf("NSE_FO"))
         val infySigId = insertOptionSignal("INFY", 1800.0, "CE", category = "Stock Options")
         val (infyLot, infySrc) = verification.resolveDynamicLotSize(
             db.coreDao().getSignalJoinedById(infySigId)!!,
             "fyers",
             "NSE:INFY26DEC1800CE",
-            rules
+            repo.getDefaultSlRules()
         )
         assertEquals(400.0, infyLot, 1e-6)
         assertEquals("fyers_master", infySrc)
 
-        // 3. Offline fallback: clear instruments master, verify cached `instrument_lot_sizes` map is used
+        // 3. Offline fallback: clear RELIANCE Settings box & instruments master, verify cached `instrument_lot_sizes` map is used
+        val clearedRelRules = repo.getDefaultSlRules()
+        clearedRelRules["STOCK_OPTIONS"]!!.symbols.remove("RELIANCE")
+        repo.saveDefaultSlRules(clearedRelRules)
         db.marketDao().upsertInstrumentLotSize("RELIANCE", "NFO", 250.0, "angel_one_master", TimeUtils.utcNowIso())
         db.openHelper.writableDatabase.execSQL("DELETE FROM instruments")
         val (relOfflineLot, relOfflineSrc) = verification.resolveDynamicLotSize(
             db.coreDao().getSignalJoinedById(relSigId)!!,
             "angel_one",
             "RELIANCE",
-            rules
+            repo.getDefaultSlRules()
         )
         assertEquals(250.0, relOfflineLot, 1e-6)
         assertEquals("cached_lot_map", relOfflineSrc)
@@ -399,7 +418,7 @@ class OptionsUpgradesAndMultiStrikeTest {
             db.coreDao().getSignalJoinedById(unknownStockId)!!,
             "angel_one",
             "ZOMATO",
-            rules
+            repo.getDefaultSlRules()
         )
         assertEquals(1.0, unkLot, 1e-6)
         assertEquals("fallback_default", unkSrc)
@@ -568,17 +587,18 @@ class OptionsUpgradesAndMultiStrikeTest {
         assertTrue(setup.canEditStrikes)
         assertFalse(setup.isExpired)
         assertEquals(6, setup.rows.size)
-        assertEquals(75.0, setup.lotSize, 1e-6)
+        // Settings-first locked default for NIFTY is 65.0
+        assertEquals(65.0, setup.lotSize, 1e-6)
 
         val itm3 = setup.rows.first { it.bucketCode == "ITM-3" }
         assertTrue(itm3.isOverridden)
         assertEquals(24300.0, itm3.strikePrice, 1e-6)
         assertEquals(300.0, itm3.entryPremium!!, 1e-6)
-        assertEquals(300.0 * 75.0, itm3.estimatedLotCapital!!, 1e-6) // 22500
+        assertEquals(300.0 * 65.0, itm3.estimatedLotCapital!!, 1e-6) // 19500
         assertEquals(40.0, itm3.mfePoints!!, 1e-6)
         assertEquals(-15.0, itm3.maePoints!!, 1e-6)
         assertEquals(20.0, itm3.simulatedPnlPoints!!, 1e-6)
-        assertEquals(20.0 * 75.0, itm3.simulatedPnlAmount!!, 1e-6) // 1500
+        assertEquals(20.0 * 65.0, itm3.simulatedPnlAmount!!, 1e-6) // 1300
 
         // Primary signal verification status & trade_results remain untouched
         val afterSignal = repo.getSignalEnriched(sigId)!!
@@ -883,7 +903,7 @@ class OptionsUpgradesAndMultiStrikeTest {
             updatedAt = nowIso
         )
 
-        // Verify resolveDynamicLotSize skips FYERS MCX 1.0 and uses 100.0 even when provider is "fyers"
+        // Verify resolveDynamicLotSize locks Settings builtin_default (100.0) first and skips FYERS MCX 1.0 even when provider is "fyers"
         val (dynLot, dynSrc) = verification.resolveDynamicLotSize(
             db.coreDao().getSignalJoinedById(sigId)!!,
             "fyers",
@@ -891,7 +911,7 @@ class OptionsUpgradesAndMultiStrikeTest {
             repo.getDefaultSlRules()
         )
         assertEquals(100.0, dynLot, 1e-6)
-        assertEquals("angel_one_master", dynSrc)
+        assertEquals("builtin_default", dynSrc)
 
         // Run startup repair -> cleans 8 DECEMBER 2026 -> DEC 2026, clears 2026-12-08, recalculates P&L +50 -> +5000
         val repairedCount = verification.repairPoisonedExpiryAndMcxLotRows()

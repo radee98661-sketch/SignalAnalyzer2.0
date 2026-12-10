@@ -1455,7 +1455,7 @@ function buildCardParsedHtml(r) {
             <div><span>Targets</span><b>${esc(targetsText)}</b></div>
             <div><span>Realized P&amp;L</span><b>${r.trades_count ? esc(fmtPnl(r.pnl_amount, r.pnl_currency)) : '—'}</b></div>
             <div><span>Option &amp; DTE</span><b>${esc([r.option_type, r.strike_price, r.resolved_expiry_date || r.expiry_date, r.dte_label].filter(Boolean).join(' • ') || '—')}</b></div>
-            <div><span>Lot Size</span><b>${r.lot_size != null ? esc(`${r.lot_size} (${r.lot_size_source || 'default'})`) : '—'}</b></div>
+            <div><span>Lot Size</span><b>${r.lot_size != null ? esc(`${r.lot_size} (${fmtLotSourceLabel(r.lot_size_source)})`) : '—'}</b></div>
           </div>
           ${r.price_scale_factor != null && r.raw_levels ? `<p style="font-size:11px;margin:8px 0 0;color:#60a5fa"><b>Decimal Scaled (${esc(formatScaleLabel(r.price_scale_factor))}):</b> Raw (${esc(formatRawLevelsSummary(r.raw_levels))})</p>` : ''}
           <p class="muted" style="font-size:11px;margin:8px 0 0">${esc(r.parsing_explanation || '')}</p>`;
@@ -3027,6 +3027,25 @@ function updateProviderUI() {
 let defaultSlState = [];
 let selectedDefaultSlCatKey = null;
 let defaultSlSymFilter = '';
+function fmtLotSourceLabel(src) {
+  const s = String(src || '').trim().toLowerCase();
+  if (!s) return 'Auto';
+  if (s === 'manual') return 'Manual';
+  if (s === 'builtin_default' || s === 'rule_default') return 'Built-in';
+  if (s === 'angel_one_master' || s === 'angel_one_live_search') return 'Angel One';
+  if (s === 'fyers_master') return 'FYERS';
+  if (s === 'cached_lot_map') return 'Cached';
+  if (s === 'fallback_default') return 'Fallback';
+  return src;
+}
+function lotSourceBadgeClass(src, hasVal) {
+  if (!hasVal) return 'lot-src-auto';
+  const s = String(src || '').trim().toLowerCase();
+  if (s === 'manual') return 'lot-src-manual';
+  if (s === 'builtin_default' || s === 'rule_default') return 'lot-src-builtin';
+  if (s.startsWith('angel_one') || s.startsWith('fyers')) return 'lot-src-broker';
+  return 'lot-src-auto';
+}
 function renderDefaultSlCategories() {
   const host = $('#default-sl-categories');
   if (!host) return;
@@ -3044,8 +3063,14 @@ function renderDefaultSlCategories() {
       ${defaultSlState.map(cat => {
         const isActive = cat.key === selectedDefaultSlCatKey;
         const isUsd = cat.sizing_mode === 'usd';
+        const allowCatLot = cat.allow_category_lot_size !== false;
         const u = cat.unit === 'pips' ? 'pips' : cat.unit === 'pct' ? '%' : 'pts';
-        const sizingTxt = isUsd ? `$${fmtVal(cat.usd_amount)}` : `${fmtVal(cat.lots || 1)} × ${cat.lot_size === '' || cat.lot_size == null ? 'Auto' : esc(cat.lot_size)}`;
+        const defaultLots = cat.key === 'FOREX' ? 0.01 : 1;
+        const sizingTxt = isUsd
+          ? `$${fmtVal(cat.usd_amount)}`
+          : allowCatLot
+            ? `${fmtVal(cat.lots || defaultLots)} × ${cat.lot_size === '' || cat.lot_size == null ? 'Auto' : esc(cat.lot_size)}`
+            : `${fmtVal(cat.lots || defaultLots)} lot × Per-instrument`;
         return `
           <button type="button" class="sl-cat-chip ${isActive ? 'active' : ''}" data-select-sl-cat="${esc(cat.key)}">
             <div class="sl-cat-chip-top">
@@ -3062,6 +3087,7 @@ function renderDefaultSlCategories() {
   if (cIdx >= 0) {
     const cat = defaultSlState[cIdx];
     const isUsd = cat.sizing_mode === 'usd';
+    const allowCatLot = cat.allow_category_lot_size !== false;
     const u = cat.unit === 'pips' ? 'pips' : cat.unit === 'pct' ? '%' : 'pts';
     const q = defaultSlSymFilter.trim().toLowerCase();
     const filteredSymbols = cat.symbols
@@ -3089,12 +3115,19 @@ function renderDefaultSlCategories() {
             <label>TP3<input type="number" step="any" data-cat-field="tp3" data-cat-idx="${cIdx}" value="${esc(cat.tp3)}"></label>
             ${isUsd
               ? `<label>USD ($)<input type="number" step="any" data-cat-field="usd_amount" data-cat-idx="${cIdx}" value="${esc(cat.usd_amount)}"></label>`
-              : `<label>Lots<input type="number" step="any" data-cat-field="lots" data-cat-idx="${cIdx}" value="${esc(cat.lots)}"></label><label>Lot Size<input type="number" step="any" data-cat-field="lot_size" data-cat-idx="${cIdx}" value="${esc(cat.lot_size)}"></label>`}
+              : allowCatLot
+                ? `<label>Lots<input type="number" step="any" data-cat-field="lots" data-cat-idx="${cIdx}" value="${esc(cat.lots)}"></label><label>Lot Size<input type="number" step="any" data-cat-field="lot_size" data-cat-idx="${cIdx}" value="${esc(cat.lot_size)}"></label>`
+                : `<label>Default Lots<input type="number" step="any" data-cat-field="lots" data-cat-idx="${cIdx}" value="${esc(cat.lots)}"></label>`}
           </div>
+          ${!isUsd && !allowCatLot ? `<p class="muted" style="font-size:11px;margin:6px 0 0">Contract / Lot Size is locked per instrument below (non-empty values take priority over Angel One/FYERS; leave blank to auto-fetch from broker).</p>` : ''}
         </div>
         <div class="sl-symbols-grid">
           ${filteredSymbols.length
-            ? filteredSymbols.map(({ it, sIdx }) => `
+            ? filteredSymbols.map(({ it, sIdx }) => {
+              const hasLot = it.lot_size !== '' && it.lot_size != null;
+              const badgeCls = lotSourceBadgeClass(it.lot_size_source, hasLot);
+              const badgeTxt = hasLot ? fmtLotSourceLabel(it.lot_size_source || 'manual') : 'Auto';
+              return `
               <div class="sl-sym-item">
                 <div class="sl-sym-top"><b>${esc(it.label)}</b><span>${esc(it.hint || u)}</span></div>
                 <div class="sl-mini-grid">
@@ -3104,9 +3137,10 @@ function renderDefaultSlCategories() {
                   <label>TP3<input type="number" step="any" data-sym-field="tp3" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.tp3)}"></label>
                   ${isUsd
                     ? `<label class="span-2">USD ($)<input type="number" step="any" data-sym-field="usd_amount" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.usd_amount)}"></label>`
-                    : `<label>Lots<input type="number" step="any" data-sym-field="lots" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.lots)}"></label><label>Lot Size<input type="number" step="any" data-sym-field="lot_size" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.lot_size)}"></label>`}
+                    : `<label>Lots<input type="number" step="any" data-sym-field="lots" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.lots)}"></label><label><span class="sl-lot-label"><span>Lot Size</span><span class="lot-src-badge ${badgeCls}" data-lot-badge="${cIdx}-${sIdx}">${esc(badgeTxt)}</span></span><input type="number" step="any" placeholder="Auto" data-sym-field="lot_size" data-cat-idx="${cIdx}" data-sym-idx="${sIdx}" value="${esc(it.lot_size)}"></label>`}
                 </div>
-              </div>`).join('')
+              </div>`;
+            }).join('')
             : `<p class="muted" style="font-size:12px;margin:4px 0">${cat.symbols.length ? 'No instruments match filter.' : 'No per-symbol overrides configured in this category yet.'}</p>`}
         </div>
       </div>`;
@@ -3142,7 +3176,22 @@ function renderDefaultSlCategories() {
     };
   }
   host.querySelectorAll('[data-cat-field]').forEach(inp => inp.oninput = () => { defaultSlState[+inp.dataset.catIdx][inp.dataset.catField] = inp.value; });
-  host.querySelectorAll('[data-sym-field]').forEach(inp => inp.oninput = () => { defaultSlState[+inp.dataset.catIdx].symbols[+inp.dataset.symIdx][inp.dataset.symField] = inp.value; });
+  host.querySelectorAll('[data-sym-field]').forEach(inp => inp.oninput = () => {
+    const ci = +inp.dataset.catIdx;
+    const si = +inp.dataset.symIdx;
+    const fld = inp.dataset.symField;
+    const item = defaultSlState[ci].symbols[si];
+    item[fld] = inp.value;
+    if (fld === 'lot_size') {
+      const hasVal = inp.value.trim() !== '';
+      item.lot_size_source = hasVal ? 'manual' : null;
+      const badge = host.querySelector(`[data-lot-badge="${ci}-${si}"]`);
+      if (badge) {
+        badge.className = `lot-src-badge ${lotSourceBadgeClass(item.lot_size_source, hasVal)}`;
+        badge.textContent = hasVal ? 'Manual' : 'Auto';
+      }
+    }
+  });
 }
 
 async function loadDefaultSlSettings() {
@@ -4173,9 +4222,32 @@ $('#settings-form').onsubmit = async e => {
 $('#save-default-sl').onclick = () => busy($('#save-default-sl'), 'Saving...', async () => {
   const rules = {};
   for (const cat of defaultSlState) {
+    const allowCatLot = cat.allow_category_lot_size !== false;
+    const defaultLots = cat.key === 'FOREX' ? 0.01 : 1;
     const syms = {};
-    for (const it of cat.symbols) syms[it.key] = { sl: numOrNull(it.sl), tp1: numOrNull(it.tp1), tp2: numOrNull(it.tp2), tp3: numOrNull(it.tp3), lots: numOrNull(it.lots), lot_size: numOrNull(it.lot_size), usd_amount: numOrNull(it.usd_amount) };
-    rules[cat.key] = { category_default: numOrNull(cat.category_default), tp1: numOrNull(cat.tp1), tp2: numOrNull(cat.tp2), tp3: numOrNull(cat.tp3), lots: numOrNull(cat.lots) || 1, lot_size: numOrNull(cat.lot_size), usd_amount: numOrNull(cat.usd_amount) || 100, symbols: syms };
+    for (const it of cat.symbols) {
+      const ls = numOrNull(it.lot_size);
+      syms[it.key] = {
+        sl: numOrNull(it.sl),
+        tp1: numOrNull(it.tp1),
+        tp2: numOrNull(it.tp2),
+        tp3: numOrNull(it.tp3),
+        lots: numOrNull(it.lots),
+        lot_size: ls,
+        lot_size_source: ls != null ? (it.lot_size_source || 'manual') : null,
+        usd_amount: numOrNull(it.usd_amount)
+      };
+    }
+    rules[cat.key] = {
+      category_default: numOrNull(cat.category_default),
+      tp1: numOrNull(cat.tp1),
+      tp2: numOrNull(cat.tp2),
+      tp3: numOrNull(cat.tp3),
+      lots: numOrNull(cat.lots) || defaultLots,
+      lot_size: allowCatLot ? numOrNull(cat.lot_size) : null,
+      usd_amount: numOrNull(cat.usd_amount) || 100,
+      symbols: syms
+    };
   }
   const res = await api('/api/v1/settings/default-sl', { method: 'POST', body: JSON.stringify({ rules }) });
   const recalc = Number(res?.recalculated_trades || 0);
@@ -4319,7 +4391,7 @@ function renderMultiStrikeSetup(setup) {
         <div><span>Expiry Date</span><b>${esc(setup.expiry_date || '—')}</b></div>
         <div><span>Ref / Entry Price</span><b>${esc(setup.reference_entry_price ?? '—')}</b></div>
         <div><span>Strike Step</span><b>${esc(setup.strike_step)}</b></div>
-        <div><span>Lot Size</span><b>${esc(setup.lot_size)} (${esc(setup.lot_size_source)})</b></div>
+        <div><span>Lot Size</span><b>${esc(setup.lot_size)} (${esc(fmtLotSourceLabel(setup.lot_size_source))})</b></div>
       </div>`;
   }
 
@@ -4392,7 +4464,7 @@ function renderMultiStrikeSetup(setup) {
                 <td><b>${esc(r.strike_price)}</b>${r.is_overridden ? ' <span class="muted">(MOD)</span>' : ''}</td>
                 <td style="font-size:11px">${esc(r.contract_symbol || r.provider || '—')}</td>
                 <td class="num">${r.entry_premium != null ? esc(fmtCompactPrice(r.entry_premium)) : '—'}</td>
-                <td class="num">${esc(r.lot_size)} <span class="muted" style="font-size:10px">(${esc(r.lot_size_source)})</span></td>
+                <td class="num">${esc(r.lot_size)} <span class="muted" style="font-size:10px">(${esc(fmtLotSourceLabel(r.lot_size_source))})</span></td>
                 <td class="num">${r.estimated_lot_capital != null ? esc('₹' + Number(r.estimated_lot_capital).toLocaleString('en-IN')) : '—'}</td>
                 <td class="num val-pos">${esc(mfeTxt)}</td>
                 <td class="num val-neg">${esc(maeTxt)}</td>

@@ -13,31 +13,69 @@ import kotlin.math.max
 object DefaultRulesEngine {
 
     private val MCX_KNOWN = setOf(
-        "CRUDEOIL", "CRUDEOILM", "NATURALGAS", "NATGAS", "GOLD", "GOLDM",
-        "SILVER", "SILVERM", "COPPER", "ZINC", "ALUMINIUM", "LEAD"
+        "CRUDEOIL", "CRUDEOILM", "NATURALGAS", "NATGAS", "NATGASMINI", "NATURALGASM",
+        "GOLD", "GOLDM", "GOLDPETAL", "GOLDGUINEA",
+        "SILVER", "SILVERM", "SILVERMIC",
+        "COPPER", "ZINC", "ZINCMINI", "ALUMINIUM", "ALUMINI", "LEAD", "LEADMINI", "NICKEL"
     )
-    private val FOREX_KNOWN = setOf(
-        "XAUUSD", "XAGUSD", "EURUSD", "GBPUSD", "USDJPY", "GBPJPY", "AUDUSD",
-        "USDCAD", "USDCHF", "NZDUSD", "EURGBP", "EURJPY", "USOIL", "UKOIL", "US30", "NAS100"
+    private val FOREX_UNAMBIGUOUS = setOf(
+        "XAUUSD", "XAGUSD", "XCUUSD", "XNGUSD", "USOIL", "UKOIL", "XTIUSD", "XBRUSD",
+        "EURUSD", "GBPUSD", "USDJPY", "GBPJPY", "AUDUSD", "USDCAD", "USDCHF", "NZDUSD",
+        "EURGBP", "EURJPY", "EURAUD", "EURCAD", "EURCHF", "GBPAUD", "GBPCAD", "GBPCHF",
+        "AUDJPY", "AUDCAD", "AUDNZD", "CADJPY", "CHFJPY", "NZDJPY",
+        "US30", "DJ30", "DOW30", "NAS100", "US100", "USTEC", "NASDAQ100",
+        "SPX500", "US500", "GER40", "UK100"
     )
+    private val FOREX_KNOWN = FOREX_UNAMBIGUOUS + setOf("BTCUSD", "ETHUSD")
     private val OPTIONS_INDEX_KNOWN = setOf(
         "NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"
     )
 
+    fun isUnambiguousForexSymbol(symbol: String?): Boolean {
+        val sym = (symbol ?: "").trim().uppercase(Locale.US).replace("/", "")
+        return sym in FOREX_UNAMBIGUOUS
+    }
+
     fun normalizeSlCategory(categoryHint: String?, symbol: String? = "", optionType: String? = null): String {
         val c = (categoryHint ?: "").trim().uppercase(Locale.US)
-        val sym = (symbol ?: "").trim().uppercase(Locale.US)
+        val sym = (symbol ?: "").trim().uppercase(Locale.US).replace("/", "")
         if ("STOCK OPTIONS" in c || "STOCK_OPTIONS" in c) return "STOCK_OPTIONS"
         if ("INDIAN OPTIONS" in c || c == "OPTIONS" || "INDEX OPTIONS" in c) return "OPTIONS"
+        if ("CRYPTO" in c) return "CRYPTO"
+        if (sym in FOREX_UNAMBIGUOUS && optionType.isNullOrBlank()) return "FOREX"
         if ("MCX" in c) return "MCX"
         if ("FOREX" in c || c == "FX") return "FOREX"
-        if ("CRYPTO" in c) return "CRYPTO"
         if (sym in MCX_KNOWN) return "MCX"
         if (sym in FOREX_KNOWN) return "FOREX"
         if (sym.endsWith("USDT") || sym.endsWith("USDC") || sym.endsWith("BUSD")) return "CRYPTO"
         if (sym in OPTIONS_INDEX_KNOWN) return "OPTIONS"
         if (!optionType.isNullOrBlank()) return "STOCK_OPTIONS"
         return "OPTIONS"
+    }
+
+    fun canonicalRuleSymbolKey(category: String, symbol: String?, optionType: String? = null): String {
+        val symRaw = (symbol ?: "").trim().uppercase(Locale.US).replace("/", "")
+        if (symRaw.isEmpty()) return ""
+        val isOpt = !optionType.isNullOrBlank()
+        return when (category) {
+            "MCX" -> {
+                val base = ParserConstants.normalizeMcxAlias(symRaw) ?: symRaw
+                "$base:${if (isOpt) "OPT" else "FUT"}"
+            }
+            "FOREX" -> ParserConstants.FOREX_SYMBOL_ALIASES[symRaw] ?: symRaw
+            else -> symRaw
+        }
+    }
+
+    fun formatLotSizeSourceLabel(source: String?): String = when (source?.trim()?.lowercase(Locale.US)) {
+        "manual" -> "Manual"
+        "builtin_default" -> "Built-in"
+        "angel_one_master", "angel_one_live_search" -> "Angel One"
+        "fyers_master" -> "FYERS"
+        "cached_lot_map" -> "Cached"
+        "category_default", "rule_default" -> "Default"
+        "fallback_default", null, "" -> "Auto"
+        else -> source.trim()
     }
 
     private val FOREX_POINT_FALLBACK_SYMBOLS = setOf(
@@ -221,15 +259,26 @@ object DefaultRulesEngine {
         }
         val catBlock = rules?.get(cat)
         val symMap = catBlock?.symbols.orEmpty()
-        val sym = (symbol ?: "").trim().uppercase(Locale.US)
+        val symRaw = (symbol ?: "").trim().uppercase(Locale.US).replace("/", "")
+        val sym = when (cat) {
+            "MCX" -> ParserConstants.normalizeMcxAlias(symRaw) ?: symRaw
+            "FOREX" -> ParserConstants.FOREX_SYMBOL_ALIASES[symRaw] ?: symRaw
+            else -> symRaw
+        }
         val isOpt = !optionType.isNullOrBlank()
 
         val candidates = mutableListOf<Pair<String, String>>()
         if (sym.isNotEmpty()) {
             if (cat == "MCX") {
                 candidates += "$sym:${if (isOpt) "OPT" else "FUT"}" to "$sym (${if (isOpt) "Options" else "Futures"})"
+                if (symRaw != sym) {
+                    candidates += "$symRaw:${if (isOpt) "OPT" else "FUT"}" to "$sym (${if (isOpt) "Options" else "Futures"})"
+                }
             }
             candidates += sym to sym
+            if (symRaw != sym) {
+                candidates += symRaw to sym
+            }
             if (cat == "FOREX") {
                 if (sym == "GOLD") candidates += "XAUUSD" to "XAUUSD"
                 if (sym == "SILVER") candidates += "XAGUSD" to "XAGUSD"
@@ -249,6 +298,17 @@ object DefaultRulesEngine {
 
         fun pick(symVal: Double?, catVal: Double?): Double? = cleanPos(symVal) ?: cleanPos(catVal)
 
+        val disallowCategoryLotFallback = cat in setOf("MCX", "FOREX")
+        val symbolLot = cleanPos(symEntry?.lotSize)
+        val categoryLot = if (disallowCategoryLotFallback) null else cleanPos(catBlock?.lotSize)
+        val effectiveLotSize = symbolLot ?: categoryLot
+        val resolvedLotSource = when {
+            symbolLot != null -> symEntry?.lotSizeSource?.takeIf { it.isNotBlank() } ?: "manual"
+            categoryLot != null -> "category_default"
+            else -> null
+        }
+        val defaultLots = if (cat == "FOREX") 0.01 else 1.0
+
         return InstrumentProfile(
             category = cat,
             unitType = unitType,
@@ -257,9 +317,11 @@ object DefaultRulesEngine {
             tp1 = pick(symEntry?.tp1, catBlock?.tp1),
             tp2 = pick(symEntry?.tp2, catBlock?.tp2),
             tp3 = pick(symEntry?.tp3, catBlock?.tp3),
-            lots = pick(symEntry?.lots, catBlock?.lots) ?: 1.0,
-            lotSize = pick(symEntry?.lotSize, catBlock?.lotSize),
-            usdAmount = pick(symEntry?.usdAmount, catBlock?.usdAmount) ?: 100.0
+            lots = pick(symEntry?.lots, catBlock?.lots) ?: defaultLots,
+            lotSize = effectiveLotSize,
+            usdAmount = pick(symEntry?.usdAmount, catBlock?.usdAmount) ?: 100.0,
+            symbolLotSize = symbolLot,
+            lotSizeSource = resolvedLotSource
         )
     }
 
@@ -450,7 +512,8 @@ object DefaultRulesEngine {
             catObj.put("tp2", block.tp2 ?: JSONObject.NULL)
             catObj.put("tp3", block.tp3 ?: JSONObject.NULL)
             if (block.lots != null) catObj.put("lots", block.lots)
-            if (block.lotSize != null) catObj.put("lot_size", block.lotSize)
+            val effectiveCatLotSize = if (cat in setOf("MCX", "FOREX")) null else block.lotSize
+            catObj.put("lot_size", effectiveCatLotSize ?: JSONObject.NULL)
             if (block.usdAmount != null) catObj.put("usd_amount", block.usdAmount)
             val symsObj = JSONObject()
             for ((sym, sRule) in block.symbols) {
@@ -461,6 +524,7 @@ object DefaultRulesEngine {
                 sObj.put("tp3", sRule.tp3 ?: JSONObject.NULL)
                 sObj.put("lots", sRule.lots ?: JSONObject.NULL)
                 sObj.put("lot_size", sRule.lotSize ?: JSONObject.NULL)
+                sObj.put("lot_size_source", if (sRule.lotSize != null) (sRule.lotSizeSource ?: JSONObject.NULL) else JSONObject.NULL)
                 sObj.put("usd_amount", sRule.usdAmount ?: JSONObject.NULL)
                 symsObj.put(sym, sObj)
             }
@@ -482,7 +546,11 @@ object DefaultRulesEngine {
         while (keys.hasNext()) {
             val cat = keys.next()
             val block = saved.optJSONObject(cat) ?: continue
-            val existing = merged[cat] ?: DefaultSlCategoryRule(lots = 1.0, lotSize = 1.0, usdAmount = 100.0)
+            val existing = merged[cat] ?: DefaultSlCategoryRule(
+                lots = if (cat == "FOREX") 0.01 else 1.0,
+                lotSize = if (cat in setOf("MCX", "FOREX")) null else 1.0,
+                usdAmount = 100.0
+            )
             val updatedSymbols = existing.symbols.toMutableMap()
             val symsJson = block.optJSONObject("symbols")
             if (symsJson != null) {
@@ -492,13 +560,23 @@ object DefaultRulesEngine {
                     val v = symsJson.opt(sym)
                     if (v is JSONObject) {
                         val prev = updatedSymbols[sym] ?: DefaultSlSymbolRule()
+                        val parsedLotSize = optDouble(v, "lot_size", prev.lotSize)
+                        val explicitSrc = optString(v, "lot_size_source")
+                        val resolvedSrc = when {
+                            parsedLotSize == null -> null
+                            !explicitSrc.isNullOrBlank() -> explicitSrc
+                            prev.lotSize != null && kotlin.math.abs(prev.lotSize - parsedLotSize) < 1e-6 &&
+                                prev.lotSizeSource == "builtin_default" -> "builtin_default"
+                            else -> "manual"
+                        }
                         updatedSymbols[sym] = DefaultSlSymbolRule(
                             sl = optDouble(v, "sl", prev.sl),
                             tp1 = optDouble(v, "tp1", prev.tp1),
                             tp2 = optDouble(v, "tp2", prev.tp2),
                             tp3 = optDouble(v, "tp3", prev.tp3),
                             lots = optDouble(v, "lots", prev.lots),
-                            lotSize = optDouble(v, "lot_size", prev.lotSize),
+                            lotSize = parsedLotSize,
+                            lotSizeSource = resolvedSrc,
                             usdAmount = optDouble(v, "usd_amount", prev.usdAmount)
                         )
                     } else if (v is Number) {
@@ -507,18 +585,28 @@ object DefaultRulesEngine {
                     }
                 }
             }
+            val parsedCatLotSize = if (cat in setOf("MCX", "FOREX")) {
+                null
+            } else {
+                optDouble(block, "lot_size", existing.lotSize)
+            }
             merged[cat] = DefaultSlCategoryRule(
                 categoryDefault = optDouble(block, "category_default", existing.categoryDefault),
                 tp1 = optDouble(block, "tp1", existing.tp1),
                 tp2 = optDouble(block, "tp2", existing.tp2),
                 tp3 = optDouble(block, "tp3", existing.tp3),
                 lots = optDouble(block, "lots", existing.lots),
-                lotSize = optDouble(block, "lot_size", existing.lotSize),
+                lotSize = parsedCatLotSize,
                 usdAmount = optDouble(block, "usd_amount", existing.usdAmount),
                 symbols = updatedSymbols
             )
         }
         return merged
+    }
+
+    private fun optString(obj: JSONObject, key: String): String? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        return obj.optString(key, "").trim().takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
     }
 
     private fun optDouble(obj: JSONObject, key: String, fallback: Double?): Double? {

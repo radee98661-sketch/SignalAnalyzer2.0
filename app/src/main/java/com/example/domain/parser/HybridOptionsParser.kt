@@ -422,20 +422,22 @@ object HybridOptionsParser {
         val masked: String,
         val stopLoss: Double?,
         val slStatus: String?,
-        val targetStatus: String?
+        val targetStatus: String?,
+        val slRelativeUnit: String? = null
     )
 
     private fun extractExplicitSl(workingText: String): SlExtractionResult {
         var masked = workingText
         var stopLoss: Double? = null
         var slStatus: String? = null
+        var slRelativeUnit: String? = null
 
         val prem = Regex(
             "\\b(?:TARGETS?|TGT|TP)\\s*(?:&|AND)\\s*(?:SL|STOPLOSS|STPLOSS|STOP\\s*LOSS)\\s*(?:ONLY\\s*FOR\\s*)?(PREMIUM(?:\\s*MEMBERS)?|VIP|PAID)\\b",
             RegexOption.IGNORE_CASE
         ).find(masked)
         if (prem != null) {
-            return SlExtractionResult(maskSpan(masked, prem.range.first, prem.range.last + 1), null, "VIP", "VIP")
+            return SlExtractionResult(maskSpan(masked, prem.range.first, prem.range.last + 1), null, "VIP", "VIP", null)
         }
 
         val slHash = Regex("\\b(?:STOP\\s*LOSS|STOP-LOSS|STOPLOSS|STPLOSS|S/L|SL)\\s*[:=\\-\\s]{0,4}#{2,}", RegexOption.IGNORE_CASE).find(masked)
@@ -460,15 +462,21 @@ object HybridOptionsParser {
         }
 
         val slM = Regex(
-            "\\b(?:STOP\\s*LOSS|STOP-LOSS|STOPLOSS|STPLOSS|S/L|SL)(?:[ \\t]*(?:POINT|LEVEL|PRICE|ZONE|AT|NEAR|BELOW|ABOVE|IS))?[^\\w\\d\\n]{0,6}\\$?[ \\t]*([0-9,]+(?:\\.[0-9]+)?)\\b",
+            "\\b(?:STOP\\s*LOSS|STOP-LOSS|STOPLOSS|STPLOSS|S/L|SL)(?:[ \\t]*(?:POINT|LEVEL|PRICE|ZONE|AT|NEAR|BELOW|ABOVE|IS))?[^\\w\\d\\n]{0,6}\\$?[ \\t]*([0-9,]+(?:\\.[0-9]+)?)(?:[ \\t]*(POINTS?|PTS?|PIPS?)\\b|\\b)",
             RegexOption.IGNORE_CASE
         ).find(masked)
         if (slM != null) {
             stopLoss = parseNumber(slM.groupValues[1])
+            val unitRaw = slM.groupValues[2].uppercase(Locale.US)
+            slRelativeUnit = when {
+                unitRaw.startsWith("PIP") -> "PIP"
+                unitRaw.startsWith("POINT") || unitRaw.startsWith("PT") -> "POINT"
+                else -> null
+            }
             masked = maskSpan(masked, slM.range.first, slM.range.last + 1)
         }
 
-        return SlExtractionResult(masked, stopLoss, slStatus, null)
+        return SlExtractionResult(masked, stopLoss, slStatus, null, slRelativeUnit)
     }
 
     private data class TargetsExtractionResult(
@@ -480,17 +488,34 @@ object HybridOptionsParser {
     private fun extractExplicitTargets(
         workingText: String,
         existingTargetStatus: String?,
-        pipTargetsOut: MutableList<Double>
+        pipTargetsOut: MutableList<Double>,
+        pointTargetsOut: MutableList<Double>
     ): TargetsExtractionResult {
         var masked = workingText
         val targetsMap = sortedMapOf<Int, Double>()
         val targetsList = mutableListOf<Double>()
         var targetStatus = existingTargetStatus
 
-        val pipRe = Regex("\\b(?:TARGETS?|TGT|TG|TP)\\s*[0-9]{0,2}\\s*[:=.\\-_]{0,4}\\s*(\\d+(?:\\.\\d+)?)\\s*PIPS?\\b", RegexOption.IGNORE_CASE)
+        val relativeIdxOpt = "(?:(?:[1-9]|10)(?=[ \\t]*[:=.\\-_]|\\b)|[ \\t]+(?:1st|2nd|3rd|[1-9](?:st|nd|rd|th))|[ \\t]+(?:[1-9]|10)(?=[ \\t]*[:=.\\-_]))?"
+        val numSeqGrp = "([0-9,]+(?:\\.[0-9]+)?(?:[ \\t]*(?:[-/,+]|AND|TO|[ \\t])[ \\t]*[0-9,]+(?:\\.[0-9]+)?)*)"
+
+        val pipRe = Regex(
+            "\\b(?:PREMIUM[ \\t]+)?(?:TARGETS?|TGT|TG|TP)$relativeIdxOpt[ \\t]*[:=.\\-_]{0,4}[ \\t]*$numSeqGrp[ \\t]*\\+?[ \\t]*PIPS?\\b",
+            RegexOption.IGNORE_CASE
+        )
         for (m in pipRe.findAll(masked).toList()) {
-            val pipVal = parseNumber(m.groupValues[1])
-            if (pipVal != null) pipTargetsOut += pipVal
+            val nums = extractNumbers(m.groupValues[1]).filter { it > 0.0 }
+            pipTargetsOut.addAll(nums)
+            masked = maskSpan(masked, m.range.first, m.range.last + 1)
+        }
+
+        val pointRe = Regex(
+            "\\b(?:PREMIUM[ \\t]+)?(?:TARGETS?|TGT|TG|TP)$relativeIdxOpt[ \\t]*[:=.\\-_]{0,4}[ \\t]*$numSeqGrp[ \\t]*\\+?[ \\t]*(?:POINTS?|PTS?)\\b",
+            RegexOption.IGNORE_CASE
+        )
+        for (m in pointRe.findAll(masked).toList()) {
+            val nums = extractNumbers(m.groupValues[1]).filter { it > 0.0 }
+            pointTargetsOut.addAll(nums)
             masked = maskSpan(masked, m.range.first, m.range.last + 1)
         }
 
@@ -664,11 +689,12 @@ object HybridOptionsParser {
 
         // Stage 2: Explicit SL & Targets
         val pipTargets = mutableListOf<Double>()
+        val pointTargets = mutableListOf<Double>()
         val slRes = extractExplicitSl(workingText)
         workingText = slRes.masked
         var stopLoss = slRes.stopLoss
         val slStatus = slRes.slStatus
-        val tgtRes = extractExplicitTargets(workingText, slRes.targetStatus, pipTargets)
+        val tgtRes = extractExplicitTargets(workingText, slRes.targetStatus, pipTargets, pointTargets)
         workingText = tgtRes.masked
         var targets = tgtRes.targets
         val targetStatus = tgtRes.targetStatus
@@ -678,15 +704,32 @@ object HybridOptionsParser {
         workingText = entryRes.masked
         val entries = entryRes.entries
 
-        if (pipTargets.isNotEmpty() && entries.isNotEmpty() && direction != null) {
-            val baseEntry = entries.sum() / entries.size
-            val pipSize = DefaultRulesEngine.forexPipSize(symbol)
-            val converted = pipTargets.map { p ->
-                val delta = p * pipSize
-                if (direction == "BUY") DefaultRulesEngine.roundValue(baseEntry + delta, 5)
-                else DefaultRulesEngine.roundValue(baseEntry - delta, 5)
+        var convertedRelativeSlNote: String? = null
+        var convertedRelativeTargetsNote: String? = null
+        if (entries.isNotEmpty() && direction != null) {
+            val entry1 = entries.first()
+            if (stopLoss != null && slRes.slRelativeUnit != null) {
+                val isPips = slRes.slRelativeUnit == "PIP"
+                val convSl = SignalParser.convertRelativeOffsets(entry1, direction, listOf(stopLoss), isPips, symbol, isStopLoss = true)
+                if (convSl.isNotEmpty()) {
+                    stopLoss = convSl.first()
+                    convertedRelativeSlNote = "Converted ${if (isPips) "pip" else "point"} SL from Entry 1"
+                }
             }
-            targets = cleanTargets(targets + converted)
+            if (pointTargets.isNotEmpty()) {
+                val converted = SignalParser.convertRelativeOffsets(entry1, direction, pointTargets, isPips = false, symbol = symbol, isStopLoss = false)
+                if (converted.isNotEmpty()) {
+                    targets = cleanTargets(targets + converted)
+                    convertedRelativeTargetsNote = "Converted point targets from Entry 1"
+                }
+            }
+            if (pipTargets.isNotEmpty()) {
+                val converted = SignalParser.convertRelativeOffsets(entry1, direction, pipTargets, isPips = true, symbol = symbol, isStopLoss = false)
+                if (converted.isNotEmpty()) {
+                    targets = cleanTargets(targets + converted)
+                    convertedRelativeTargetsNote = "Converted pip targets from Entry 1"
+                }
+            }
         }
 
         // Stage 4: Direction-aware inference for remaining unlabeled numbers
@@ -769,6 +812,8 @@ object HybridOptionsParser {
         val notes = mutableListOf<String>()
         if (slStatus != null) notes += "SL=$slStatus"
         if (targetStatus != null) notes += "Targets=$targetStatus"
+        if (convertedRelativeSlNote != null) notes += convertedRelativeSlNote
+        if (convertedRelativeTargetsNote != null) notes += convertedRelativeTargetsNote
         if (errors.isNotEmpty()) notes += "Issues: ${errors.joinToString(", ")}"
 
         val explanation = "V3.4+ hybrid parser (${detectedCat.ifEmpty { "AUTO" }}): extracted direction, symbol/contract, entry" +

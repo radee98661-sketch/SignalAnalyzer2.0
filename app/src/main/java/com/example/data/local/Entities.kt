@@ -139,6 +139,7 @@ data class SignalEntity(
     @ColumnInfo(name = "resolved_provider") val resolvedProvider: String? = null,
     @ColumnInfo(name = "resolved_lot_size") val resolvedLotSize: Double? = null,
     @ColumnInfo(name = "resolved_lot_source") val resolvedLotSource: String? = null,
+    @ColumnInfo(name = "signal_category") val signalCategory: String? = null,
     @ColumnInfo(name = "updated_at") val updatedAt: String
 )
 

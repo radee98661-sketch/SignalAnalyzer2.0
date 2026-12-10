@@ -113,9 +113,13 @@ class SignalIngestionService(
 
                     val settings = core.getAllSettings().associate { it.key to it.value }
                     val effForexRrConfig = DefaultRulesEngine.resolveForexRrConfig(settings)
-                    parsedItems = parsedItems.map { item ->
-                        DefaultRulesEngine.applyPostParseRules(item, effCat, slRules, effForexRrConfig)
+                    val processedItems = parsedItems.map { item ->
+                        val catOverride = resolveSignalCategoryOverride(effCat, item.category, item.symbol, item.optionType)
+                        val itemEffCat = catOverride ?: effCat
+                        val ruled = DefaultRulesEngine.applyPostParseRules(item, itemEffCat, slRules, effForexRrConfig)
+                        Triple(ruled, catOverride, itemEffCat)
                     }
+                    parsedItems = processedItems.map { it.first }
                     val initialWait = settings["verification_initial_wait_minutes"]?.toIntOrNull() ?: 15
                     val repeatMinutes = settings["verification_repeat_minutes"]?.toIntOrNull() ?: 15
                     val entryExpiryHours = settings["verification_entry_expiry_hours"]?.toLongOrNull()
@@ -129,8 +133,8 @@ class SignalIngestionService(
                     val existingSignals = core.getSignalsByRawId(existingRaw.id)
                     val hasManualOverride = existingSignals.any { it.parsingStatus == "manually_corrected" }
                     if (!hasManualOverride) {
-                        val updatedSignalIds = mutableListOf<Pair<Long, ParsedSignal>>()
-                        parsedItems.forEachIndexed { idx, item ->
+                        val updatedSignalIds = mutableListOf<Triple<Long, ParsedSignal, String>>()
+                        processedItems.forEachIndexed { idx, (item, catOverride, itemEffCat) ->
                             val existingSig = existingSignals.getOrNull(idx)
                             val sigId = if (existingSig != null) {
                                 core.updateSignalParsedFields(
@@ -149,13 +153,15 @@ class SignalIngestionService(
                                     parsingConfidence = item.confidence,
                                     manualReviewStatus = item.review,
                                     parsingExplanation = (item.explanation.trimEnd('.') + " | Auto-reparsed from edited message.").trim(),
-                                    updatedAt = nowIso
+                                    updatedAt = nowIso,
+                                    signalCategory = catOverride
                                 )
                                 existingSig.id
                             } else {
                                 core.insertSignal(
                                     SignalEntity(
                                         rawNotificationId = existingRaw.id,
+                                        signalCategory = catOverride,
                                         symbol = item.symbol,
                                         direction = item.direction,
                                         entryPrice = item.entryPrice,
@@ -175,10 +181,10 @@ class SignalIngestionService(
                                     )
                                 )
                             }
-                            updatedSignalIds += sigId to item
+                            updatedSignalIds += Triple(sigId, item, itemEffCat)
                         }
 
-                        for ((sigId, item) in updatedSignalIds) {
+                        for ((sigId, item, itemEffCat) in updatedSignalIds) {
                             val canVerify = item.status == "parsed" &&
                                 !item.symbol.isNullOrBlank() &&
                                 item.direction in setOf("BUY", "SELL") &&
@@ -187,7 +193,7 @@ class SignalIngestionService(
                                 val eligibleForAuto = SignalLifecyclePolicy.isEligibleForAutoMonitoring(
                                     signalStart = incomingTime,
                                     now = nowInstant,
-                                    category = effCat,
+                                    category = itemEffCat,
                                     symbol = item.symbol,
                                     optionType = item.optionType,
                                     entryExpiryHours = entryExpiryHours
@@ -458,8 +464,12 @@ class SignalIngestionService(
                     }
                 }
 
+                // Resolve per-signal category override (e.g. COMEX block inside an MCX message -> Forex)
+                val itemCatOverride = resolveSignalCategoryOverride(rawCat, item.category, item.symbol, item.optionType)
+                val effectiveCategory = itemCatOverride ?: rawCat
+
                 // Apply default SL/TP or Forex 1:1 RR ONCE after symbol inheritance & teaser entry merge
-                item = DefaultRulesEngine.applyPostParseRules(item, rawCat, slRules, effForexRrConfig)
+                item = DefaultRulesEngine.applyPostParseRules(item, effectiveCategory, slRules, effForexRrConfig)
 
                 val sigRefDate = incomingTime.atZone(SignalLifecyclePolicy.IST_ZONE).toLocalDate()
                 val initialResolvedUnderlying = item.symbol?.trim()?.takeIf { it.isNotEmpty() }
@@ -472,6 +482,7 @@ class SignalIngestionService(
                 val signalId = core.insertSignal(
                     SignalEntity(
                         rawNotificationId = rawId,
+                        signalCategory = itemCatOverride,
                         symbol = item.symbol,
                         direction = item.direction,
                         entryPrice = item.entryPrice,
@@ -518,7 +529,7 @@ class SignalIngestionService(
                     val eligibleForAuto = SignalLifecyclePolicy.isEligibleForAutoMonitoring(
                         signalStart = incomingTime,
                         now = nowInstant,
-                        category = rawCat,
+                        category = effectiveCategory,
                         symbol = item.symbol,
                         optionType = item.optionType,
                         entryExpiryHours = entryExpiryHours
@@ -694,6 +705,19 @@ class SignalIngestionService(
         const val DUPLICATE_REASON_UPDATE = "signal_update: richer same-channel message with entries, targets, stop loss, or leverage"
         const val TEASER_REFERENCE_PREFIX = "teaser_reference: "
         const val DEFAULT_TEASER_LINK_WINDOW_MINUTES = 15L
+
+        internal fun resolveSignalCategoryOverride(
+            rawCat: String,
+            parsedCat: String,
+            symbol: String?,
+            optionType: String?
+        ): String? {
+            val rawLower = rawCat.trim().lowercase(Locale.US)
+            if (rawLower in setOf("forex", "fx", "crypto")) return null
+            if (parsedCat.equals("FOREX", ignoreCase = true)) return "Forex"
+            if (rawLower == "mcx" && optionType.isNullOrBlank() && DefaultRulesEngine.isUnambiguousForexSymbol(symbol)) return "Forex"
+            return null
+        }
 
         internal fun isTeaserSupportedCategory(rawCat: String): Boolean =
             rawCat.trim().lowercase(Locale.US) in setOf("crypto", "forex", "fx")

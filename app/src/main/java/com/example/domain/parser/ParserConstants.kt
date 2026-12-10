@@ -124,15 +124,40 @@ object ParserConstants {
         "BTCUSD", "ETHUSD"
     )
 
+    val COMEX_TO_FOREX_SYMBOL: Map<String, String> = linkedMapOf(
+        "CRUDEOIL" to "USOIL",
+        "CRUDEOILM" to "USOIL",
+        "CRUDE" to "USOIL",
+        "CRUDE OIL" to "USOIL",
+        "GOLD" to "XAUUSD",
+        "GOLDM" to "XAUUSD",
+        "SILVER" to "XAGUSD",
+        "SILVERM" to "XAGUSD",
+        "NATURALGAS" to "USOIL",
+        "COPPER" to "XCUUSD"
+    )
+
+    fun mapComexCommodityToForex(rawCommodity: String): String? {
+        val norm = normalizeMcxAlias(rawCommodity) ?: rawCommodity.trim().uppercase(Locale.US)
+        return when (norm) {
+            "CRUDEOIL", "CRUDEOILM", "CRUDE", "CRUDE OIL" -> "USOIL"
+            "GOLD", "GOLDM", "GOLDPETAL", "GOLDGUINEA" -> "XAUUSD"
+            "SILVER", "SILVERM", "SILVERMIC" -> "XAGUSD"
+            "COPPER" -> "XCUUSD"
+            "NATURALGAS", "NATGAS", "NATGASMINI", "NATURALGASM" -> "XNGUSD"
+            else -> null
+        }
+    }
+
     fun defaultSlSeed(): MutableMap<String, DefaultSlCategoryRule> = linkedMapOf(
         "OPTIONS" to DefaultSlCategoryRule(
             categoryDefault = 20.0, tp1 = 20.0, tp2 = 40.0, tp3 = 60.0, lots = 1.0, lotSize = 65.0,
             symbols = linkedMapOf(
-                "NIFTY" to DefaultSlSymbolRule(sl = 20.0, tp1 = 20.0, tp2 = 40.0, tp3 = 60.0, lots = 1.0, lotSize = 65.0),
-                "BANKNIFTY" to DefaultSlSymbolRule(sl = 40.0, tp1 = 40.0, tp2 = 80.0, tp3 = 120.0, lots = 1.0, lotSize = 30.0),
-                "FINNIFTY" to DefaultSlSymbolRule(sl = 20.0, tp1 = 20.0, tp2 = 40.0, tp3 = 60.0, lots = 1.0, lotSize = 60.0),
-                "MIDCPNIFTY" to DefaultSlSymbolRule(sl = 20.0, tp1 = 20.0, tp2 = 40.0, tp3 = 60.0, lots = 1.0, lotSize = 120.0),
-                "SENSEX" to DefaultSlSymbolRule(sl = 40.0, tp1 = 40.0, tp2 = 80.0, tp3 = 120.0, lots = 1.0, lotSize = 20.0)
+                "NIFTY" to DefaultSlSymbolRule(sl = 20.0, tp1 = 20.0, tp2 = 40.0, tp3 = 60.0, lots = 1.0, lotSize = 65.0, lotSizeSource = "builtin_default"),
+                "BANKNIFTY" to DefaultSlSymbolRule(sl = 40.0, tp1 = 40.0, tp2 = 80.0, tp3 = 120.0, lots = 1.0, lotSize = 30.0, lotSizeSource = "builtin_default"),
+                "FINNIFTY" to DefaultSlSymbolRule(sl = 20.0, tp1 = 20.0, tp2 = 40.0, tp3 = 60.0, lots = 1.0, lotSize = 60.0, lotSizeSource = "builtin_default"),
+                "MIDCPNIFTY" to DefaultSlSymbolRule(sl = 20.0, tp1 = 20.0, tp2 = 40.0, tp3 = 60.0, lots = 1.0, lotSize = 120.0, lotSizeSource = "builtin_default"),
+                "SENSEX" to DefaultSlSymbolRule(sl = 40.0, tp1 = 40.0, tp2 = 80.0, tp3 = 120.0, lots = 1.0, lotSize = 20.0, lotSizeSource = "builtin_default")
             )
         ),
         "STOCK_OPTIONS" to DefaultSlCategoryRule(
@@ -140,33 +165,77 @@ object ParserConstants {
             symbols = linkedMapOf()
         ),
         "MCX" to DefaultSlCategoryRule(
-            categoryDefault = null, tp1 = null, tp2 = null, tp3 = null, lots = 1.0, lotSize = 100.0,
+            categoryDefault = null, tp1 = null, tp2 = null, tp3 = null, lots = 1.0, lotSize = null,
             symbols = linkedMapOf(
-                "CRUDEOIL:OPT" to DefaultSlSymbolRule(sl = 20.0, tp1 = 20.0, tp2 = 40.0, tp3 = 60.0, lots = 1.0, lotSize = 100.0),
-                "CRUDEOIL:FUT" to DefaultSlSymbolRule(sl = 50.0, tp1 = 50.0, tp2 = 100.0, tp3 = 150.0, lots = 1.0, lotSize = 100.0),
-                "NATURALGAS:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 1250.0),
-                "NATURALGAS:OPT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 1250.0),
-                "GOLD:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 100.0),
-                "GOLDM:OPT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 10.0),
-                "SILVER:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 30.0),
-                "SILVERM:OPT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 5.0),
-                "COPPER:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 2500.0)
+                "ALUMINIUM:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 5000.0, lotSizeSource = "builtin_default"),
+                "ALUMINI:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 1000.0, lotSizeSource = "builtin_default"),
+                "COPPER:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 2500.0, lotSizeSource = "builtin_default"),
+                "COPPER:OPT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 2500.0, lotSizeSource = "builtin_default"),
+                "CRUDEOIL:FUT" to DefaultSlSymbolRule(sl = 50.0, tp1 = 50.0, tp2 = 100.0, tp3 = 150.0, lots = 1.0, lotSize = 100.0, lotSizeSource = "builtin_default"),
+                "CRUDEOIL:OPT" to DefaultSlSymbolRule(sl = 20.0, tp1 = 20.0, tp2 = 40.0, tp3 = 60.0, lots = 1.0, lotSize = 100.0, lotSizeSource = "builtin_default"),
+                "CRUDEOILM:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 10.0, lotSizeSource = "builtin_default"),
+                "CRUDEOILM:OPT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 10.0, lotSizeSource = "builtin_default"),
+                "GOLD:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 100.0, lotSizeSource = "builtin_default"),
+                "GOLD:OPT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 100.0, lotSizeSource = "builtin_default"),
+                "GOLDGUINEA:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 1.0, lotSizeSource = "builtin_default"),
+                "GOLDM:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 10.0, lotSizeSource = "builtin_default"),
+                "GOLDM:OPT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 10.0, lotSizeSource = "builtin_default"),
+                "GOLDPETAL:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 1.0, lotSizeSource = "builtin_default"),
+                "LEAD:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 5000.0, lotSizeSource = "builtin_default"),
+                "LEADMINI:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 1000.0, lotSizeSource = "builtin_default"),
+                "NATGASMINI:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 250.0, lotSizeSource = "builtin_default"),
+                "NATGASMINI:OPT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 250.0, lotSizeSource = "builtin_default"),
+                "NATURALGAS:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 1250.0, lotSizeSource = "builtin_default"),
+                "NATURALGAS:OPT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 1250.0, lotSizeSource = "builtin_default"),
+                "NICKEL:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 1500.0, lotSizeSource = "builtin_default"),
+                "SILVER:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 30.0, lotSizeSource = "builtin_default"),
+                "SILVER:OPT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 30.0, lotSizeSource = "builtin_default"),
+                "SILVERM:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 5.0, lotSizeSource = "builtin_default"),
+                "SILVERM:OPT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 5.0, lotSizeSource = "builtin_default"),
+                "SILVERMIC:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 1.0, lotSizeSource = "builtin_default"),
+                "ZINC:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 5000.0, lotSizeSource = "builtin_default"),
+                "ZINCMINI:FUT" to DefaultSlSymbolRule(lots = 1.0, lotSize = 1000.0, lotSizeSource = "builtin_default")
             )
         ),
         "FOREX" to DefaultSlCategoryRule(
-            categoryDefault = null, tp1 = null, tp2 = null, tp3 = null, lots = 1.0, lotSize = 100000.0,
+            categoryDefault = null, tp1 = null, tp2 = null, tp3 = null, lots = 0.01, lotSize = null,
             symbols = linkedMapOf(
-                "XAUUSD" to DefaultSlSymbolRule(lots = null, lotSize = 100.0),
-                "XAGUSD" to DefaultSlSymbolRule(lots = null, lotSize = 5000.0),
-                "EURUSD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0),
-                "GBPUSD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0),
-                "USDJPY" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0),
-                "GBPJPY" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0),
-                "AUDUSD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0),
-                "USDCAD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0),
-                "USDCHF" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0),
-                "NZDUSD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0),
-                "USOIL" to DefaultSlSymbolRule(lots = null, lotSize = 100.0)
+                "AUDCAD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "AUDJPY" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "AUDNZD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "AUDUSD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "BTCUSD" to DefaultSlSymbolRule(lots = null, lotSize = 1.0, lotSizeSource = "builtin_default"),
+                "CADJPY" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "CHFJPY" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "ETHUSD" to DefaultSlSymbolRule(lots = null, lotSize = 1.0, lotSizeSource = "builtin_default"),
+                "EURAUD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "EURCAD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "EURCHF" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "EURGBP" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "EURJPY" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "EURUSD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "GBPAUD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "GBPCAD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "GBPCHF" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "GBPJPY" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "GBPUSD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "GER40" to DefaultSlSymbolRule(lots = null, lotSize = 1.0, lotSizeSource = "builtin_default"),
+                "NAS100" to DefaultSlSymbolRule(lots = null, lotSize = 1.0, lotSizeSource = "builtin_default"),
+                "NZDJPY" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "NZDUSD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "SPX500" to DefaultSlSymbolRule(lots = null, lotSize = 1.0, lotSizeSource = "builtin_default"),
+                "UK100" to DefaultSlSymbolRule(lots = null, lotSize = 1.0, lotSizeSource = "builtin_default"),
+                "UKOIL" to DefaultSlSymbolRule(lots = null, lotSize = 100.0, lotSizeSource = "builtin_default"),
+                "US30" to DefaultSlSymbolRule(lots = null, lotSize = 1.0, lotSizeSource = "builtin_default"),
+                "US500" to DefaultSlSymbolRule(lots = null, lotSize = 1.0, lotSizeSource = "builtin_default"),
+                "USDCAD" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "USDCHF" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "USDJPY" to DefaultSlSymbolRule(lots = null, lotSize = 100000.0, lotSizeSource = "builtin_default"),
+                "USOIL" to DefaultSlSymbolRule(lots = null, lotSize = 100.0, lotSizeSource = "builtin_default"),
+                "XAGUSD" to DefaultSlSymbolRule(lots = null, lotSize = 5000.0, lotSizeSource = "builtin_default"),
+                "XAUUSD" to DefaultSlSymbolRule(lots = null, lotSize = 100.0, lotSizeSource = "builtin_default"),
+                "XCUUSD" to DefaultSlSymbolRule(lots = null, lotSize = 25000.0, lotSizeSource = "builtin_default"),
+                "XNGUSD" to DefaultSlSymbolRule(lots = null, lotSize = 10000.0, lotSizeSource = "builtin_default")
             )
         ),
         "CRYPTO" to DefaultSlCategoryRule(

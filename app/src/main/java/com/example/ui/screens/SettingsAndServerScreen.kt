@@ -807,6 +807,8 @@ private fun DefaultSlRulesSectionCard(
         AnimatedVisibility(visible = activeKey != null && activeRule != null) {
             if (activeKey != null && activeRule != null) {
                 val isUsd = activeKey == "CRYPTO"
+                val allowCategoryLotSize = activeKey !in setOf("MCX", "FOREX")
+                val defaultFallbackLots = if (activeKey == "FOREX") 0.01 else 1.0
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -859,13 +861,26 @@ private fun DefaultSlRulesSectionCard(
                                 updateCategory(activeKey) { it.copy(usdAmount = v ?: 100.0) }
                             }
                         } else {
-                            NumRuleField("Lots", activeRule.lots, Modifier.weight(1f)) { v ->
-                                updateCategory(activeKey) { it.copy(lots = v ?: 1.0) }
+                            NumRuleField(
+                                if (allowCategoryLotSize) "Lots" else "Default Lots",
+                                activeRule.lots,
+                                Modifier.weight(1f)
+                            ) { v ->
+                                updateCategory(activeKey) { it.copy(lots = v ?: defaultFallbackLots) }
                             }
-                            NumRuleField("Lot Size", activeRule.lotSize, Modifier.weight(1f)) { v ->
-                                updateCategory(activeKey) { it.copy(lotSize = v) }
+                            if (allowCategoryLotSize) {
+                                NumRuleField("Lot Size", activeRule.lotSize, Modifier.weight(1f)) { v ->
+                                    updateCategory(activeKey) { it.copy(lotSize = v) }
+                                }
                             }
                         }
+                    }
+                    if (!isUsd && !allowCategoryLotSize) {
+                        Text(
+                            text = "Contract / Lot Size is locked per instrument below (non-empty values take priority over Angel One/FYERS; leave blank to auto-fetch).",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextMuted
+                        )
                     }
 
                     HorizontalDivider(color = NavyBorder)
@@ -899,6 +914,15 @@ private fun DefaultSlRulesSectionCard(
                         )
                     } else {
                         filteredSyms.forEach { (symKey, symRule) ->
+                            val hasLot = symRule.lotSize != null && symRule.lotSize > 0.0
+                            val effectiveSrc = if (hasLot) symRule.lotSizeSource ?: "manual" else null
+                            val srcLabel = DefaultRulesEngine.formatLotSizeSourceLabel(effectiveSrc)
+                            val (pillBg, pillFg) = when (effectiveSrc?.lowercase()) {
+                                "manual" -> EmeraldContainer to EmeraldAccent
+                                "builtin_default", "rule_default" -> SignalBlueContainer to SignalBlue
+                                "angel_one_master", "angel_one_live_search", "fyers_master" -> AmberContainer to AmberWarn
+                                else -> NavyWell to TextMuted
+                            }
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -909,14 +933,27 @@ private fun DefaultSlRulesSectionCard(
                                     .testTag("sl_sym_box_${activeKey}_$symKey"),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Text(
-                                    text = symKey,
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        fontFamily = MonoFontFamily,
-                                        fontWeight = FontWeight.Bold
-                                    ),
-                                    color = SignalBlue
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = symKey,
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontFamily = MonoFontFamily,
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        color = SignalBlue
+                                    )
+                                    if (!isUsd) {
+                                        StatusPill(
+                                            text = srcLabel,
+                                            bg = pillBg,
+                                            fg = pillFg
+                                        )
+                                    }
+                                }
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     NumRuleField("SL", symRule.sl, Modifier.weight(1f)) { v ->
                                         updateSymbol(activeKey, symKey) { it.copy(sl = v) }
@@ -941,7 +978,12 @@ private fun DefaultSlRulesSectionCard(
                                             updateSymbol(activeKey, symKey) { it.copy(lots = v) }
                                         }
                                         NumRuleField("Lot Size", symRule.lotSize, Modifier.weight(1f)) { v ->
-                                            updateSymbol(activeKey, symKey) { it.copy(lotSize = v) }
+                                            updateSymbol(activeKey, symKey) {
+                                                it.copy(
+                                                    lotSize = v,
+                                                    lotSizeSource = if (v != null && v > 0.0) "manual" else null
+                                                )
+                                            }
                                         }
                                     }
                                 }

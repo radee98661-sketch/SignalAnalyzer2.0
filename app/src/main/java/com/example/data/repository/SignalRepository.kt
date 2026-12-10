@@ -643,12 +643,8 @@ class SignalRepository(
             if (sym.isEmpty()) continue
             val cat = DefaultRulesEngine.normalizeSlCategory(rec.category, sym, rec.optionType)
             val block = rules.getOrPut(cat) { DefaultSlCategoryRule() }
-            val key = if (cat == "MCX") {
-                "$sym:${if (!rec.optionType.isNullOrBlank()) "OPT" else "FUT"}"
-            } else {
-                sym
-            }
-            if (!block.symbols.containsKey(key)) {
+            val key = DefaultRulesEngine.canonicalRuleSymbolKey(cat, sym, rec.optionType)
+            if (key.isNotEmpty() && !block.symbols.containsKey(key)) {
                 block.symbols[key] = DefaultSlSymbolRule()
             }
         }
@@ -658,15 +654,22 @@ class SignalRepository(
             block.symbols.keys.sorted().forEach { k ->
                 block.symbols[k]?.let { sortedSymbols[k] = it }
             }
-            sorted[cat] = block.copy(symbols = sortedSymbols)
+            sorted[cat] = block.copy(
+                lotSize = if (cat in setOf("MCX", "FOREX")) null else block.lotSize,
+                symbols = sortedSymbols
+            )
         }
         return sorted
     }
 
     suspend fun saveDefaultSlRules(rules: Map<String, DefaultSlCategoryRule>): Int {
         val now = TimeUtils.utcNowIso()
-        db.coreDao().upsertSetting(ApplicationSettingEntity("default_sl_rules", DefaultRulesEngine.rulesToJson(rules), now))
-        val recalculated = verificationService.recalculateAllTradeResultsPnl(rules)
+        val sanitized = linkedMapOf<String, DefaultSlCategoryRule>()
+        for ((cat, block) in rules) {
+            sanitized[cat] = if (cat in setOf("MCX", "FOREX")) block.copy(lotSize = null) else block
+        }
+        db.coreDao().upsertSetting(ApplicationSettingEntity("default_sl_rules", DefaultRulesEngine.rulesToJson(sanitized), now))
+        val recalculated = verificationService.recalculateAllTradeResultsPnl(sanitized)
         db.coreDao().insertSystemLog(
             SystemLogEntity(
                 createdAt = now,
@@ -757,11 +760,12 @@ class SignalRepository(
             val qArgs = mutableListOf<Any>()
             if (!categoryAliases.isNullOrEmpty()) {
                 val ph = categoryAliases.joinToString(",") { "?" }
-                whereParts += "LOWER(COALESCE(r.category,'')) IN ($ph)"
+                whereParts += "LOWER(COALESCE(NULLIF(TRIM(s.signal_category),''), r.category, '')) IN ($ph)"
                 qArgs.addAll(categoryAliases)
             }
             val sql =
-                "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, r.category, r.title, r.message, " +
+                "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, " +
+                    "COALESCE(NULLIF(TRIM(s.signal_category),''), r.category) AS category, r.title, r.message, " +
                     "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
                     "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
                     "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
@@ -863,38 +867,39 @@ class SignalRepository(
                 aliasArgs
             )
         )
+        val effCatSql = "LOWER(COALESCE(NULLIF(TRIM(s.signal_category),''), r.category, ''))"
         val parsed = core.queryInt(
             SimpleSQLiteQuery(
                 "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status = 'parsed' AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
+                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status = 'parsed' AND $effCatSql IN ($placeholders)",
                 aliasArgs
             )
         )
         val verified = core.queryInt(
             SimpleSQLiteQuery(
                 "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND s.verification_status IN ('target_hit','stop_loss_hit') AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
+                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND s.verification_status IN ('target_hit','stop_loss_hit') AND $effCatSql IN ($placeholders)",
                 aliasArgs
             )
         )
         val targets = core.queryInt(
             SimpleSQLiteQuery(
                 "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND s.verification_status = 'target_hit' AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
+                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND s.verification_status = 'target_hit' AND $effCatSql IN ($placeholders)",
                 aliasArgs
             )
         )
         val stops = core.queryInt(
             SimpleSQLiteQuery(
                 "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND s.verification_status = 'stop_loss_hit' AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
+                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND s.verification_status = 'stop_loss_hit' AND $effCatSql IN ($placeholders)",
                 aliasArgs
             )
         )
         val pending = core.queryInt(
             SimpleSQLiteQuery(
                 "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status NOT IN ('waiting_setup','teaser_linked') AND s.verification_status = 'pending' AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
+                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status NOT IN ('waiting_setup','teaser_linked') AND s.verification_status = 'pending' AND $effCatSql IN ($placeholders)",
                 aliasArgs
             )
         )
@@ -902,7 +907,7 @@ class SignalRepository(
             SimpleSQLiteQuery(
                 "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
                     "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND s.verification_status IN ('entry_hit','target_hit','stop_loss_hit','ambiguous') " +
-                    "AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
+                    "AND $effCatSql IN ($placeholders)",
                 aliasArgs
             )
         )
@@ -921,7 +926,7 @@ class SignalRepository(
                     "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status = 'parsed' " +
                     "AND COALESCE(r.notification_time, r.received_at) >= ? " +
                     "AND COALESCE(r.notification_time, r.received_at) < ? " +
-                    "AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
+                    "AND $effCatSql IN ($placeholders)",
                 arrayOf<Any>(todayStartIso, todayEndIso, *aliasArgs)
             )
         )
@@ -929,7 +934,7 @@ class SignalRepository(
             SimpleSQLiteQuery(
                 "SELECT ROUND(COALESCE(SUM(tr.pnl_amount), 0), 2) FROM trade_results tr " +
                     "JOIN signals s ON s.id = tr.signal_id JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND tr.pnl_currency = 'INR' AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
+                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND tr.pnl_currency = 'INR' AND $effCatSql IN ($placeholders)",
                 aliasArgs
             )
         )
@@ -937,7 +942,7 @@ class SignalRepository(
             SimpleSQLiteQuery(
                 "SELECT ROUND(COALESCE(SUM(tr.pnl_amount), 0), 2) FROM trade_results tr " +
                     "JOIN signals s ON s.id = tr.signal_id JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND tr.pnl_currency = 'USD' AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
+                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND tr.pnl_currency = 'USD' AND $effCatSql IN ($placeholders)",
                 aliasArgs
             )
         )
@@ -1015,7 +1020,7 @@ class SignalRepository(
 
         if (category.isNotBlank()) {
             val aliases = categoryAliasesFor(category)
-            where += "LOWER(COALESCE(r.category,'')) IN (${aliases.joinToString(",") { "?" }})"
+            where += "LOWER(COALESCE(NULLIF(TRIM(s.signal_category),''), r.category, '')) IN (${aliases.joinToString(",") { "?" }})"
             args.addAll(aliases)
         }
         if (channel.isNotBlank()) {
@@ -1077,7 +1082,8 @@ class SignalRepository(
         val safeLimit = limit.coerceIn(1, 10000)
         val sql = buildString {
             append(
-                "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, r.category, r.title, r.message, " +
+                "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, " +
+                    "COALESCE(NULLIF(TRIM(s.signal_category),''), r.category) AS category, r.title, r.message, " +
                     "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
                     "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
                     "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
@@ -2061,7 +2067,8 @@ class SignalRepository(
                     parsingConfidence = existing.parsingConfidence,
                     manualReviewStatus = edit.manualReviewStatus ?: "resolved",
                     parsingExplanation = revertNote,
-                    updatedAt = now
+                    updatedAt = now,
+                    signalCategory = existing.signalCategory
                 )
                 core.updateSignalScaledLevels(
                     id = signalId,
@@ -2094,7 +2101,8 @@ class SignalRepository(
                     parsingConfidence = existing.parsingConfidence,
                     manualReviewStatus = edit.manualReviewStatus ?: existing.manualReviewStatus,
                     parsingExplanation = cleanExpl,
-                    updatedAt = now
+                    updatedAt = now,
+                    signalCategory = existing.signalCategory
                 )
                 core.clearSignalScaleMetadata(signalId, now)
                 core.clearSignalResolvedContract(signalId, now)
@@ -2168,7 +2176,8 @@ class SignalRepository(
     suspend fun reparseSignal(signalId: Long, runType: String = "manual_reparse"): ParsedSignal? {
         val joined = db.coreDao().getSignalJoinedById(signalId) ?: return null
         val rules = getDefaultSlRules()
-        val rawCat = joined.category.orEmpty()
+        val origRaw = db.coreDao().getRawNotificationById(joined.rawNotificationId)
+        val rawCat = origRaw?.category.orEmpty().ifBlank { joined.category.orEmpty() }
         var items = SignalParser.parseSignals(joined.message.orEmpty(), rawCat, slRules = null, forexRrConfig = null)
         val sigDt = TimeUtils.notificationInstant(joined.notificationTime, joined.receivedAt)
         val isDup = joined.isDuplicate == 1
@@ -2277,8 +2286,13 @@ class SignalRepository(
                 }
             }
 
+            // Resolve per-signal category override (e.g. COMEX block inside an MCX message -> Forex)
+            val firstCatOverride = SignalIngestionService.resolveSignalCategoryOverride(
+                rawCat, firstItem.category, firstItem.symbol, firstItem.optionType
+            )
+            val firstEffCat = firstCatOverride ?: rawCat
             // Apply default SL/TP or Forex 1:1 RR ONCE after symbol inheritance & teaser entry merge
-            firstItem = DefaultRulesEngine.applyPostParseRules(firstItem, rawCat, rules, forexRrConfig)
+            firstItem = DefaultRulesEngine.applyPostParseRules(firstItem, firstEffCat, rules, forexRrConfig)
 
             core.updateSignalParsedFields(
                 id = signalId,
@@ -2296,7 +2310,8 @@ class SignalRepository(
                 parsingConfidence = firstItem.confidence,
                 manualReviewStatus = firstItem.review,
                 parsingExplanation = firstItem.explanation,
-                updatedAt = now
+                updatedAt = now,
+                signalCategory = firstCatOverride
             )
             core.clearSignalScaleMetadata(signalId, now)
             core.clearSignalResolvedContract(signalId, now)
@@ -2455,7 +2470,13 @@ class SignalRepository(
             val siblings = core.getSiblingSignals(joined.rawNotificationId, signalId)
             val extraItems = items.drop(1)
             for (idx in extraItems.indices) {
-                val extra = extraItems[idx]
+                val rawExtra = extraItems[idx]
+                val extraCatOverride = SignalIngestionService.resolveSignalCategoryOverride(
+                    rawCat, rawExtra.category, rawExtra.symbol, rawExtra.optionType
+                )
+                val extra = DefaultRulesEngine.applyPostParseRules(
+                    rawExtra, extraCatOverride ?: rawCat, rules, forexRrConfig
+                )
                 val extraId: Long
                 if (idx < siblings.size) {
                     extraId = siblings[idx].id
@@ -2475,12 +2496,14 @@ class SignalRepository(
                         parsingConfidence = extra.confidence,
                         manualReviewStatus = extra.review,
                         parsingExplanation = extra.explanation,
-                        updatedAt = now
+                        updatedAt = now,
+                        signalCategory = extraCatOverride
                     )
                 } else {
                     extraId = core.insertSignal(
                         SignalEntity(
                             rawNotificationId = joined.rawNotificationId,
+                            signalCategory = extraCatOverride,
                             symbol = extra.symbol,
                             direction = extra.direction,
                             entryPrice = extra.entryPrice,
@@ -4081,10 +4104,14 @@ class SignalRepository(
                 row.entryPrice?.let { add(it) }
                 for (ex in additionalEntries) if (ex !in this) add(ex)
             }.filter { it > 0.0 }
+            val projectedLot = prof.symbolLotSize?.takeIf { it > 0.0 }
+                ?: row.resolvedLotSize?.takeIf { it > 0.0 }
+                ?: prof.lotSize?.takeIf { it > 0.0 }
+                ?: 1.0
             fun qtyForEntry(ep: Double): Double = when {
                 ep <= 0.0 -> 0.0
                 catKey == "CRYPTO" -> prof.usdAmount / ep
-                else -> prof.lots * (row.resolvedLotSize?.takeIf { it > 0.0 } ?: prof.lotSize?.takeIf { it > 0.0 } ?: 1.0)
+                else -> prof.lots * projectedLot
             }
             val builtLevels = mutableListOf<TargetLevelPnl>()
             if (allProjEntries.isNotEmpty()) {
@@ -4126,13 +4153,17 @@ class SignalRepository(
         val effUnderlying = row.resolvedUnderlying?.takeIf { it.isNotBlank() }
             ?: row.symbol?.trim()?.takeIf { it.isNotBlank() }?.let { FyersSymbolMapper.normalizeUnderlying(it) }
         val effLotSize = when {
-            catKey !in setOf("OPTIONS", "STOCK_OPTIONS", "MCX") -> prof.lotSize
+            catKey == "CRYPTO" -> null
+            prof.symbolLotSize != null && prof.symbolLotSize > 0.0 -> prof.symbolLotSize
+            catKey == "FOREX" -> prof.lotSize
             row.resolvedLotSize != null && row.resolvedLotSize > 0.0 -> row.resolvedLotSize
             prof.lotSize != null && prof.lotSize > 0.0 -> prof.lotSize
             else -> 1.0
         }
         val effLotSource = when {
-            catKey !in setOf("OPTIONS", "STOCK_OPTIONS", "MCX") -> null
+            catKey == "CRYPTO" -> null
+            prof.symbolLotSize != null && prof.symbolLotSize > 0.0 -> prof.lotSizeSource?.takeIf { it.isNotBlank() } ?: "manual"
+            catKey == "FOREX" -> if (prof.lotSize != null && prof.lotSize > 0.0) "rule_default" else "fallback_default"
             !row.resolvedLotSource.isNullOrBlank() -> row.resolvedLotSource
             prof.lotSize != null && prof.lotSize > 0.0 -> "rule_default"
             else -> "fallback_default"

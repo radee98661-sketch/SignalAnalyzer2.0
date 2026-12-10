@@ -498,7 +498,7 @@ class CryptoForexParserAndRrTest {
         assertEquals(0.01, profGoldAlias.lots, 1e-8)
         assertEquals(100.0, profGoldAlias.lotSize!!, 1e-8)
 
-        // 3. Ingest & verify a Gold trade under default 1.0 lot (+10 pts -> $1000.00, "1 lot × 100")
+        // 3. Ingest & verify a Gold trade under default 0.01 lot (+10 pts -> $10.00, "0.01 lot × 100")
         val tSig = Instant.now().truncatedTo(ChronoUnit.MINUTES).minus(10, ChronoUnit.MINUTES)
         ingestion.ingest(
             SourceNotificationRow(
@@ -519,24 +519,24 @@ class CryptoForexParserAndRrTest {
         }
         val vOut = verificationService.processSignal(sigId, "manual")
         assertEquals("target_hit", vOut.status)
-        assertEquals(1000.0, vOut.pnlAmount, 1e-2)
+        assertEquals(10.0, vOut.pnlAmount, 1e-2)
 
         val beforeSave = repo.getSignalEnriched(sigId)!!
-        assertEquals("1 lot × 100", beforeSave.legs.first().positionLabel)
-        assertEquals(1000.0, beforeSave.pnlAmount, 1e-2)
+        assertEquals("0.01 lot × 100", beforeSave.legs.first().positionLabel)
+        assertEquals(10.0, beforeSave.pnlAmount, 1e-2)
 
-        // 4. Now save 0.01 lot for Gold (XAUUSD) in Settings -> existing verified trade must immediately recalculate to $10.00 & "0.01 lot × 100"
+        // 4. Now save 1.0 lot for Gold (XAUUSD) in Settings -> existing verified trade must immediately recalculate to $1000.00 & "1 lot × 100"
         val updatedRules = repo.getDefaultSlRules()
         val fx = updatedRules["FOREX"]!!
-        fx.symbols["XAUUSD"] = fx.symbols["XAUUSD"]!!.copy(lots = 0.01)
+        fx.symbols["XAUUSD"] = fx.symbols["XAUUSD"]!!.copy(lots = 1.0)
         val recalculated = repo.saveDefaultSlRules(updatedRules)
         assertEquals(1, recalculated)
 
         val afterSave = repo.getSignalEnriched(sigId)!!
-        assertEquals("0.01 lot × 100", afterSave.legs.first().positionLabel)
-        assertEquals(10.0, afterSave.pnlAmount, 1e-2)
-        assertEquals(10.0, afterSave.tp1PnlAmount, 1e-2)
-        assertEquals(-10.0, afterSave.slPnlAmount, 1e-2)
+        assertEquals("1 lot × 100", afterSave.legs.first().positionLabel)
+        assertEquals(1000.0, afterSave.pnlAmount, 1e-2)
+        assertEquals(1000.0, afterSave.tp1PnlAmount, 1e-2)
+        assertEquals(-1000.0, afterSave.slPnlAmount, 1e-2)
     }
 
     @Test

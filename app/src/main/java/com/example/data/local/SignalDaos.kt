@@ -97,7 +97,8 @@ data class SignalJoinedRow(
     @ColumnInfo(name = "resolved_contract_symbol") val resolvedContractSymbol: String? = null,
     @ColumnInfo(name = "resolved_provider") val resolvedProvider: String? = null,
     @ColumnInfo(name = "resolved_lot_size") val resolvedLotSize: Double? = null,
-    @ColumnInfo(name = "resolved_lot_source") val resolvedLotSource: String? = null
+    @ColumnInfo(name = "resolved_lot_source") val resolvedLotSource: String? = null,
+    @ColumnInfo(name = "signal_category") val signalCategory: String? = null
 )
 
 data class NotificationJoinedRow(
@@ -379,7 +380,7 @@ interface CoreDao {
         "UPDATE signals SET symbol=:symbol, direction=:direction, entry_price=:entryPrice, additional_entries=:additionalEntries, " +
             "stop_loss=:stopLoss, targets=:targets, option_type=:optionType, strike_price=:strikePrice, expiry_date=:expiryDate, " +
             "entry_mode=:entryMode, parsing_status=:parsingStatus, parsing_confidence=:parsingConfidence, " +
-            "manual_review_status=:manualReviewStatus, parsing_explanation=:parsingExplanation, updated_at=:updatedAt WHERE id=:id"
+            "manual_review_status=:manualReviewStatus, parsing_explanation=:parsingExplanation, signal_category=:signalCategory, updated_at=:updatedAt WHERE id=:id"
     )
     suspend fun updateSignalParsedFields(
         id: Long,
@@ -397,7 +398,8 @@ interface CoreDao {
         parsingConfidence: Double,
         manualReviewStatus: String,
         parsingExplanation: String?,
-        updatedAt: String
+        updatedAt: String,
+        signalCategory: String? = null
     )
 
     @Query(
@@ -464,7 +466,7 @@ interface CoreDao {
     suspend fun updateSignalExpiryOnly(id: Long, expiryDate: String?, updatedAt: String)
 
     @Query(
-        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, r.category, r.title, r.message, " +
+        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, COALESCE(NULLIF(TRIM(s.signal_category), ''), r.category) AS category, r.title, r.message, " +
             "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
             "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
             "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
@@ -480,6 +482,23 @@ interface CoreDao {
     )
     suspend fun getSignalsForContractRepair(): List<SignalJoinedRow>
 
+    @Query(
+        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, COALESCE(NULLIF(TRIM(s.signal_category), ''), r.category) AS category, r.title, r.message, " +
+            "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
+            "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
+            "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
+            "tr.entry_hit_at, tr.target_hit_at, tr.stop_loss_hit_at, tr.events_json, tr.detail AS trade_detail, " +
+            "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
+            "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
+            "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json, " +
+            "tr.closest_entry_price, tr.closest_entry_time, tr.closest_entry_gap, tr.missed_tp_level, tr.missed_outcome_time " +
+            "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
+            "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
+            "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
+            "WHERE s.resolved_lot_size IS NOT NULL OR s.resolved_lot_source IS NOT NULL"
+    )
+    suspend fun getSignalsWithResolvedLotSize(): List<SignalJoinedRow>
+
     @Query("UPDATE signals SET verification_status=:status, final_result=:finalResult, updated_at=:updatedAt WHERE id=:id")
     suspend fun updateSignalVerificationStatus(id: Long, status: String, finalResult: String?, updatedAt: String)
 
@@ -493,7 +512,7 @@ interface CoreDao {
     suspend fun updateSignalTeaserLinked(id: Long, parsingExplanation: String?, updatedAt: String)
 
     @Query(
-        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, r.category, r.title, r.message, " +
+        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, COALESCE(NULLIF(TRIM(s.signal_category), ''), r.category) AS category, r.title, r.message, " +
             "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
             "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
             "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
@@ -506,7 +525,7 @@ interface CoreDao {
             "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
             "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
             "WHERE COALESCE(r.channel, '') = :channel " +
-            "AND LOWER(COALESCE(r.category, '')) IN (:categoryAliases) " +
+            "AND LOWER(COALESCE(NULLIF(TRIM(s.signal_category), ''), r.category, '')) IN (:categoryAliases) " +
             "AND UPPER(COALESCE(s.symbol, '')) = UPPER(:symbol) " +
             "AND UPPER(COALESCE(s.direction, '')) = UPPER(:direction) " +
             "AND s.parsing_status = 'waiting_setup' " +
@@ -524,7 +543,7 @@ interface CoreDao {
     ): List<SignalJoinedRow>
 
     @Query(
-        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, r.category, r.title, r.message, " +
+        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, COALESCE(NULLIF(TRIM(s.signal_category), ''), r.category) AS category, r.title, r.message, " +
             "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
             "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
             "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
@@ -537,7 +556,7 @@ interface CoreDao {
             "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
             "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
             "WHERE COALESCE(r.channel, '') = :channel " +
-            "AND LOWER(COALESCE(r.category, '')) IN (:categoryAliases) " +
+            "AND LOWER(COALESCE(NULLIF(TRIM(s.signal_category), ''), r.category, '')) IN (:categoryAliases) " +
             "AND UPPER(COALESCE(s.symbol, '')) = UPPER(:symbol) " +
             "AND UPPER(COALESCE(s.direction, '')) = UPPER(:direction) " +
             "AND s.parsing_status IN ('parsed', 'manually_corrected') " +
@@ -601,7 +620,7 @@ interface CoreDao {
     suspend fun queryInboxChannelSummaries(query: SupportSQLiteQuery): List<InboxChannelSummaryRow>
 
     @Query(
-        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, r.category, r.title, r.message, " +
+        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, COALESCE(NULLIF(TRIM(s.signal_category), ''), r.category) AS category, r.title, r.message, " +
             "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
             "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
             "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
@@ -618,7 +637,7 @@ interface CoreDao {
     suspend fun getSignalJoinedById(signalId: Long): SignalJoinedRow?
 
     @Query(
-        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, r.category, r.title, r.message, " +
+        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, COALESCE(NULLIF(TRIM(s.signal_category), ''), r.category) AS category, r.title, r.message, " +
             "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
             "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
             "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
@@ -638,7 +657,7 @@ interface CoreDao {
     suspend fun getRecentSignalsJoined(): List<SignalJoinedRow>
 
     @Query(
-        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, r.category, r.title, r.message, " +
+        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, COALESCE(NULLIF(TRIM(s.signal_category), ''), r.category) AS category, r.title, r.message, " +
             "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
             "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
             "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
@@ -659,7 +678,7 @@ interface CoreDao {
     suspend fun getOptionSignalsJoinedForPreCache(limit: Int = 60): List<SignalJoinedRow>
 
     @Query(
-        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, r.category, r.title, r.message, " +
+        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, COALESCE(NULLIF(TRIM(s.signal_category), ''), r.category) AS category, r.title, r.message, " +
             "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
             "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
             "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
@@ -678,7 +697,7 @@ interface CoreDao {
     suspend fun getSignalsMissingDefaults(): List<SignalJoinedRow>
 
     @Query(
-        "SELECT DISTINCT r.category, s.symbol, s.option_type FROM signals s " +
+        "SELECT DISTINCT COALESCE(NULLIF(TRIM(s.signal_category), ''), r.category) AS category, s.symbol, s.option_type FROM signals s " +
             "JOIN raw_notifications r ON r.id = s.raw_notification_id " +
             "WHERE s.symbol IS NOT NULL AND s.symbol <> ''"
     )
@@ -1024,6 +1043,9 @@ interface MarketDao {
 
     @Query("DELETE FROM instrument_lot_sizes WHERE UPPER(exchange_segment) = 'FYERS_MCX' AND lot_size <= 1.0")
     suspend fun deleteInvalidFyersMcxLots(): Int
+
+    @Query("DELETE FROM instrument_lot_sizes WHERE UPPER(underlying) IN ('LEAD','ALUMINIUM','ALUMINUM','ZINC') AND lot_size <= 50.0")
+    suspend fun deletePoisonedMcxBaseMetalLots(): Int
 
     // Mappings
     @Query("SELECT * FROM instrument_mappings ORDER BY updated_at DESC")

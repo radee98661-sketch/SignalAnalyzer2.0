@@ -1740,12 +1740,25 @@ class VerificationService(
         record: SignalJoinedRow,
         provider: String,
         resolvedSym: String,
-        rules: Map<String, DefaultSlCategoryRule>
+        rules: Map<String, DefaultSlCategoryRule>,
+        allowAutoSave: Boolean = true,
+        discoveredBrokerLots: MutableMap<Pair<String, String>, Pair<Double, String>>? = null
     ): Pair<Double, String> {
         val catKey = DefaultRulesEngine.normalizeSlCategory(record.category, record.symbol, record.optionType)
         val prof = DefaultRulesEngine.resolveInstrumentProfile(rules, record.category, record.symbol, record.optionType)
+
+        // Priority 1 (Locked Settings Box): Any non-empty per-instrument Lot Size in Settings
+        // (Manual or Built-in default) is locked and takes top precedence — do NOT override from broker.
+        if (prof.symbolLotSize != null && prof.symbolLotSize > 0.0) {
+            return prof.symbolLotSize to (prof.lotSizeSource?.takeIf { it.isNotBlank() } ?: "manual")
+        }
+
         if (catKey !in setOf("OPTIONS", "STOCK_OPTIONS", "MCX")) {
-            return (prof.lotSize ?: 1.0) to "rule_default"
+            return if (prof.lotSize != null && prof.lotSize > 0.0) {
+                prof.lotSize to "rule_default"
+            } else {
+                1.0 to "fallback_default"
+            }
         }
 
         val market = db.marketDao()
@@ -1763,7 +1776,7 @@ class VerificationService(
             return true
         }
 
-        // Priority 1: Active broker contract/instrument master metadata
+        // Priority 2 (Empty Settings Box): Query Angel One / FYERS master, auto-save into Settings with badge
         var brokerLot = 0.0
         var brokerSource = ""
         var brokerExch = ""
@@ -1820,33 +1833,91 @@ class VerificationService(
                     updatedAt = TimeUtils.utcNowIso()
                 )
             }
+            val symKey = DefaultRulesEngine.canonicalRuleSymbolKey(catKey, record.symbol, record.optionType)
+            if (symKey.isNotEmpty()) {
+                if (discoveredBrokerLots != null) {
+                    discoveredBrokerLots.putIfAbsent(catKey to symKey, brokerLot to brokerSource)
+                } else if (allowAutoSave) {
+                    autoSaveBrokerLotAndRecalculate(catKey, symKey, brokerLot, brokerSource)
+                }
+            }
             return brokerLot to brokerSource
         }
 
-        // Priority 2: Local cached instrument lot-size map (offline fallback) or persisted signal lot
+        // Priority 3: Local cached instrument lot-size map (offline fallback) or persisted signal lot
         if (underlying.isNotEmpty()) {
             val cached = market.getInstrumentLotSize(underlying)
-            if (cached != null && isUsableBrokerLot(cached.lotSize, cached.source)) {
+            if (cached != null && isUsableBrokerLot(cached.lotSize, cached.source) &&
+                !isPoisonedMcxBaseMetalLot(catKey, underlying, cached.lotSize, cached.source)
+            ) {
                 return cached.lotSize to "cached_lot_map"
             }
         }
         val persistedLotSrc = record.resolvedLotSource ?: ""
-        if (isUsableLotFallback(record.resolvedLotSize, persistedLotSrc, catKey)) {
+        if (isUsableLotFallback(record.resolvedLotSize, persistedLotSrc, catKey, underlying)) {
             return record.resolvedLotSize!! to (record.resolvedLotSource ?: "cached_lot_map")
         }
 
-        // Priority 3: User configured rule override or clearly labeled fallback default
-        if (prof.lotSize != null && prof.lotSize > 0.0) {
+        // Priority 4: Category fallback ONLY for OPTIONS (never for MCX or FOREX)
+        if (catKey == "OPTIONS" && prof.lotSize != null && prof.lotSize > 0.0) {
             return prof.lotSize to "rule_default"
         }
         return 1.0 to "fallback_default"
     }
 
-    private fun isUsableLotFallback(lot: Double?, source: String, catKey: String): Boolean {
+    private fun isPoisonedMcxBaseMetalLot(catKey: String, underlying: String, lot: Double?, source: String): Boolean {
+        if (catKey != "MCX" || lot == null) return false
+        val u = underlying.trim().uppercase(Locale.US)
+        return u in setOf("LEAD", "ALUMINIUM", "ALUMINUM", "ZINC") &&
+            lot <= 50.0 &&
+            (source.startsWith("angel_one", ignoreCase = true) || source == "cached_lot_map")
+    }
+
+    private fun isUsableLotFallback(lot: Double?, source: String, catKey: String, underlying: String = ""): Boolean {
         if (lot == null || lot <= 0.0) return false
         if (source == "fallback_default") return false
         if (catKey == "MCX" && source.startsWith("fyers", ignoreCase = true) && lot <= 1.0) return false
+        if (isPoisonedMcxBaseMetalLot(catKey, underlying, lot, source)) return false
         return true
+    }
+
+    private suspend fun autoSaveBrokerLotAndRecalculate(
+        catKey: String,
+        symKey: String,
+        brokerLot: Double,
+        brokerSource: String
+    ) {
+        val core = db.coreDao()
+        val now = TimeUtils.utcNowIso()
+        val rules = DefaultRulesEngine.rulesFromJson(core.getSetting("default_sl_rules"))
+        val block = rules.getOrPut(catKey) { DefaultSlCategoryRule() }
+        val existing = block.symbols[symKey]
+        if (existing?.lotSize != null && existing.lotSize > 0.0) {
+            return
+        }
+        block.symbols[symKey] = (existing ?: com.example.domain.model.DefaultSlSymbolRule()).copy(
+            lotSize = brokerLot,
+            lotSizeSource = brokerSource
+        )
+        core.upsertSetting(ApplicationSettingEntity("default_sl_rules", DefaultRulesEngine.rulesToJson(rules), now))
+        core.insertSystemLog(
+            SystemLogEntity(
+                createdAt = now,
+                severity = "INFO",
+                source = "settings",
+                message = "Auto-saved ${DefaultRulesEngine.formatLotSizeSourceLabel(brokerSource)} lot size ${DefaultRulesEngine.formatG(brokerLot)} for $catKey/$symKey"
+            )
+        )
+        val recalcCount = recalculateAllTradeResultsPnl(rules)
+        eventBus.emit(
+            AppEvent(
+                "signal.changed",
+                null,
+                "broker_lot_saved",
+                "cat=$catKey,sym=$symKey,lot=$brokerLot,source=$brokerSource,recalculated=$recalcCount",
+                now
+            )
+        )
     }
 
     /**
@@ -1918,6 +1989,141 @@ class VerificationService(
         }
         core.upsertSetting(ApplicationSettingEntity("repair_date_expiry_mcx_lot_v1", "done", now))
         return fixedCount
+    }
+
+    /**
+     * One-time idempotent startup repair (v2):
+     * 1. Removes MCX & Forex category-level fallback lotSize, updates legacy Forex 1.0 default lots to 0.01,
+     *    merges MCX alias keys (e.g. CRUDE:OPT -> CRUDEOIL:OPT), and seeds missing built-in MCX/Forex contract sizes
+     *    without overwriting user-entered values.
+     * 2. Clears poisoned Angel One 5-MT lot sizes on LEAD/ALUMINIUM/ZINC and aligns persisted signals to locked Settings lot sizes.
+     * 3. Recalculates verified trade_results P&L locally.
+     */
+    suspend fun repairLotPriorityAndDefaultRulesV2(): Int {
+        val core = db.coreDao()
+        val market = db.marketDao()
+        if (core.getSetting("repair_lot_priority_and_mcx_forex_v2") == "done") return 0
+
+        val now = TimeUtils.utcNowIso()
+        val seed = com.example.domain.parser.ParserConstants.defaultSlSeed()
+        val rules = DefaultRulesEngine.rulesFromJson(core.getSetting("default_sl_rules"))
+
+        // 1. Normalize MCX & FOREX rules and seed missing per-instrument contract sizes
+        rules["MCX"]?.let { mcx ->
+            val cleanedSymbols = linkedMapOf<String, com.example.domain.model.DefaultSlSymbolRule>()
+            for ((rawKey, rule) in mcx.symbols) {
+                val base = rawKey.substringBefore(":").trim().uppercase(Locale.US)
+                val suffix = if (":" in rawKey) rawKey.substringAfter(":").trim().uppercase(Locale.US) else "FUT"
+                val canonBase = com.example.domain.parser.ParserConstants.normalizeMcxAlias(base)
+                val canonKey = "$canonBase:$suffix"
+                val prev = cleanedSymbols[canonKey]
+                if (prev == null) {
+                    cleanedSymbols[canonKey] = rule
+                } else {
+                    cleanedSymbols[canonKey] = prev.copy(
+                        sl = prev.sl ?: rule.sl,
+                        tp1 = prev.tp1 ?: rule.tp1,
+                        tp2 = prev.tp2 ?: rule.tp2,
+                        tp3 = prev.tp3 ?: rule.tp3,
+                        lots = prev.lots ?: rule.lots,
+                        lotSize = prev.lotSize ?: rule.lotSize,
+                        lotSizeSource = prev.lotSizeSource ?: rule.lotSizeSource,
+                        usdAmount = prev.usdAmount ?: rule.usdAmount
+                    )
+                }
+            }
+            seed["MCX"]?.symbols?.forEach { (k, seedRule) ->
+                val cur = cleanedSymbols[k]
+                val isBaseMetalPoisoned = k in setOf("LEAD:FUT", "ALUMINIUM:FUT", "ZINC:FUT") &&
+                    cur?.lotSize != null && cur.lotSize <= 50.0 &&
+                    (cur.lotSizeSource == null || cur.lotSizeSource.startsWith("angel_one", ignoreCase = true))
+                if (cur == null) {
+                    cleanedSymbols[k] = seedRule
+                } else if (isBaseMetalPoisoned || (cur.lotSize == null && cur.lotSizeSource == null && cur.sl == null && cur.tp1 == null && cur.tp2 == null && cur.tp3 == null)) {
+                    cleanedSymbols[k] = cur.copy(
+                        lotSize = seedRule.lotSize,
+                        lotSizeSource = seedRule.lotSizeSource ?: "builtin_default",
+                        lots = cur.lots ?: seedRule.lots
+                    )
+                }
+            }
+            rules["MCX"] = mcx.copy(lotSize = null, symbols = cleanedSymbols)
+        }
+
+        rules["FOREX"]?.let { fx ->
+            val updatedLots = if (fx.lots == 1.0) 0.01 else fx.lots
+            val mergedSymbols = LinkedHashMap(fx.symbols)
+            seed["FOREX"]?.symbols?.forEach { (k, seedRule) ->
+                val cur = mergedSymbols[k]
+                if (cur == null) {
+                    mergedSymbols[k] = seedRule
+                } else if (cur.lotSize == null && cur.lotSizeSource == null && cur.sl == null && cur.tp1 == null && cur.tp2 == null && cur.tp3 == null) {
+                    mergedSymbols[k] = cur.copy(
+                        lotSize = seedRule.lotSize,
+                        lotSizeSource = seedRule.lotSizeSource ?: "builtin_default"
+                    )
+                }
+            }
+            rules["FOREX"] = fx.copy(lots = updatedLots, lotSize = null, symbols = mergedSymbols)
+        }
+
+        core.upsertSetting(ApplicationSettingEntity("default_sl_rules", DefaultRulesEngine.rulesToJson(rules), now))
+
+        // 2. Purge poisoned broker lot cache entries
+        market.deleteInvalidFyersMcxLots()
+        market.deletePoisonedMcxBaseMetalLots()
+
+        // 3. Align persisted signals.resolved_lot_size to locked Settings lot sizes
+        val persistedSignals = core.getSignalsWithResolvedLotSize()
+        var repairedSignals = 0
+        for (row in persistedSignals) {
+            val catKey = DefaultRulesEngine.normalizeSlCategory(row.category, row.symbol, row.optionType)
+            val prof = DefaultRulesEngine.resolveInstrumentProfile(rules, row.category, row.symbol, row.optionType)
+            val u = (row.resolvedUnderlying ?: row.symbol).orEmpty().trim().uppercase(Locale.US)
+            val lockedLot = prof.symbolLotSize?.takeIf { it > 0.0 }
+            val lockedSrc = prof.lotSizeSource?.takeIf { it.isNotBlank() } ?: "manual"
+            if (lockedLot != null && (row.resolvedLotSize != lockedLot || row.resolvedLotSource != lockedSrc)) {
+                core.updateSignalResolvedContract(
+                    id = row.id,
+                    resolvedUnderlying = row.resolvedUnderlying,
+                    resolvedExpiryDate = row.resolvedExpiryDate,
+                    resolvedContractSymbol = row.resolvedContractSymbol,
+                    resolvedProvider = row.resolvedProvider,
+                    resolvedLotSize = lockedLot,
+                    resolvedLotSource = lockedSrc,
+                    updatedAt = now
+                )
+                repairedSignals++
+            } else if (isPoisonedMcxBaseMetalLot(catKey, u, row.resolvedLotSize, row.resolvedLotSource.orEmpty())) {
+                core.updateSignalResolvedContract(
+                    id = row.id,
+                    resolvedUnderlying = row.resolvedUnderlying,
+                    resolvedExpiryDate = row.resolvedExpiryDate,
+                    resolvedContractSymbol = row.resolvedContractSymbol,
+                    resolvedProvider = row.resolvedProvider,
+                    resolvedLotSize = null,
+                    resolvedLotSource = null,
+                    updatedAt = now
+                )
+                repairedSignals++
+            }
+        }
+
+        // 4. Recalculate verified trade_results P&L locally
+        val recalcTrades = recalculateAllTradeResultsPnl(rules)
+        core.upsertSetting(ApplicationSettingEntity("repair_lot_priority_and_mcx_forex_v2", "done", now))
+        if (repairedSignals > 0 || recalcTrades > 0) {
+            core.insertSystemLog(
+                SystemLogEntity(
+                    createdAt = now,
+                    severity = "INFO",
+                    source = "settings",
+                    message = "Migrated default-first lot sizing (updated $repairedSignals signals, recalculated $recalcTrades trades)"
+                )
+            )
+            eventBus.emit(AppEvent("signal.changed", null, "lot_priority_migrated", "signals=$repairedSignals,trades=$recalcTrades", now))
+        }
+        return repairedSignals + recalcTrades
     }
 
     private suspend fun persistResolvedSignalContract(
@@ -3134,6 +3340,8 @@ class VerificationService(
     }
 
     suspend fun reconcileOnStartup() {
+        runCatching { repairPoisonedExpiryAndMcxLotRows() }
+        runCatching { repairLotPriorityAndDefaultRulesV2() }
         val verDao = db.verificationDao()
         val now = Instant.now()
         val nowIso = now.toString()
@@ -3773,10 +3981,13 @@ class VerificationService(
         val market = db.marketDao()
         val verDao = db.verificationDao()
         val existingResults = verDao.getAllTradeResults()
-        if (existingResults.isEmpty()) return 0
+        val persistedLotRows = core.getSignalsWithResolvedLotSize()
+        if (existingResults.isEmpty() && persistedLotRows.isEmpty()) return 0
 
         val now = TimeUtils.utcNowIso()
         var updated = 0
+        val discoveredBrokerLots = linkedMapOf<Pair<String, String>, Pair<Double, String>>()
+        val updatedSignalIds = hashSetOf<Long>()
 
         db.withTransaction {
             for (tr in existingResults) {
@@ -3784,9 +3995,17 @@ class VerificationService(
                 val catKey = DefaultRulesEngine.normalizeSlCategory(record.category, record.symbol, record.optionType)
                 val prof = DefaultRulesEngine.resolveInstrumentProfile(rules, record.category, record.symbol, record.optionType)
                 val (provider, resolvedSym) = resolveSignalProvider(record, allowNetworkResolution = false)
-                val (effectiveLotSize, lotSource) = resolveDynamicLotSize(record, provider, resolvedSym, rules)
+                val (effectiveLotSize, lotSource) = resolveDynamicLotSize(
+                    record = record,
+                    provider = provider,
+                    resolvedSym = resolvedSym,
+                    rules = rules,
+                    allowAutoSave = false,
+                    discoveredBrokerLots = discoveredBrokerLots
+                )
                 if (catKey in setOf("OPTIONS", "STOCK_OPTIONS", "MCX")) {
                     persistResolvedSignalContract(record, provider, resolvedSym, effectiveLotSize, lotSource)
+                    updatedSignalIds += record.id
                 }
                 val pnlCurrency = if (catKey == "FOREX" || catKey == "CRYPTO") "USD" else "INR"
                 val dirUpper = (record.direction ?: "").trim().uppercase(Locale.US)
@@ -3924,6 +4143,49 @@ class VerificationService(
                     updatedAt = now
                 )
                 updated++
+            }
+
+            // Also refresh signals.resolved_lot_size on non-trade-result signals (e.g. pending/entry_hit)
+            for (row in persistedLotRows) {
+                if (row.id in updatedSignalIds) continue
+                val catKey = DefaultRulesEngine.normalizeSlCategory(row.category, row.symbol, row.optionType)
+                if (catKey !in setOf("OPTIONS", "STOCK_OPTIONS", "MCX")) continue
+                val (provider, resolvedSym) = resolveSignalProvider(row, allowNetworkResolution = false)
+                val (effectiveLotSize, lotSource) = resolveDynamicLotSize(
+                    record = row,
+                    provider = provider,
+                    resolvedSym = resolvedSym,
+                    rules = rules,
+                    allowAutoSave = false,
+                    discoveredBrokerLots = discoveredBrokerLots
+                )
+                if (row.resolvedLotSize != effectiveLotSize || row.resolvedLotSource != lotSource) {
+                    persistResolvedSignalContract(row, provider, resolvedSym, effectiveLotSize, lotSource)
+                }
+            }
+
+            // Persist any newly discovered broker lots (from empty boxes) into default_sl_rules
+            if (discoveredBrokerLots.isNotEmpty()) {
+                val latestRules = DefaultRulesEngine.rulesFromJson(core.getSetting("default_sl_rules"))
+                var changedRules = false
+                for ((keyPair, lotPair) in discoveredBrokerLots) {
+                    val (catKey, symKey) = keyPair
+                    val (brokerLot, brokerSource) = lotPair
+                    val block = latestRules.getOrPut(catKey) { DefaultSlCategoryRule() }
+                    val existingRule = block.symbols[symKey]
+                    if (existingRule?.lotSize == null || existingRule.lotSize <= 0.0) {
+                        block.symbols[symKey] = (existingRule ?: com.example.domain.model.DefaultSlSymbolRule()).copy(
+                            lotSize = brokerLot,
+                            lotSizeSource = brokerSource
+                        )
+                        changedRules = true
+                    }
+                }
+                if (changedRules) {
+                    core.upsertSetting(
+                        ApplicationSettingEntity("default_sl_rules", DefaultRulesEngine.rulesToJson(latestRules), now)
+                    )
+                }
             }
         }
         return updated

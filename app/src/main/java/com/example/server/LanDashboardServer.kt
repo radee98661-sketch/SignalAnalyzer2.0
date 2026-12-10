@@ -1765,9 +1765,14 @@ class LanDashboardServer(
                     sk.endsWith(":FUT") -> "${sk.removeSuffix(":FUT")} (Futures)"
                     sk == "XAUUSD" -> "XAUUSD (Gold)"
                     sk == "XAGUSD" -> "XAGUSD (Silver)"
+                    sk == "USOIL" -> "USOIL (WTI Crude)"
+                    sk == "UKOIL" -> "UKOIL (Brent Crude)"
+                    sk == "XCUUSD" -> "XCUUSD (Copper)"
+                    sk == "XNGUSD" -> "XNGUSD (Natural Gas)"
                     else -> sk
                 }
                 val hint = if (m.unit == "pips") "pip=${DefaultRulesEngine.forexPipSize(sk)}" else m.unit
+                val srcVal = if (sv.lotSize != null && sv.lotSize > 0.0) sv.lotSizeSource ?: "manual" else null
                 symArr.put(
                     JSONObject().apply {
                         put("key", sk)
@@ -1779,10 +1784,13 @@ class LanDashboardServer(
                         put("tp3", sv.tp3 ?: "")
                         put("lots", sv.lots ?: "")
                         put("lot_size", sv.lotSize ?: "")
+                        put("lot_size_source", srcVal ?: JSONObject.NULL)
+                        put("lot_size_source_label", DefaultRulesEngine.formatLotSizeSourceLabel(srcVal))
                         put("usd_amount", sv.usdAmount ?: "")
                     }
                 )
             }
+            val allowCatLotSize = m.key !in setOf("MCX", "FOREX")
             catArr.put(
                 JSONObject().apply {
                     put("key", m.key)
@@ -1790,12 +1798,13 @@ class LanDashboardServer(
                     put("unit", m.unit)
                     put("unit_label", m.unitLabel)
                     put("sizing_mode", m.sizingMode)
+                    put("allow_category_lot_size", allowCatLotSize)
                     put("category_default", block.categoryDefault ?: "")
                     put("tp1", block.tp1 ?: "")
                     put("tp2", block.tp2 ?: "")
                     put("tp3", block.tp3 ?: "")
                     put("lots", block.lots)
-                    put("lot_size", block.lotSize ?: "")
+                    put("lot_size", if (allowCatLotSize) (block.lotSize ?: "") else "")
                     put("usd_amount", block.usdAmount)
                     put("symbols", symArr)
                 }

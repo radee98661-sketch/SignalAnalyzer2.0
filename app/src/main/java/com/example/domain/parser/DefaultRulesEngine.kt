@@ -43,12 +43,12 @@ object DefaultRulesEngine {
         if ("INDIAN OPTIONS" in c || c == "OPTIONS" || "INDEX OPTIONS" in c) return "OPTIONS"
         if ("CRYPTO" in c) return "CRYPTO"
         if (sym in FOREX_UNAMBIGUOUS && optionType.isNullOrBlank()) return "FOREX"
+        if (sym in OPTIONS_INDEX_KNOWN) return "OPTIONS"
         if ("MCX" in c) return "MCX"
         if ("FOREX" in c || c == "FX") return "FOREX"
         if (sym in MCX_KNOWN) return "MCX"
         if (sym in FOREX_KNOWN) return "FOREX"
         if (sym.endsWith("USDT") || sym.endsWith("USDC") || sym.endsWith("BUSD")) return "CRYPTO"
-        if (sym in OPTIONS_INDEX_KNOWN) return "OPTIONS"
         if (!optionType.isNullOrBlank()) return "STOCK_OPTIONS"
         return "OPTIONS"
     }

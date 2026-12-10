@@ -29,8 +29,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
@@ -46,6 +48,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -77,6 +81,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.repository.EnrichedSignal
 import com.example.data.repository.SignalChartData
+import com.example.domain.model.ContractExpiryOption
 import com.example.domain.model.FilteredPnlSummary
 import com.example.domain.parser.DefaultRulesEngine
 import com.example.ui.components.ApiHealthAlertBanner
@@ -132,6 +137,7 @@ fun SignalsScreen(
     val apiHealth by viewModel.apiHealth.collectAsStateWithLifecycle()
     val selectedIds by viewModel.selectedSignalIds.collectAsStateWithLifecycle()
     val charts by viewModel.charts.collectAsStateWithLifecycle()
+    val signalExpiries by viewModel.signalExpiries.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val batchProgress by viewModel.batchProgress.collectAsStateWithLifecycle()
 
@@ -677,6 +683,8 @@ fun SignalsScreen(
                         isSelected = sig.row.id in selectedIds,
                         isExpanded = isExp,
                         chartData = charts[sig.row.id],
+                        expiryOptions = signalExpiries[sig.row.id].orEmpty(),
+                        onSelectExpiry = { opt -> viewModel.selectSignalExpiry(sig.row.id, opt) },
                         onToggleSelect = { viewModel.toggleSelectSignal(sig.row.id) },
                         onToggleExpand = {
                             if (isExp) {
@@ -923,6 +931,8 @@ private fun SignalAccordionCard(
     isSelected: Boolean,
     isExpanded: Boolean,
     chartData: SignalChartData?,
+    expiryOptions: List<ContractExpiryOption> = emptyList(),
+    onSelectExpiry: (ContractExpiryOption) -> Unit = {},
     onToggleSelect: () -> Unit,
     onToggleExpand: () -> Unit,
     onVerifyNow: () -> Unit,
@@ -1292,6 +1302,116 @@ private fun SignalAccordionCard(
                                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontSize = 10.sp),
                                             color = tierColor
                                         )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Manual Contract Expiry Selector (Indian Options, MCX & Indian Index/Stock Futures)
+                        if (expiryOptions.isNotEmpty()) {
+                            var expiryMenuOpen by remember(r.id) { mutableStateOf(false) }
+                            val selectedOpt = expiryOptions.firstOrNull { it.isSelected } ?: expiryOptions.first()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(NavyInput)
+                                    .border(1.dp, NavyBorder, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.DateRange,
+                                        contentDescription = "Contract Expiry",
+                                        tint = SignalBlue,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Column {
+                                        Text(
+                                            text = "Contract Expiry",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = TextSecondary
+                                        )
+                                        Text(
+                                            text = "${expiryOptions.size} available",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                            color = TextMuted
+                                        )
+                                    }
+                                }
+                                Box {
+                                    OutlinedButton(
+                                        onClick = { expiryMenuOpen = true },
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("signal_expiry_selector_${r.id}"),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (selectedOpt.isExpired) AmberWarn.copy(alpha = 0.6f) else NavyBorderActive
+                                        ),
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Text(
+                                            text = selectedOpt.label,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = MonoFontFamily,
+                                                fontWeight = FontWeight.SemiBold
+                                            ),
+                                            color = if (selectedOpt.isExpired) AmberWarn else TextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Spacer(Modifier.size(4.dp))
+                                        Icon(
+                                            imageVector = Icons.Default.ExpandMore,
+                                            contentDescription = "Choose contract expiry",
+                                            tint = TextSecondary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = expiryMenuOpen,
+                                        onDismissRequest = { expiryMenuOpen = false },
+                                        modifier = Modifier.background(NavyCardElevated)
+                                    ) {
+                                        expiryOptions.forEach { opt ->
+                                            val provBadge = if (opt.provider == "fyers") "FYERS" else "ANGEL"
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Column {
+                                                        Text(
+                                                            text = opt.label + if (opt.isExpiredAtSignal) " • Before Signal" else "",
+                                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                                fontFamily = MonoFontFamily,
+                                                                fontWeight = if (opt.isSelected) FontWeight.Bold else FontWeight.Medium
+                                                            ),
+                                                            color = when {
+                                                                opt.isSelected -> SignalBlue
+                                                                opt.isExpired -> AmberWarn
+                                                                else -> TextPrimary
+                                                            }
+                                                        )
+                                                        Text(
+                                                            text = "${opt.tradingSymbol} • $provBadge",
+                                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontSize = 10.sp),
+                                                            color = TextSecondary
+                                                        )
+                                                    }
+                                                },
+                                                onClick = {
+                                                    expiryMenuOpen = false
+                                                    if (!opt.isSelected) {
+                                                        onSelectExpiry(opt)
+                                                    }
+                                                }
+                                            )
+                                        }
                                     }
                                 }
                             }

@@ -64,7 +64,7 @@ object SignalParser {
     internal fun isComexOrInternationalUsdBlock(block: String): Boolean {
         if (block.isBlank()) return false
         if (Regex(
-                "\\b(?:COMEX|NYMEX|WTI|BRENT|SPOT\\s+(?:GOLD|SILVER)|XAUUSD|XAGUSD|USOIL|UKOIL|XTIUSD|XBRUSD)\\b",
+                "\\b(?:COMEX|NYMEX|SPOT\\s+(?:GOLD|SILVER)|XAUUSD|XAGUSD|USOIL|UKOIL|XTIUSD|XBRUSD|XCUUSD|XNGUSD)\\b",
                 RegexOption.IGNORE_CASE
             ).containsMatchIn(block)
         ) {
@@ -73,7 +73,16 @@ object SignalParser {
         val hasDollarPrice = Regex("\\$[ \\t]*\\d").containsMatchIn(block)
         if (hasDollarPrice) {
             val commPattern = ParserConstants.mcxCommodityPattern()
-            if (Regex("\\b(?:$commPattern)\\b", RegexOption.IGNORE_CASE).containsMatchIn(block)) {
+            if (Regex("\\b(?:$commPattern|WTI|BRENT)\\b", RegexOption.IGNORE_CASE).containsMatchIn(block)) {
+                return true
+            }
+        }
+        // WTI / BRENT without '$' is only USD international oil if prices are USD-scale (< 400),
+        // never Indian MCX INR advisories like "WTI CRUDE-OIL ADVISORY / SELL : 7597".
+        if (Regex("\\b(?:WTI|BRENT)\\b", RegexOption.IGNORE_CASE).containsMatchIn(block)) {
+            val prices = HybridOptionsParser.extractNumbers(HybridOptionsParser.maskSignalDateLines(block))
+                .filter { it >= 10.0 }
+            if (prices.isNotEmpty() && prices.all { it < 400.0 }) {
                 return true
             }
         }
@@ -82,6 +91,7 @@ object SignalParser {
 
     private fun routeComexBlockToForex(
         block: String,
+        sourceCategory: String = "MCX",
         slRules: Map<String, DefaultSlCategoryRule>? = null,
         forexRrConfig: DefaultRulesEngine.ForexRrConfig? = null
     ): ParsedSignal {
@@ -93,6 +103,8 @@ object SignalParser {
                 Regex("\\b(?:BRENT|UKOIL|XBRUSD)\\b", RegexOption.IGNORE_CASE).containsMatchIn(block) -> "UKOIL"
                 Regex("\\bXAUUSD\\b", RegexOption.IGNORE_CASE).containsMatchIn(block) -> "XAUUSD"
                 Regex("\\bXAGUSD\\b", RegexOption.IGNORE_CASE).containsMatchIn(block) -> "XAGUSD"
+                Regex("\\bXCUUSD\\b", RegexOption.IGNORE_CASE).containsMatchIn(block) -> "XCUUSD"
+                Regex("\\bXNGUSD\\b", RegexOption.IGNORE_CASE).containsMatchIn(block) -> "XNGUSD"
                 else -> null
             }
 
@@ -112,14 +124,14 @@ object SignalParser {
             forexRrConfig = forexRrConfig
         )
         val finalSym = parsed.symbol ?: mappedForexSym
-        val note = "Auto-routed COMEX block to Forex USD"
+        val note = "COMEX USD signal (Twelve Data API routing)"
         val expl = if (note in parsed.explanation) {
             parsed.explanation
         } else {
             parsed.explanation.trimEnd('.') + " | $note."
         }
         return parsed.copy(
-            category = "FOREX",
+            category = sourceCategory.ifBlank { "MCX" },
             symbol = finalSym,
             explanation = expl
         )
@@ -838,10 +850,10 @@ object SignalParser {
             }
         }
 
-        // Pattern B: 'BUY NOW 3733', 'Sell 3742 - 3745', 'buy 3724/20', 'BUY 3724 OR 3720', 'SELL 3754 3756'
+        // Pattern B: 'BUY NOW 3733', 'Sell 3742 - 3745', 'SELL LEVEL : 3781 - 3785', 'buy 3724/20', 'BUY 3724 OR 3720'
         if (entryPrice == null) {
             val mDirNum = Regex(
-                "\\b(?:buy|sell|long|short)(?:[ \\t]+(?:now|limit|stop))?[ \\t]*[:\\-]?[ \\t]*\\$?([0-9,]+(?:\\.[0-9]+)?(?:[ \\t]*(?:-|/|to|or|[ \\t])[ \\t]*\\$?[0-9,]+(?:\\.[0-9]+)?)?)",
+                "\\b(?:buy|sell|long|short)(?:[ \\t]+(?:now|limit|stop|level|zone|range|price|area|above|below|near|around|at))?[ \\t]*[:\\-=@]?[ \\t]*\\$?([0-9,]+(?:\\.[0-9]+)?(?:[ \\t]*(?:-|/|to|or|[ \\t])[ \\t]*\\$?[0-9,]+(?:\\.[0-9]+)?)?)",
                 RegexOption.IGNORE_CASE
             ).find(working)
             if (mDirNum != null) {
@@ -1019,11 +1031,20 @@ object SignalParser {
         forexRrConfig: DefaultRulesEngine.ForexRrConfig? = null
     ): ParsedSignal {
         if (isComexOrInternationalUsdBlock(block)) {
-            return routeComexBlockToForex(block, slRules = slRules, forexRrConfig = forexRrConfig)
+            return routeComexBlockToForex(
+                block = block,
+                sourceCategory = category.ifBlank { "MCX" },
+                slRules = slRules,
+                forexRrConfig = forexRrConfig
+            )
         }
         val commPattern = ParserConstants.mcxCommodityPattern()
+        val idxPattern = ParserConstants.indianIndexPattern()
+        val combinedPattern = "$commPattern|$idxPattern"
         val mComm = Regex("\\b($commPattern)\\b", RegexOption.IGNORE_CASE).find(block)
+        val mIdx = if (mComm == null) Regex("\\b($idxPattern)\\b", RegexOption.IGNORE_CASE).find(block) else null
         val symbol = mComm?.let { ParserConstants.normalizeMcxAlias(it.groupValues[1]) }
+            ?: mIdx?.let { ParserConstants.normalizeIndianIndexAlias(it.groupValues[1]) }
 
         val direction: String? = when {
             Regex("\\b(?:SELL|SHORT)\\b", RegexOption.IGNORE_CASE).containsMatchIn(block) -> "SELL"
@@ -1062,7 +1083,7 @@ object SignalParser {
         }
         if (entryPrice == null) {
             val mHdr = Regex(
-                "\\b(?:buy|sell|long|short)\\s+(?:mcx\\s+)?(?:$commPattern)(?:\\s+(?:futures?|fut))?[ \\t]*[:\\-@]?[ \\t]*([^\\n]+)",
+                "\\b(?:buy|sell|long|short)\\s+(?:(?:mcx|nfo|nse|bse)\\s+)?(?:$combinedPattern)(?:\\s+(?:futures?|fut))?[ \\t]*[:\\-@]?[ \\t]*([^\\n]+)",
                 RegexOption.IGNORE_CASE
             ).find(entryWorking)
             if (mHdr != null) {
@@ -1207,8 +1228,9 @@ object SignalParser {
             return listOf(HybridOptionsParser.parseV34Hybrid(message, category = category, slRules = slRules))
         }
         val commPattern = ParserConstants.mcxCommodityPattern()
+        val idxPattern = ParserConstants.indianIndexPattern()
         val headerRe = Regex(
-            "^[ \\t]*(?:buy|sell|long|short)\\s+(?:(?:mcx|comex|nymex|spot)\\s+)?(?:$commPattern|XAUUSD|XAGUSD|USOIL|UKOIL|WTI|BRENT)\\b",
+            "^[ \\t]*(?:buy|sell|long|short)\\s+(?:(?:mcx|comex|nymex|spot|nfo|nse|bse)\\s+)?(?:$commPattern|$idxPattern|XAUUSD|XAGUSD|USOIL|UKOIL|WTI|BRENT)\\b",
             setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE)
         )
         val blocks = splitMultiTradeBlocks(raw, headerRe)

@@ -407,6 +407,20 @@ data class SourceNotificationRow(
     }
 }
 
+data class ContractExpiryOption(
+    val expiryDate: String,
+    val label: String,
+    val tradingSymbol: String,
+    val contractSymbol: String,
+    val provider: String,
+    val exchange: String,
+    val dteDays: Long? = null,
+    val isExpired: Boolean = false,
+    val isExpiredAtSignal: Boolean = false,
+    val isSelected: Boolean = false,
+    val lotSize: Double? = null
+)
+
 data class AppEvent(
     val type: String,
     val entityId: Long? = null,

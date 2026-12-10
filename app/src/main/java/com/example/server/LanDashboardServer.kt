@@ -6,11 +6,13 @@ import com.example.data.local.RawNotificationEntity
 import com.example.data.provider.ProviderError
 import com.example.data.repository.EnrichedSignal
 import com.example.data.repository.MultiStrikeComparisonSetup
+import com.example.data.repository.SignalChartData
 import com.example.data.repository.SignalEditPayload
 import com.example.data.repository.SignalRepository
 import com.example.domain.model.AppEvent
 import com.example.domain.model.ChannelGroupAnalyticsRow
 import com.example.domain.model.ChannelGroupSummary
+import com.example.domain.model.ContractExpiryOption
 import com.example.domain.model.DefaultSlCategoryRule
 import com.example.domain.model.SourceNotificationRow
 import com.example.domain.parser.DefaultRulesEngine
@@ -731,6 +733,66 @@ class LanDashboardServer(
             )
         }
 
+        fun signalChartToJson(chart: SignalChartData): JSONObject = JSONObject().apply {
+            put("signal_id", chart.signalId)
+            put("symbol", chart.symbol ?: JSONObject.NULL)
+            put("resolved_symbol", chart.resolvedSymbol)
+            put("trading_symbol", chart.tradingSymbol ?: JSONObject.NULL)
+            put("provider", chart.provider)
+            put("direction", chart.direction ?: JSONObject.NULL)
+            put("notification_time", chart.notificationTime)
+            put("reference_signal_time", chart.referenceSignalTime ?: JSONObject.NULL)
+            put("reference_entry_price", chart.referenceEntryPrice ?: JSONObject.NULL)
+            put("price_scale_factor", chart.priceScaleFactor ?: JSONObject.NULL)
+            put("raw_levels", chart.rawLevelsJson?.let { try { JSONObject(it) } catch (_: Exception) { null } } ?: JSONObject.NULL)
+            put("average_entry_price", chart.averageEntryPrice ?: JSONObject.NULL)
+            put("average_leg", chart.averageLeg?.let { JSONArray(JsonUtils.legsToJson(listOf(it))).optJSONObject(0) } ?: JSONObject.NULL)
+            put("entry_price", chart.entryPrice ?: JSONObject.NULL)
+            put("additional_entries", JSONArray(chart.additionalEntries))
+            put("entry_mode", chart.entryMode)
+            put("stop_loss", chart.stopLoss ?: JSONObject.NULL)
+            put("targets", JSONArray(chart.targets))
+            put("verification_status", chart.verificationStatus)
+            put("detail", chart.detail ?: "")
+            put("entry_hit_at", chart.entryHitAt ?: JSONObject.NULL)
+            put("target_hit_at", chart.targetHitAt ?: JSONObject.NULL)
+            put("stop_loss_hit_at", chart.stopLossHitAt ?: JSONObject.NULL)
+            put("expiry_date", chart.expiryDate ?: JSONObject.NULL)
+            put("resolved_expiry_date", chart.resolvedExpiryDate ?: JSONObject.NULL)
+            put("resolved_contract_symbol", chart.resolvedContractSymbol ?: JSONObject.NULL)
+            put("dte_days", chart.dteDays ?: JSONObject.NULL)
+            put("dte_label", chart.dteLabel ?: JSONObject.NULL)
+            put("is_expired_contract", chart.isExpiredContract)
+            put("expired_notice", chart.expiredNotice ?: JSONObject.NULL)
+            put("lot_size", chart.lotSize ?: JSONObject.NULL)
+            put("lot_size_source", chart.lotSizeSource ?: JSONObject.NULL)
+            put("events", JSONArray(JsonUtils.eventsToJson(chart.events)))
+            put("candles", JSONArray(chart.candles.map { c ->
+                JSONObject().apply {
+                    put("candle_timestamp", c.candleTimestamp)
+                    put("open", c.open)
+                    put("high", c.high)
+                    put("low", c.low)
+                    put("close", c.close)
+                    put("volume", c.volume)
+                }
+            }))
+        }
+
+        fun expiryOptionToJson(opt: ContractExpiryOption): JSONObject = JSONObject().apply {
+            put("expiry_date", opt.expiryDate)
+            put("label", opt.label)
+            put("trading_symbol", opt.tradingSymbol)
+            put("contract_symbol", opt.contractSymbol)
+            put("provider", opt.provider)
+            put("exchange", opt.exchange)
+            put("dte_days", opt.dteDays ?: JSONObject.NULL)
+            put("is_expired", opt.isExpired)
+            put("is_expired_at_signal", opt.isExpiredAtSignal)
+            put("is_selected", opt.isSelected)
+            put("lot_size", opt.lotSize ?: JSONObject.NULL)
+        }
+
         get("/signals/{id}/chart") {
             if (!call.requireAuth()) return@get
             val id = call.parameters["id"]?.toLongOrNull()
@@ -738,51 +800,56 @@ class LanDashboardServer(
             val refresh = call.request.queryParameters["refresh"]?.equals("true", ignoreCase = true) == true
             val chart = repository.getSignalChart(id, refresh = refresh)
                 ?: return@get call.respondJsonError(HttpStatusCode.NotFound, "Signal not found.")
+            call.respondJson(signalChartToJson(chart))
+        }
+
+        get("/signals/{id}/expiries") {
+            if (!call.requireAuth()) return@get
+            val id = call.parameters["id"]?.toLongOrNull()
+                ?: return@get call.respondJsonError(HttpStatusCode.BadRequest, "Invalid signal id.")
+            val record = repository.db.coreDao().getSignalJoinedById(id)
+                ?: return@get call.respondJsonError(HttpStatusCode.NotFound, "Signal not found.")
+            val eligible = repository.isIndianContractEligible(record)
+            val expiries = if (eligible) repository.getAvailableExpiriesForSignal(id) else emptyList()
             call.respondJson(
                 JSONObject().apply {
-                    put("signal_id", chart.signalId)
-                    put("symbol", chart.symbol ?: JSONObject.NULL)
-                    put("resolved_symbol", chart.resolvedSymbol)
-                    put("trading_symbol", chart.tradingSymbol ?: JSONObject.NULL)
-                    put("provider", chart.provider)
-                    put("direction", chart.direction ?: JSONObject.NULL)
-                    put("notification_time", chart.notificationTime)
-                    put("reference_signal_time", chart.referenceSignalTime ?: JSONObject.NULL)
-                    put("reference_entry_price", chart.referenceEntryPrice ?: JSONObject.NULL)
-                    put("price_scale_factor", chart.priceScaleFactor ?: JSONObject.NULL)
-                    put("raw_levels", chart.rawLevelsJson?.let { try { JSONObject(it) } catch (_: Exception) { null } } ?: JSONObject.NULL)
-                    put("average_entry_price", chart.averageEntryPrice ?: JSONObject.NULL)
-                    put("average_leg", chart.averageLeg?.let { JSONArray(JsonUtils.legsToJson(listOf(it))).optJSONObject(0) } ?: JSONObject.NULL)
-                    put("entry_price", chart.entryPrice ?: JSONObject.NULL)
-                    put("additional_entries", JSONArray(chart.additionalEntries))
-                    put("entry_mode", chart.entryMode)
-                    put("stop_loss", chart.stopLoss ?: JSONObject.NULL)
-                    put("targets", JSONArray(chart.targets))
-                    put("verification_status", chart.verificationStatus)
-                    put("detail", chart.detail ?: "")
-                    put("entry_hit_at", chart.entryHitAt ?: JSONObject.NULL)
-                    put("target_hit_at", chart.targetHitAt ?: JSONObject.NULL)
-                    put("stop_loss_hit_at", chart.stopLossHitAt ?: JSONObject.NULL)
-                    put("expiry_date", chart.expiryDate ?: JSONObject.NULL)
-                    put("resolved_expiry_date", chart.resolvedExpiryDate ?: JSONObject.NULL)
-                    put("resolved_contract_symbol", chart.resolvedContractSymbol ?: JSONObject.NULL)
-                    put("dte_days", chart.dteDays ?: JSONObject.NULL)
-                    put("dte_label", chart.dteLabel ?: JSONObject.NULL)
-                    put("is_expired_contract", chart.isExpiredContract)
-                    put("expired_notice", chart.expiredNotice ?: JSONObject.NULL)
-                    put("lot_size", chart.lotSize ?: JSONObject.NULL)
-                    put("lot_size_source", chart.lotSizeSource ?: JSONObject.NULL)
-                    put("events", JSONArray(JsonUtils.eventsToJson(chart.events)))
-                    put("candles", JSONArray(chart.candles.map { c ->
-                        JSONObject().apply {
-                            put("candle_timestamp", c.candleTimestamp)
-                            put("open", c.open)
-                            put("high", c.high)
-                            put("low", c.low)
-                            put("close", c.close)
-                            put("volume", c.volume)
-                        }
-                    }))
+                    put("signal_id", id)
+                    put("eligible", eligible)
+                    put("current_expiry", record.resolvedExpiryDate ?: record.expiryDate ?: JSONObject.NULL)
+                    put("current_contract", record.resolvedContractSymbol ?: JSONObject.NULL)
+                    put("current_provider", record.resolvedProvider ?: JSONObject.NULL)
+                    put("expiries", JSONArray(expiries.map { expiryOptionToJson(it) }))
+                }
+            )
+        }
+
+        post("/signals/{id}/expiry") {
+            if (!call.requireAuth()) return@post
+            val id = call.parameters["id"]?.toLongOrNull()
+                ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid signal id.")
+            val body = call.readJsonBody() ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid JSON body.")
+            val expiryDate = body.optString("expiry_date", "").trim()
+            if (expiryDate.isBlank()) {
+                return@post call.respondJsonError(HttpStatusCode.BadRequest, "expiry_date is required.")
+            }
+            val contractSymbol = body.optNullableString("contract_symbol")
+            val provider = body.optNullableString("provider")
+            val reverify = body.optBoolean("reverify", true)
+            val chart = repository.selectContractExpiryForSignal(
+                signalId = id,
+                expiryIso = expiryDate,
+                contractSymbol = contractSymbol,
+                provider = provider,
+                reverify = reverify
+            ) ?: return@post call.respondJsonError(HttpStatusCode.NotFound, "Signal not found or invalid expiry.")
+            val updated = repository.getSignalEnriched(id)
+            val expiries = repository.getAvailableExpiriesForSignal(id)
+            call.respondJson(
+                JSONObject().apply {
+                    put("ok", true)
+                    put("signal", updated?.let { enrichedSignalToJson(it) } ?: JSONObject.NULL)
+                    put("chart", signalChartToJson(chart))
+                    put("expiries", JSONArray(expiries.map { expiryOptionToJson(it) }))
                 }
             )
         }

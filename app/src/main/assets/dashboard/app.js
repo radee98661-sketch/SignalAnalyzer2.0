@@ -1270,6 +1270,67 @@ function renderCandlestickChart(container, chartData, hoverOut, signalObj = null
   return ctrl;
 }
 
+const signalExpiriesCache = new Map();
+const TWELVE_DATA_COMEX_SYMBOLS = new Set([
+  'XAUUSD', 'XAGUSD', 'XCUUSD', 'XNGUSD', 'EURUSD', 'GBPUSD', 'USDJPY',
+  'AUDUSD', 'USDCAD', 'USDCHF', 'NZDUSD',
+  'USOIL', 'WTI', 'WTIUSD', 'XTIUSD', 'UKOIL', 'BRENT', 'XBRUSD',
+  'NAS100', 'US100', 'USTEC', 'NASDAQ100', 'NDX',
+  'US30', 'DJ30', 'DOW30', 'DJI', 'SPX500', 'US500', 'GER40', 'UK100'
+]);
+
+function isIndianContractSignal(r) {
+  if (!r || !r.symbol) return false;
+  const cleanSym = String(r.symbol).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (TWELVE_DATA_COMEX_SYMBOLS.has(cleanSym)) return false;
+  const cat = String(r.category || '').trim().toLowerCase().replace(/_/g, ' ');
+  if (['crypto', 'cryptocurrency', 'forex', 'fx'].includes(cat)) return false;
+  return true;
+}
+
+function renderSignalExpiryPicker(signalId, payload) {
+  const row = document.querySelector(`#expiry-picker-${signalId}`);
+  const sel = document.querySelector(`#expiry-select-${signalId}`);
+  const statusEl = document.querySelector(`#expiry-status-${signalId}`);
+  if (!row || !sel) return;
+  if (!payload || !payload.eligible) {
+    row.style.display = 'none';
+    return;
+  }
+  row.style.display = 'flex';
+  const expiries = Array.isArray(payload.expiries) ? payload.expiries : [];
+  if (!expiries.length) {
+    sel.innerHTML = '<option value="">No contracts in master (refresh Instrument Master)</option>';
+    sel.disabled = true;
+    if (statusEl) statusEl.textContent = '';
+    return;
+  }
+  sel.innerHTML = expiries.map(opt => {
+    const val = `${opt.expiry_date}|${opt.contract_symbol || ''}|${opt.provider || ''}`;
+    const provTag = opt.provider === 'fyers' ? 'FYERS' : 'ANGEL';
+    const warnTag = opt.is_expired_at_signal ? ' [Before Signal]' : '';
+    const text = `${opt.label} • ${opt.trading_symbol || opt.contract_symbol} (${provTag})${warnTag}`;
+    return `<option value="${esc(val)}" ${opt.is_selected ? 'selected' : ''}>${esc(text)}</option>`;
+  }).join('');
+  sel.disabled = false;
+  if (statusEl) statusEl.textContent = `${expiries.length} expiry${expiries.length > 1 ? ' options' : ''}`;
+}
+
+async function loadSignalExpiries(signalId, force = false) {
+  const row = document.querySelector(`#expiry-picker-${signalId}`);
+  if (!row) return;
+  if (!force && signalExpiriesCache.has(signalId)) {
+    renderSignalExpiryPicker(signalId, signalExpiriesCache.get(signalId));
+  }
+  try {
+    const data = await api(`/api/v1/signals/${signalId}/expiries`);
+    signalExpiriesCache.set(signalId, data);
+    renderSignalExpiryPicker(signalId, data);
+  } catch (_) {
+    // Non-fatal: keep existing state
+  }
+}
+
 async function loadCardChart(signalId, forceRefreshOrOpts = false) {
   const opts = typeof forceRefreshOrOpts === 'boolean'
     ? { forceRefresh: forceRefreshOrOpts, silent: false, preserveViewport: true }
@@ -1281,6 +1342,9 @@ async function loadCardChart(signalId, forceRefreshOrOpts = false) {
 
   const ctrl = getOrCreateChartInstance(signalId, wrap, info);
   const sigObj = lastSignalsData.find(x => x.id === signalId) || null;
+  if (isIndianContractSignal(sigObj)) {
+    loadSignalExpiries(signalId, opts.forceRefresh);
+  }
 
   // Immediately render cached chart on first mount so expanding feels instant
   if (!ctrl.mounted && chartCache.has(signalId)) {
@@ -1493,6 +1557,13 @@ function createSignalCardElement(r) {
               <button type="button" class="chart-refresh-btn btn-danger" data-delete-id="${r.id}">Delete</button>
             </div>
           </div>
+          <div id="expiry-picker-${r.id}" class="expiry-picker-row" style="display:${isIndianContractSignal(r) ? 'flex' : 'none'}">
+            <label class="expiry-picker-label" for="expiry-select-${r.id}">Contract Expiry</label>
+            <select id="expiry-select-${r.id}" class="expiry-select" data-expiry-select="${r.id}" disabled>
+              <option value="">Loading expiries...</option>
+            </select>
+            <span id="expiry-status-${r.id}" class="expiry-picker-status"></span>
+          </div>
           <div id="chart-hover-${r.id}" class="muted" style="font-size:11px;margin-bottom:6px">Expand to load 1m OHLC chart...</div>
           <div id="chart-wrap-${r.id}" class="chart-box"></div>
         </div>
@@ -1557,6 +1628,54 @@ function bindSignalCardEvents(card, id) {
     };
   }
 
+  const expirySel = card.querySelector(`[data-expiry-select="${id}"]`);
+  if (expirySel) {
+    expirySel.onclick = e => e.stopPropagation();
+    expirySel.onchange = async e => {
+      e.stopPropagation();
+      const rawVal = String(expirySel.value || '');
+      if (!rawVal) return;
+      const [expiryDate, contractSymbol, provider] = rawVal.split('|');
+      const statusEl = card.querySelector(`#expiry-status-${id}`);
+      expirySel.disabled = true;
+      if (statusEl) statusEl.textContent = 'Switching & verifying...';
+      try {
+        const res = await api(`/api/v1/signals/${id}/expiry`, {
+          method: 'POST',
+          body: JSON.stringify({
+            expiry_date: expiryDate,
+            contract_symbol: contractSymbol || null,
+            provider: provider || null,
+            reverify: true
+          })
+        });
+        if (res?.chart) {
+          chartCache.set(id, res.chart);
+          const wrap = card.querySelector(`#chart-wrap-${id}`);
+          const info = card.querySelector(`#chart-hover-${id}`);
+          if (wrap) {
+            const ctrl = getOrCreateChartInstance(id, wrap, info);
+            ctrl.updateData(res.chart, res.signal || lastSignalsData.find(x => x.id === id) || null, { preserveViewport: false });
+          }
+        }
+        if (Array.isArray(res?.expiries)) {
+          const payload = { eligible: true, expiries: res.expiries };
+          signalExpiriesCache.set(id, payload);
+          renderSignalExpiryPicker(id, payload);
+        }
+        if (res?.signal) {
+          const idx = lastSignalsData.findIndex(x => x.id === id);
+          if (idx >= 0) lastSignalsData[idx] = res.signal;
+          patchSignalCardInPlace(card, res.signal);
+        }
+        await loadSignals({ skipChartRefresh: true });
+      } catch (err) {
+        if (statusEl) statusEl.textContent = err?.message || 'Switch failed';
+        expirySel.disabled = false;
+      }
+    };
+  }
+
   const delBtn = card.querySelector('[data-delete-id]');
   if (delBtn) {
     delBtn.onclick = e => {
@@ -1568,6 +1687,7 @@ function bindSignalCardEvents(card, id) {
         expandedSignals.delete(id);
         destroyChartInstance(id);
         chartCache.delete(id);
+        signalExpiriesCache.delete(id);
         await loadSignals();
       });
     };

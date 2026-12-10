@@ -317,15 +317,20 @@ class VerificationService(
     internal fun effectiveExpiryConstraint(item: SignalJoinedRow): Pair<LocalDate?, java.time.YearMonth?> {
         val refDate = TimeUtils.notificationInstant(item.notificationTime, item.receivedAt)
             .atOffset(istZone).toLocalDate()
+        val parsedHint = item.expiryDate?.takeIf { it.isNotBlank() }?.let {
+            OptionsContractHelper.parseExpiryHint(it, refDate)
+        }
         val parsedResolved = item.resolvedExpiryDate?.takeIf { it.isNotBlank() }?.let {
             OptionsContractHelper.parseExpiryHint(it, refDate)
         }
         if (parsedResolved != null) {
-            return if (parsedResolved.isMonthOnly) (null to parsedResolved.yearMonth) else (parsedResolved.date to null)
+            val explicitlyRequested = parsedHint != null && !parsedHint.isMonthOnly && parsedHint.date == parsedResolved.date
+            val isPoisonedBeforeSignal = !parsedResolved.isMonthOnly && parsedResolved.date.isBefore(refDate) && !explicitlyRequested
+            if (!isPoisonedBeforeSignal) {
+                return if (parsedResolved.isMonthOnly) (null to parsedResolved.yearMonth) else (parsedResolved.date to null)
+            }
         }
-        val parsedHint = item.expiryDate?.takeIf { it.isNotBlank() }?.let {
-            OptionsContractHelper.parseExpiryHint(it, refDate)
-        } ?: return (null to null)
+        if (parsedHint == null) return (null to null)
         return if (parsedHint.isMonthOnly) (null to parsedHint.yearMonth) else (parsedHint.date to null)
     }
 
@@ -419,9 +424,22 @@ class VerificationService(
 
         val persistedContract = (item.resolvedContractSymbol ?: "").trim()
         val persistedProv = (item.resolvedProvider ?: "").trim().lowercase(Locale.US)
+        val signalDateIst = TimeUtils.notificationInstant(item.notificationTime, item.receivedAt)
+            .atOffset(istZone).toLocalDate()
+        val explicitSignalExp = item.expiryDate?.takeIf { it.isNotBlank() }?.let {
+            OptionsContractHelper.parseExpiryHint(it, signalDateIst)
+        }
+        val rawPersistedExp = item.resolvedExpiryDate?.takeIf { it.isNotBlank() }?.let {
+            OptionsContractHelper.parseExpiryHint(it, signalDateIst)
+        }
         val lockedExp = effectiveLockedExpiry(item)
         val todayIst = LocalDate.now(istZone)
-        if (persistedContract.isNotBlank() &&
+        val persistedExpiredBeforeSignal = rawPersistedExp != null &&
+            !rawPersistedExp.isMonthOnly &&
+            rawPersistedExp.date.isBefore(signalDateIst) &&
+            (explicitSignalExp == null || explicitSignalExp.isMonthOnly || explicitSignalExp.date != rawPersistedExp.date)
+        if (!persistedExpiredBeforeSignal &&
+            persistedContract.isNotBlank() &&
             !persistedContract.startsWith(FYERS_UNRESOLVED_PREFIX) &&
             ":" in persistedContract &&
             persistedProv in setOf("angel_one", "fyers")
@@ -476,7 +494,7 @@ class VerificationService(
         return "angel_one" to symbol
     }
 
-    private fun parseMasterExpiry(exp: String?): LocalDate? {
+    internal fun parseMasterExpiry(exp: String?): LocalDate? {
         if (exp.isNullOrBlank()) return null
         val hint = OptionsContractHelper.parseExpiryHint(exp)
         if (hint != null && !hint.isMonthOnly) return hint.date
@@ -737,7 +755,8 @@ class VerificationService(
             if (strictActive.isNotEmpty()) strictActive.minBy { it.expDate } else strict.maxBy { it.expDate }
         } else {
             val active = scored.filter { it.isActive }
-            if (active.isNotEmpty()) active.minBy { it.expDate } else scored.maxBy { it.expDate }
+            if (active.isEmpty()) return null
+            active.minBy { it.expDate }
         }
 
         val rawJson = JSONObject().apply {
@@ -821,16 +840,18 @@ class VerificationService(
         return "No matching exact $target contract found in Angel One ${exchanges.first()}."
     }
 
-    private fun segmentAndTypesFor(category: String, symbol: String, isOption: Boolean): Pair<List<String>, List<String>> {
+    internal fun segmentAndTypesFor(category: String, symbol: String, isOption: Boolean): Pair<List<String>, List<String>> {
         val normSym = FyersSymbolMapper.normalizeUnderlying(symbol)
         val cat = category.trim().lowercase(Locale.US).replace('_', ' ')
         return when {
-            normSym in MCX_SYMBOLS || cat == "mcx" ->
+            normSym in MCX_SYMBOLS ->
                 listOf("MCX") to listOf(if (isOption) "OPTFUT" else "FUTCOM")
             normSym in INDEX_BFO ->
                 listOf("BFO") to listOf(if (isOption) "OPTIDX" else "FUTIDX")
             normSym in INDEX_NFO ->
                 listOf("NFO") to listOf(if (isOption) "OPTIDX" else "FUTIDX")
+            cat == "mcx" ->
+                listOf("MCX") to listOf(if (isOption) "OPTFUT" else "FUTCOM")
             else ->
                 listOf("NFO") to listOf(if (isOption) "OPTSTK" else "FUTSTK")
         }
@@ -851,37 +872,12 @@ class VerificationService(
         val refDate = TimeUtils.notificationInstant(item.notificationTime, item.receivedAt)
             .atOffset(istZone).toLocalDate()
 
-        var targetSymbols = extractSymbolCandidates(symbol, exchanges, instTypes)
-        var candidates = emptyList<InstrumentEntity>()
-        for (ts in targetSymbols) {
-            candidates = queryAngelCandidates(ts, exchanges, instTypes, isOption, strike, optType)
-            if (candidates.isNotEmpty()) break
-        }
-
-        if (candidates.isEmpty() && allowNetworkResolution) {
-            try {
-                val live = liveSearchAngelContract(item, exchanges, instTypes, targetSymbols.first(), isOption, strike, optType, refDate)
-                if (live != null) return live
-            } catch (_: Exception) {
-            }
-        }
-
-        if (candidates.isEmpty() && allowNetworkResolution && maybeRefreshAngelMaster()) {
-            targetSymbols = extractSymbolCandidates(symbol, exchanges, instTypes)
-            for (ts in targetSymbols) {
-                candidates = queryAngelCandidates(ts, exchanges, instTypes, isOption, strike, optType)
-                if (candidates.isNotEmpty()) break
-            }
-        }
-
-        if (candidates.isEmpty()) return null
-
         val hintExpiry = Regex("[^A-Z0-9]").replace((item.expiryDate ?: "").uppercase(Locale.US), "")
         val (lockedExp, targetMonth) = effectiveExpiryConstraint(item)
         val hasStrictExpiry = lockedExp != null || targetMonth != null || hintExpiry.any { it.isDigit() }
         data class ScoredRow(val hintMatch: Boolean, val isActive: Boolean, val expDate: LocalDate, val row: InstrumentEntity)
 
-        val scored = candidates.mapNotNull { r ->
+        fun scoreCandidates(rows: List<InstrumentEntity>): List<ScoredRow> = rows.mapNotNull { r ->
             val expStr = (r.expiry ?: "").trim().uppercase(Locale.US)
             val expClean = Regex("[^A-Z0-9]").replace(expStr, "")
             val expDate = parseMasterExpiry(expStr) ?: return@mapNotNull null
@@ -892,6 +888,37 @@ class VerificationService(
             }
             ScoredRow(hintMatch, !expDate.isBefore(refDate), expDate, r)
         }
+
+        var targetSymbols = extractSymbolCandidates(symbol, exchanges, instTypes)
+        var candidates = emptyList<InstrumentEntity>()
+        for (ts in targetSymbols) {
+            candidates = queryAngelCandidates(ts, exchanges, instTypes, isOption, strike, optType)
+            if (candidates.isNotEmpty()) break
+        }
+        var scored = scoreCandidates(candidates)
+        val needsFreshCandidates = candidates.isEmpty() ||
+            (hasStrictExpiry && scored.none { it.hintMatch }) ||
+            (!hasStrictExpiry && scored.isNotEmpty() && scored.none { it.isActive })
+
+        if (needsFreshCandidates && allowNetworkResolution) {
+            try {
+                val live = liveSearchAngelContract(item, exchanges, instTypes, targetSymbols.first(), isOption, strike, optType, refDate)
+                if (live != null) return live
+            } catch (_: Exception) {
+            }
+        }
+
+        if (needsFreshCandidates && allowNetworkResolution && maybeRefreshAngelMaster()) {
+            targetSymbols = extractSymbolCandidates(symbol, exchanges, instTypes)
+            for (ts in targetSymbols) {
+                candidates = queryAngelCandidates(ts, exchanges, instTypes, isOption, strike, optType)
+                if (candidates.isNotEmpty()) break
+            }
+            scored = scoreCandidates(candidates)
+        }
+
+        if (candidates.isEmpty()) return null
+
         if (scored.isEmpty()) {
             if (hasStrictExpiry) return null
             val pick = candidates.first()
@@ -904,7 +931,8 @@ class VerificationService(
             if (strictActive.isNotEmpty()) strictActive.minBy { it.expDate }.row else strict.maxBy { it.expDate }.row
         } else {
             val active = scored.filter { it.isActive }
-            if (active.isNotEmpty()) active.minBy { it.expDate }.row else scored.maxBy { it.expDate }.row
+            if (active.isEmpty()) return null
+            active.minBy { it.expDate }.row
         }
         return "${best.exchangeSegment}:${best.instrumentToken}"
     }
@@ -2126,6 +2154,62 @@ class VerificationService(
         return repairedSignals + recalcTrades
     }
 
+    /**
+     * One-time idempotent startup repair (v3):
+     * 1. Restores any MCX channel signals whose signal_category was previously overridden to Forex
+     *    so COMEX signals remain visible inside their MCX channel & category while still routing API fetches to Twelve Data.
+     * 2. Clears any poisoned resolved contract where resolvedExpiryDate < signalDate (unless explicitly specified in expiryDate),
+     *    e.g. GOLD04DEC26FUT (2026-12-04) incorrectly locked onto a 2026-12-09 signal.
+     */
+    suspend fun repairComexCategoryAndExpiredContractsV3(): Int {
+        val core = db.coreDao()
+        if (core.getSetting("repair_comex_cat_and_expired_contracts_v3") == "done") return 0
+
+        val now = TimeUtils.utcNowIso()
+        val restoredCats = core.clearMcxSignalCategoryOverrides(now)
+
+        val rows = core.getSignalsForContractRepair()
+        var clearedContracts = 0
+        for (row in rows) {
+            val resolvedExpStr = row.resolvedExpiryDate?.takeIf { it.isNotBlank() } ?: continue
+            val sigDateIst = TimeUtils.notificationInstant(row.notificationTime, row.receivedAt)
+                .atOffset(istZone).toLocalDate()
+            val resolvedHint = OptionsContractHelper.parseExpiryHint(resolvedExpStr, sigDateIst) ?: continue
+            if (resolvedHint.isMonthOnly || !resolvedHint.date.isBefore(sigDateIst)) continue
+            val explicitHint = row.expiryDate?.takeIf { it.isNotBlank() }?.let {
+                OptionsContractHelper.parseExpiryHint(it, sigDateIst)
+            }
+            val explicitlyRequested = explicitHint != null && !explicitHint.isMonthOnly && explicitHint.date == resolvedHint.date
+            if (!explicitlyRequested) {
+                core.updateSignalResolvedContract(
+                    id = row.id,
+                    resolvedUnderlying = row.resolvedUnderlying,
+                    resolvedExpiryDate = null,
+                    resolvedContractSymbol = null,
+                    resolvedProvider = null,
+                    resolvedLotSize = row.resolvedLotSize,
+                    resolvedLotSource = row.resolvedLotSource,
+                    updatedAt = now
+                )
+                clearedContracts++
+            }
+        }
+
+        core.upsertSetting(ApplicationSettingEntity("repair_comex_cat_and_expired_contracts_v3", "done", now))
+        if (restoredCats > 0 || clearedContracts > 0) {
+            core.insertSystemLog(
+                SystemLogEntity(
+                    createdAt = now,
+                    severity = "INFO",
+                    source = "verification",
+                    message = "Startup repair v3: restored $restoredCats MCX COMEX categories and cleared $clearedContracts expired-before-signal contracts"
+                )
+            )
+            eventBus.emit(AppEvent("signal.changed", null, "contract_repair_v3", "cats=$restoredCats,contracts=$clearedContracts", now))
+        }
+        return restoredCats + clearedContracts
+    }
+
     private suspend fun persistResolvedSignalContract(
         record: SignalJoinedRow,
         provider: String,
@@ -3342,6 +3426,7 @@ class VerificationService(
     suspend fun reconcileOnStartup() {
         runCatching { repairPoisonedExpiryAndMcxLotRows() }
         runCatching { repairLotPriorityAndDefaultRulesV2() }
+        runCatching { repairComexCategoryAndExpiredContractsV3() }
         val verDao = db.verificationDao()
         val now = Instant.now()
         val nowIso = now.toString()
@@ -4344,7 +4429,7 @@ class VerificationService(
         val INDEX_NFO = setOf("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "NIFTYIT")
         val MCX_SYMBOLS = FyersSymbolMapper.MCX_SYMBOLS
         val FOREX_ROUTED_SYMBOLS = setOf(
-            "XAUUSD", "XAGUSD", "EURUSD", "GBPUSD", "USDJPY",
+            "XAUUSD", "XAGUSD", "XCUUSD", "XNGUSD", "EURUSD", "GBPUSD", "USDJPY",
             "AUDUSD", "USDCAD", "USDCHF", "NZDUSD",
             "USOIL", "WTI", "WTIUSD", "XTIUSD", "UKOIL", "BRENT", "XBRUSD",
             "NAS100", "US100", "USTEC", "NASDAQ100", "NDX",

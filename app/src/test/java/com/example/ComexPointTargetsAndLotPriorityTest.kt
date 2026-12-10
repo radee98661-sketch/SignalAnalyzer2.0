@@ -130,7 +130,7 @@ class ComexPointTargetsAndLotPriorityTest {
     }
 
     @Test
-    fun `mixed MCX and COMEX USD message auto-routes COMEX block to Forex USD while keeping INR blocks in MCX`() = runBlocking {
+    fun `mixed MCX and COMEX USD message stays in MCX category while routing COMEX API calls to Twelve Data`() = runBlocking {
         val mixedMessage = """
             Intraday
 
@@ -147,13 +147,13 @@ class ComexPointTargetsAndLotPriorityTest {
             Stoploss: 321
         """.trimIndent()
 
-        // 1. Parser extracts all 3 blocks cleanly
+        // 1. Parser extracts all 3 blocks cleanly, keeping COMEX in MCX category with USOIL symbol
         val parsed = SignalParser.parseSignals(mixedMessage, category = "MCX")
         assertEquals(3, parsed.size)
 
         val comex = parsed[0]
         assertEquals("parsed", comex.status)
-        assertEquals("FOREX", comex.category)
+        assertEquals("MCX", comex.category)
         assertEquals("USOIL", comex.symbol)
         assertEquals("BUY", comex.direction)
         assertEquals(81.7, comex.entryPrice!!, 1e-6)
@@ -177,24 +177,35 @@ class ComexPointTargetsAndLotPriorityTest {
         assertEquals(321.0, mcxNg.stopLoss!!, 1e-6)
         assertEquals(listOf(345.0, 348.0, 352.0, 356.0), mcxNg.targets)
 
-        // Gold COMEX and Silver COMEX map to XAUUSD and XAGUSD in FOREX
+        // Gold COMEX (including boxed header format) & Silver COMEX stay in MCX category with Twelve Data symbols
         val goldComex = SignalParser.parseSignal(
-            "Buy Gold COMEX: ${'$'}2650 - ${'$'}2645\nTarget: ${'$'}2670 - ${'$'}2690\nStoploss: ${'$'}2630",
+            "■ GOLD COMEX ■ SELL LEVEL : 3781 - 3785\nTarget: 3760 - 3740\nSL: 3800",
             category = "MCX"
         )
-        assertEquals("FOREX", goldComex.category)
+        assertEquals("parsed", goldComex.status)
+        assertEquals("MCX", goldComex.category)
         assertEquals("XAUUSD", goldComex.symbol)
-        assertEquals(2650.0, goldComex.entryPrice!!, 1e-6)
+        assertEquals("SELL", goldComex.direction)
+        assertEquals(3781.0, goldComex.entryPrice!!, 1e-6)
+        assertEquals(listOf(3785.0), goldComex.additionalEntries)
 
         val silverComex = SignalParser.parseSignal(
             "Sell Silver COMEX: ${'$'}31.50\nTarget: ${'$'}30.80 - ${'$'}30.20\nStoploss: ${'$'}32.10",
             category = "MCX"
         )
-        assertEquals("FOREX", silverComex.category)
+        assertEquals("MCX", silverComex.category)
         assertEquals("XAGUSD", silverComex.symbol)
         assertEquals(31.5, silverComex.entryPrice!!, 1e-6)
 
-        // 2. End-to-end ingestion routes USOIL into Forex category and CRUDEOIL/NATURALGAS into MCX category
+        // Indian INR advisory mentioning WTI at INR price scale (7597) stays MCX CRUDEOIL (NOT USOIL!)
+        val wtiInrAdvisory = SignalParser.parseSignal(
+            "WTI CRUDE-OIL ADVISORY\nSELL CRUDEOIL 7597\nTARGET 7520 7450\nSL 7680",
+            category = "MCX"
+        )
+        assertEquals("MCX", wtiInrAdvisory.category)
+        assertEquals("CRUDEOIL", wtiInrAdvisory.symbol)
+
+        // 2. End-to-end ingestion keeps all 3 signals inside MCX category, while routing USOIL API to Twelve Data
         val nowIso = Instant.now().truncatedTo(ChronoUnit.MINUTES).toString()
         ingestion.ingest(
             SourceNotificationRow(
@@ -208,20 +219,23 @@ class ComexPointTargetsAndLotPriorityTest {
         )
 
         val forexSignals = repo.getSignals(category = "Forex")
-        assertEquals(1, forexSignals.size)
-        assertEquals("USOIL", forexSignals.first().row.symbol)
-        assertEquals("Forex", forexSignals.first().row.category)
-        assertEquals("USD", forexSignals.first().pnlCurrency)
+        assertEquals(0, forexSignals.size)
+
+        val mcxSignals = repo.getSignals(category = "MCX")
+        assertEquals(3, mcxSignals.size)
+        assertEquals(setOf("USOIL", "CRUDEOIL", "NATURALGAS"), mcxSignals.map { it.row.symbol }.toSet())
+
+        val usoilSig = mcxSignals.first { it.row.symbol == "USOIL" }
+        assertEquals("MCX", usoilSig.row.category)
+        assertEquals("USD", usoilSig.pnlCurrency)
         val (fxProv, fxRes) = verificationService.resolveSignalProvider(
-            db.coreDao().getSignalJoinedById(forexSignals.first().row.id)!!,
+            db.coreDao().getSignalJoinedById(usoilSig.row.id)!!,
             allowNetworkResolution = false
         )
         assertEquals("twelve_data", fxProv)
         assertEquals("USOIL", fxRes)
-
-        val mcxSignals = repo.getSignals(category = "MCX")
-        assertEquals(2, mcxSignals.size)
-        assertEquals(setOf("CRUDEOIL", "NATURALGAS"), mcxSignals.map { it.row.symbol }.toSet())
+        // COMEX signal is NOT eligible for Indian contract expiry dropdown
+        assertFalse(repo.isIndianContractEligible(db.coreDao().getSignalJoinedById(usoilSig.row.id)!!))
     }
 
     @Test
@@ -619,5 +633,271 @@ class ComexPointTargetsAndLotPriorityTest {
 
         // Second run is a clean idempotent no-op
         assertEquals(0, verificationService.repairLotPriorityAndDefaultRulesV2())
+    }
+
+    @Test
+    fun `BANKNIFTY and NIFTY futures inside MCX channel parse without FUT and route to NFO and FYERS NSE`() = runBlocking {
+        val bankNiftyMsg = """
+            SELL BANKNIFTY 64900 65200
+
+            TARGET 700 1300 2000 POINT
+
+            STOPLOSS 65850
+        """.trimIndent()
+        val niftyMsg = """
+            SELL NIFTY 26070 26150
+
+            TARGET 300 600 850 POINT
+
+            STOPLOSS 26455
+        """.trimIndent()
+
+        // 1. Parser accepts both inside MCX category with Entry-1 point target subtraction
+        val parsedBn = SignalParser.parseSignal(bankNiftyMsg, category = "MCX")
+        assertEquals("parsed", parsedBn.status)
+        assertEquals("BANKNIFTY", parsedBn.symbol)
+        assertEquals("SELL", parsedBn.direction)
+        assertEquals(64900.0, parsedBn.entryPrice!!, 1e-6)
+        assertEquals(listOf(65200.0), parsedBn.additionalEntries)
+        assertEquals(65850.0, parsedBn.stopLoss!!, 1e-6)
+        assertEquals(listOf(64200.0, 63600.0, 62900.0), parsedBn.targets)
+
+        val parsedNifty = SignalParser.parseSignal(niftyMsg, category = "MCX")
+        assertEquals("parsed", parsedNifty.status)
+        assertEquals("NIFTY", parsedNifty.symbol)
+        assertEquals("SELL", parsedNifty.direction)
+        assertEquals(26070.0, parsedNifty.entryPrice!!, 1e-6)
+        assertEquals(listOf(26150.0), parsedNifty.additionalEntries)
+        assertEquals(26455.0, parsedNifty.stopLoss!!, 1e-6)
+        assertEquals(listOf(25770.0, 25470.0, 25220.0), parsedNifty.targets)
+
+        // 2. Seed Angel One NFO FUTIDX master rows and verify provider resolution routes to NFO (NOT MCX!)
+        angelMasterJson = JSONArray().apply {
+            put(
+                JSONObject()
+                    .put("token", "77001")
+                    .put("symbol", "BANKNIFTY31DEC26FUT")
+                    .put("name", "BANKNIFTY")
+                    .put("exch_seg", "NFO")
+                    .put("instrumenttype", "FUTIDX")
+                    .put("expiry", "31DEC2026")
+                    .put("strike", "0")
+                    .put("lotsize", "30")
+                    .put("tick_size", "0.05")
+            )
+            put(
+                JSONObject()
+                    .put("token", "77002")
+                    .put("symbol", "NIFTY31DEC26FUT")
+                    .put("name", "NIFTY")
+                    .put("exch_seg", "NFO")
+                    .put("instrumenttype", "FUTIDX")
+                    .put("expiry", "31DEC2026")
+                    .put("strike", "0")
+                    .put("lotsize", "65")
+                    .put("tick_size", "0.05")
+            )
+        }
+        repo.refreshAngelInstrumentMaster()
+
+        val sigTime = "2026-12-09T04:00:00Z"
+        ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = sigTime,
+                notificationTime = sigTime,
+                channel = "Nifty, mcx",
+                category = "MCX",
+                message = bankNiftyMsg,
+                notificationId = "bn-in-mcx-1"
+            )
+        )
+        ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = sigTime,
+                notificationTime = sigTime,
+                channel = "Nifty, mcx",
+                category = "MCX",
+                message = niftyMsg,
+                notificationId = "nifty-in-mcx-1"
+            )
+        )
+
+        val mcxRows = repo.getSignals(category = "MCX")
+        val bnRow = db.coreDao().getSignalJoinedById(mcxRows.first { it.row.symbol == "BANKNIFTY" }.row.id)!!
+        val niftyRow = db.coreDao().getSignalJoinedById(mcxRows.first { it.row.symbol == "NIFTY" }.row.id)!!
+
+        val (bnProv, bnRes) = verificationService.resolveSignalProvider(bnRow, allowNetworkResolution = false)
+        assertEquals("angel_one", bnProv)
+        assertEquals("NFO:77001", bnRes)
+
+        val (nProv, nRes) = verificationService.resolveSignalProvider(niftyRow, allowNetworkResolution = false)
+        assertEquals("angel_one", nProv)
+        assertEquals("NFO:77002", nRes)
+
+        // FYERS symbol mapper also routes BANKNIFTY/NIFTY in MCX channel to NSE futures
+        val fyersBn = com.example.data.provider.FyersSymbolMapper.resolveFromSignal(
+            bnRow,
+            db.marketDao().findFutureInstruments(listOf("NFO"), listOf("FUTIDX"), "%BANKN%")
+        )
+        assertTrue(fyersBn is com.example.data.provider.FyersResolutionResult.Resolved)
+        assertTrue((fyersBn as com.example.data.provider.FyersResolutionResult.Resolved).fyersSymbol.startsWith("NSE:BANKNIFTY"))
+        assertTrue(fyersBn.fyersSymbol.endsWith("FUT"))
+    }
+
+    @Test
+    fun `expired contract prior to signal date is skipped for next active future and V3 repair heals poisoned rows`() = runBlocking {
+        // Seed GOLD master with BOTH an already-expired 04DEC2026 contract AND active 05FEB2027 & 05APR2027 contracts
+        angelMasterJson = JSONArray().apply {
+            put(
+                JSONObject()
+                    .put("token", "495213")
+                    .put("symbol", "GOLD04DEC26FUT")
+                    .put("name", "GOLD")
+                    .put("exch_seg", "MCX")
+                    .put("instrumenttype", "FUTCOM")
+                    .put("expiry", "04DEC2026")
+                    .put("strike", "0")
+                    .put("lotsize", "100")
+                    .put("tick_size", "1")
+            )
+            put(
+                JSONObject()
+                    .put("token", "495214")
+                    .put("symbol", "GOLD05FEB27FUT")
+                    .put("name", "GOLD")
+                    .put("exch_seg", "MCX")
+                    .put("instrumenttype", "FUTCOM")
+                    .put("expiry", "05FEB2027")
+                    .put("strike", "0")
+                    .put("lotsize", "100")
+                    .put("tick_size", "1")
+            )
+            put(
+                JSONObject()
+                    .put("token", "495215")
+                    .put("symbol", "GOLD05APR27FUT")
+                    .put("name", "GOLD")
+                    .put("exch_seg", "MCX")
+                    .put("instrumenttype", "FUTCOM")
+                    .put("expiry", "05APR2027")
+                    .put("strike", "0")
+                    .put("lotsize", "100")
+                    .put("tick_size", "1")
+            )
+        }
+        repo.refreshAngelInstrumentMaster()
+
+        // Signal sent on 2026-12-09 (after 04DEC2026 expired!)
+        val sigTime = "2026-12-09T03:38:41Z"
+        val rawId = db.coreDao().insertRawNotification(
+            RawNotificationEntity(
+                receivedAt = sigTime,
+                notificationTime = sigTime,
+                sourceApp = "Telegram",
+                channel = "Nifty, mcx",
+                category = "MCX",
+                title = "Nifty, mcx",
+                message = "BUY GOLD 129650 129550\nTARGET 800 1500 POINT\nSTOPLOSS 128500",
+                notificationId = "gold-dec9-1",
+                importedAt = sigTime
+            )
+        )
+        // Simulate previously poisoned resolved contract (GOLD04DEC26FUT / 2026-12-04) on MCX GOLD
+        val sigId = db.coreDao().insertSignal(
+            SignalEntity(
+                rawNotificationId = rawId,
+                symbol = "GOLD",
+                direction = "BUY",
+                entryPrice = 129650.0,
+                additionalEntries = "[129550.0]",
+                stopLoss = 128500.0,
+                targets = "[130450.0,131150.0]",
+                parsingStatus = "parsed",
+                parsingConfidence = 0.95,
+                manualReviewStatus = "not_required",
+                verificationStatus = "pending",
+                resolvedUnderlying = "GOLD",
+                resolvedExpiryDate = "2026-12-04",
+                resolvedContractSymbol = "MCX:495213",
+                resolvedProvider = "angel_one",
+                signalCategory = null,
+                updatedAt = sigTime
+            )
+        )
+        // Simulate legacy COMEX USOIL signal inside MCX channel that previously had signalCategory="Forex"
+        val comexRawId = db.coreDao().insertRawNotification(
+            RawNotificationEntity(
+                receivedAt = sigTime,
+                notificationTime = sigTime,
+                sourceApp = "Telegram",
+                channel = "Mcx calls",
+                category = "MCX",
+                title = "Mcx calls",
+                message = "Buy crude oil comex: ${'$'}81.30 - ${'$'}80.70\nTarget: ${'$'}84 - ${'$'}87\nStoploss: ${'$'}77.50",
+                notificationId = "comex-legacy-cat-1",
+                importedAt = sigTime
+            )
+        )
+        val comexSigId = db.coreDao().insertSignal(
+            SignalEntity(
+                rawNotificationId = comexRawId,
+                symbol = "USOIL",
+                direction = "BUY",
+                entryPrice = 81.3,
+                stopLoss = 77.5,
+                targets = "[84.0,87.0]",
+                parsingStatus = "parsed",
+                parsingConfidence = 0.95,
+                manualReviewStatus = "not_required",
+                verificationStatus = "pending",
+                signalCategory = "Forex",
+                updatedAt = sigTime
+            )
+        )
+
+        // 1. Even BEFORE running V3 repair, resolveSignalProvider ignores poisoned expired-before-signal contract and picks 05FEB2027!
+        val beforeRepair = db.coreDao().getSignalJoinedById(sigId)!!
+        val (prov, resolved) = verificationService.resolveSignalProvider(beforeRepair, allowNetworkResolution = false)
+        assertEquals("angel_one", prov)
+        assertEquals("MCX:495214", resolved)
+
+        // 2. V3 startup repair clears both the poisoned signal_category override on USOIL and poisoned resolved_expiry_date on GOLD
+        val healed = verificationService.repairComexCategoryAndExpiredContractsV3()
+        assertTrue(healed >= 2)
+        val afterRepair = db.coreDao().getSignalJoinedById(sigId)!!
+        assertEquals("MCX", afterRepair.category)
+        assertNull(afterRepair.resolvedExpiryDate)
+        assertNull(afterRepair.resolvedContractSymbol)
+        val afterComexRepair = db.coreDao().getSignalJoinedById(comexSigId)!!
+        assertEquals("MCX", afterComexRepair.category)
+        assertEquals(0, verificationService.repairComexCategoryAndExpiredContractsV3())
+
+        // 3. Manual expiry selector lists all 3 GOLD expiries (active first, expired-before-signal last) and switches cleanly
+        val options = repo.getAvailableExpiriesForSignal(sigId)
+        assertEquals(3, options.size)
+        assertEquals("2027-02-05", options[0].expiryDate)
+        assertFalse(options[0].isExpiredAtSignal)
+        assertEquals("2027-04-05", options[1].expiryDate)
+        assertFalse(options[1].isExpiredAtSignal)
+        assertEquals("2026-12-04", options[2].expiryDate)
+        assertTrue(options[2].isExpiredAtSignal)
+
+        // Switch manually to April 2027 contract (GOLD05APR27FUT / MCX:495215)
+        val chartAfterSwitch = repo.selectContractExpiryForSignal(
+            signalId = sigId,
+            expiryIso = "2027-04-05",
+            contractSymbol = "MCX:495215",
+            provider = "angel_one",
+            reverify = false
+        )
+        assertNotNull(chartAfterSwitch)
+        assertEquals("2027-04-05", chartAfterSwitch!!.resolvedExpiryDate)
+        assertEquals("MCX:495215", chartAfterSwitch.resolvedContractSymbol)
+        val switchedRow = db.coreDao().getSignalJoinedById(sigId)!!
+        assertEquals("2027-04-05", switchedRow.expiryDate)
+        assertEquals("2027-04-05", switchedRow.resolvedExpiryDate)
+        assertEquals("MCX:495215", switchedRow.resolvedContractSymbol)
+        val optionsAfter = repo.getAvailableExpiriesForSignal(sigId)
+        assertTrue(optionsAfter.first { it.expiryDate == "2027-04-05" }.isSelected)
     }
 }

@@ -466,6 +466,13 @@ interface CoreDao {
     suspend fun updateSignalExpiryOnly(id: Long, expiryDate: String?, updatedAt: String)
 
     @Query(
+        "UPDATE signals SET signal_category = NULL, updated_at = :updatedAt " +
+            "WHERE signal_category IS NOT NULL " +
+            "AND raw_notification_id IN (SELECT id FROM raw_notifications WHERE LOWER(TRIM(COALESCE(category, ''))) = 'mcx')"
+    )
+    suspend fun clearMcxSignalCategoryOverrides(updatedAt: String): Int
+
+    @Query(
         "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, COALESCE(NULLIF(TRIM(s.signal_category), ''), r.category) AS category, r.title, r.message, " +
             "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
             "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +

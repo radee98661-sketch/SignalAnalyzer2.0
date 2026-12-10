@@ -16,6 +16,7 @@ import com.example.domain.model.BatchProgressState
 import com.example.domain.model.ChannelDirectoryItem
 import com.example.domain.model.ChannelGroupAnalyticsRow
 import com.example.domain.model.ChannelGroupSummary
+import com.example.domain.model.ContractExpiryOption
 import com.example.domain.model.DefaultSlCategoryRule
 import com.example.domain.model.FilteredChannelAnalyticsRow
 import com.example.domain.model.FilteredPnlSummary
@@ -107,6 +108,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _charts = MutableStateFlow<Map<Long, SignalChartData>>(emptyMap())
     val charts: StateFlow<Map<Long, SignalChartData>> = _charts.asStateFlow()
+
+    private val _signalExpiries = MutableStateFlow<Map<Long, List<ContractExpiryOption>>>(emptyMap())
+    val signalExpiries: StateFlow<Map<Long, List<ContractExpiryOption>>> = _signalExpiries.asStateFlow()
 
     private val _notifications = MutableStateFlow<List<NotificationJoinedRow>>(emptyList())
     val notifications: StateFlow<List<NotificationJoinedRow>> = _notifications.asStateFlow()
@@ -265,6 +269,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             withContext(Dispatchers.IO) {
                 container.db.initializeDefaults()
                 runCatching { container.verificationService.repairPoisonedExpiryAndMcxLotRows() }
+                runCatching { container.verificationService.repairLotPriorityAndDefaultRulesV2() }
+                runCatching { container.verificationService.repairComexCategoryAndExpiredContractsV3() }
             }
             refreshOverview()
             refreshSignals()
@@ -364,12 +370,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (data != null) {
                 _charts.value = _charts.value + (signalId to data)
             }
+            val expiries = repo.getAvailableExpiriesForSignal(signalId)
+            _signalExpiries.value = _signalExpiries.value + (signalId to expiries)
             if (forceVerify) {
                 refreshSignals()
                 refreshOverview()
             }
         } catch (e: Exception) {
             _statusMessage.value = "Chart error: ${e.message}"
+        } finally {
+            _isBusy.value = false
+        }
+    }
+
+    fun selectSignalExpiry(signalId: Long, option: ContractExpiryOption) = viewModelScope.launch(Dispatchers.IO) {
+        _isBusy.value = true
+        try {
+            val chart = repo.selectContractExpiryForSignal(
+                signalId = signalId,
+                expiryIso = option.expiryDate,
+                contractSymbol = option.contractSymbol,
+                provider = option.provider,
+                reverify = true
+            )
+            if (chart != null) {
+                _charts.value = _charts.value + (signalId to chart)
+            }
+            val expiries = repo.getAvailableExpiriesForSignal(signalId)
+            _signalExpiries.value = _signalExpiries.value + (signalId to expiries)
+            refreshSignals()
+            refreshOverview()
+            _statusMessage.value = "Signal #$signalId switched to ${option.tradingSymbol} (${option.expiryDate})"
+        } catch (e: Exception) {
+            _statusMessage.value = "Expiry switch failed: ${e.message}"
         } finally {
             _isBusy.value = false
         }

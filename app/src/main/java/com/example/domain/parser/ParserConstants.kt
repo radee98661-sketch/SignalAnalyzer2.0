@@ -88,6 +88,33 @@ object ParserConstants {
         return MCX_COMMODITY_ALIASES[compact]
     }
 
+    val INDIAN_INDEX_ALIASES: Map<String, String> = linkedMapOf(
+        "BANK NIFTY" to "BANKNIFTY",
+        "NIFTY BANK" to "BANKNIFTY",
+        "NIFTYBANK" to "BANKNIFTY",
+        "BANKNIFTY" to "BANKNIFTY",
+        "MIDCAP NIFTY" to "MIDCPNIFTY",
+        "MIDCPNIFTY" to "MIDCPNIFTY",
+        "FIN NIFTY" to "FINNIFTY",
+        "FINNIFTY" to "FINNIFTY",
+        "NIFTY 50" to "NIFTY",
+        "NIFTY50" to "NIFTY",
+        "NIFTY" to "NIFTY",
+        "SENSEX" to "SENSEX",
+        "BANKEX" to "BANKEX"
+    )
+
+    fun indianIndexPattern(): String = INDIAN_INDEX_ALIASES.keys
+        .sortedByDescending { it.length }
+        .joinToString("|") { key ->
+            key.split(' ').joinToString("\\s+") { Regex.escape(it) }
+        }
+
+    fun normalizeIndianIndexAlias(raw: String): String? {
+        val compact = Regex("\\s+").replace(raw.trim().uppercase(Locale.US), " ")
+        return INDIAN_INDEX_ALIASES[compact]
+    }
+
     val FOREX_SYMBOL_ALIASES: Map<String, String> = linkedMapOf(
         "GOLD" to "XAUUSD",
         "XAU" to "XAUUSD",

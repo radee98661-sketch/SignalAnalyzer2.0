@@ -2212,7 +2212,9 @@ class SignalRepository(
                 }
             }
 
-            var firstItem = items.first()
+            val existingSiblings = core.getSignalsByRawId(joined.rawNotificationId).sortedBy { it.id }
+            val sigIdx = existingSiblings.indexOfFirst { it.id == signalId }.coerceAtLeast(0)
+            var firstItem = items.getOrElse(sigIdx) { items.first() }
             val settings = core.getAllSettings().associate { it.key to it.value }
             val forexRrConfig = DefaultRulesEngine.resolveForexRrConfig(settings)
             val teaserWindowMinutes = (settings["teaser_link_window_minutes"]?.toLongOrNull()
@@ -2752,6 +2754,233 @@ class SignalRepository(
             lotSize = lotSize,
             lotSizeSource = lotSource
         )
+    }
+
+    fun isIndianContractEligible(record: SignalJoinedRow): Boolean {
+        val rawSym = (record.symbol ?: "").trim().uppercase(Locale.US)
+        if (rawSym.isBlank()) return false
+        val cleanSym = rawSym.replace("/", "").replace("-", "").replace(" ", "")
+        if (cleanSym in VerificationService.FOREX_ROUTED_SYMBOLS) return false
+        val cat = (record.category ?: "").trim().lowercase(Locale.US).replace('_', ' ')
+        if (cat in setOf("crypto", "cryptocurrency", "forex", "fx")) return false
+        return true
+    }
+
+    suspend fun getAvailableExpiriesForSignal(signalId: Long): List<ContractExpiryOption> {
+        val record = db.coreDao().getSignalJoinedById(signalId) ?: return emptyList()
+        if (!isIndianContractEligible(record)) return emptyList()
+
+        val rawSym = (record.symbol ?: "").trim()
+        val strike = record.strikePrice
+        val optType = (record.optionType ?: "").trim().uppercase(Locale.US)
+        val isOption = strike != null && strike > 0.0 && optType in setOf("CE", "PE")
+        val trimmedUpper = Regex("\\s+").replace(rawSym.uppercase(Locale.US), " ")
+        val aliased = VerificationService.SYMBOL_ALIASES[trimmedUpper] ?: trimmedUpper
+        val targetUnderlying = FyersSymbolMapper.normalizeUnderlying(aliased)
+        if (targetUnderlying.isBlank()) return emptyList()
+
+        val (angelExch, instTypes) = verificationService.segmentAndTypesFor(record.category.orEmpty(), targetUnderlying, isOption)
+        val fyersExchSeg = when (angelExch.firstOrNull()) {
+            "BFO" -> "FYERS_BSE"
+            "MCX" -> "FYERS_MCX"
+            else -> "FYERS_NSE"
+        }
+        val fyersRawExch = when (angelExch.firstOrNull()) {
+            "BFO" -> "BSE"
+            "MCX" -> "MCX"
+            else -> "NSE"
+        }
+        val allExchanges = (angelExch + listOf(fyersExchSeg, "FYERS")).distinct()
+        val allowedExchanges = (angelExch + listOf(fyersExchSeg, fyersRawExch))
+            .map { it.uppercase(Locale.US) }
+            .toSet()
+
+        val sqlHint = if (targetUnderlying.length >= 5) targetUnderlying.take(5) else targetUnderlying
+        val rawRows = if (isOption && strike != null) {
+            db.marketDao().findOptionInstruments(allExchanges, instTypes, strike * 100.0, strike, "%$optType")
+        } else {
+            db.marketDao().findFutureInstruments(allExchanges, instTypes, "%$sqlHint%")
+        }
+        val matchingRows = rawRows.filter { row ->
+            FyersSymbolMapper.rowMatchesExactRootAndExchange(row, targetUnderlying, allowedExchanges)
+        }
+
+        val sigDateIst = TimeUtils.notificationInstant(record.notificationTime, record.receivedAt)
+            .atZone(SignalLifecyclePolicy.IST_ZONE).toLocalDate()
+        val todayIst = LocalDate.now(SignalLifecyclePolicy.IST_ZONE)
+        val mode = (db.coreDao().getSetting("india_market_provider_mode") ?: "angel_one_then_fyers")
+            .trim().lowercase(Locale.US)
+        val preferredProvider = when {
+            !record.resolvedProvider.isNullOrBlank() && record.resolvedProvider.lowercase(Locale.US) in setOf("angel_one", "fyers") ->
+                record.resolvedProvider.lowercase(Locale.US)
+            mode.startsWith("fyers") -> "fyers"
+            else -> "angel_one"
+        }
+        val currentContractUpper = (record.resolvedContractSymbol ?: "").trim().uppercase(Locale.US)
+        val currentExpiryIso = record.resolvedExpiryDate?.takeIf { it.isNotBlank() }?.let {
+            OptionsContractHelper.parseExpiryHint(it, sigDateIst)?.takeIf { h -> !h.isMonthOnly }?.date?.toString()
+        } ?: record.expiryDate?.takeIf { it.isNotBlank() }?.let {
+            OptionsContractHelper.parseExpiryHint(it, sigDateIst)?.takeIf { h -> !h.isMonthOnly }?.date?.toString()
+        }
+
+        val dispFmt = java.time.format.DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.US)
+
+        data class CandidateItem(
+            val expDate: LocalDate,
+            val tradingSymbol: String,
+            val contractSymbol: String,
+            val provider: String,
+            val exchange: String,
+            val lotSize: Double?,
+            val matchesCurrentContract: Boolean
+        )
+
+        val candidatesByDate = linkedMapOf<LocalDate, MutableList<CandidateItem>>()
+        for (row in matchingRows) {
+            val expDate = verificationService.parseMasterExpiry(row.expiry) ?: continue
+            val isFyersRow = row.exchangeSegment.startsWith("FYERS", ignoreCase = true) ||
+                row.tradingSymbol.startsWith("NSE:", ignoreCase = true) ||
+                row.tradingSymbol.startsWith("BSE:", ignoreCase = true) ||
+                row.tradingSymbol.startsWith("MCX:", ignoreCase = true)
+            val provider = if (isFyersRow) "fyers" else "angel_one"
+            val contractSym = if (isFyersRow) {
+                row.tradingSymbol.ifBlank { row.instrumentToken }.trim().uppercase(Locale.US)
+            } else {
+                "${row.exchangeSegment.trim().uppercase(Locale.US)}:${row.instrumentToken.trim()}"
+            }
+            val exch = if (isFyersRow) {
+                contractSym.substringBefore(":", fyersRawExch)
+            } else {
+                row.exchangeSegment.trim().uppercase(Locale.US)
+            }
+            val tsym = row.tradingSymbol.ifBlank { contractSym }.trim().uppercase(Locale.US)
+            val lot = row.lotSize?.takeIf { it > 0.0 }
+            val matchesCur = currentContractUpper.isNotBlank() && contractSym.equals(currentContractUpper, ignoreCase = true)
+            candidatesByDate.getOrPut(expDate) { mutableListOf() } += CandidateItem(
+                expDate = expDate,
+                tradingSymbol = tsym,
+                contractSymbol = contractSym,
+                provider = provider,
+                exchange = exch,
+                lotSize = lot,
+                matchesCurrentContract = matchesCur
+            )
+        }
+
+        val options = mutableListOf<ContractExpiryOption>()
+        for ((expDate, list) in candidatesByDate) {
+            val best = list.sortedWith(
+                compareByDescending<CandidateItem> { it.matchesCurrentContract }
+                    .thenByDescending { it.provider == preferredProvider }
+                    .thenByDescending { it.tradingSymbol.isNotBlank() }
+            ).first()
+            val iso = expDate.toString()
+            val dteDays = java.time.temporal.ChronoUnit.DAYS.between(todayIst, expDate)
+            val isExpired = expDate.isBefore(todayIst)
+            val isExpiredAtSignal = expDate.isBefore(sigDateIst)
+            val dteTag = when {
+                isExpired -> "Expired"
+                dteDays == 0L -> "0 DTE • Today"
+                else -> "$dteDays DTE"
+            }
+            val isSelected = best.matchesCurrentContract || (currentExpiryIso != null && currentExpiryIso == iso)
+            options += ContractExpiryOption(
+                expiryDate = iso,
+                label = "${expDate.format(dispFmt)} ($dteTag)",
+                tradingSymbol = best.tradingSymbol,
+                contractSymbol = best.contractSymbol,
+                provider = best.provider,
+                exchange = best.exchange,
+                dteDays = dteDays,
+                isExpired = isExpired,
+                isExpiredAtSignal = isExpiredAtSignal,
+                isSelected = isSelected,
+                lotSize = best.lotSize
+            )
+        }
+
+        // Preserve currently persisted contract in list if it has already been purged from broker master
+        if (currentExpiryIso != null && options.none { it.expiryDate == currentExpiryIso }) {
+            val curDate = runCatching { LocalDate.parse(currentExpiryIso) }.getOrNull()
+            if (curDate != null) {
+                val dteDays = java.time.temporal.ChronoUnit.DAYS.between(todayIst, curDate)
+                val isExpired = curDate.isBefore(todayIst)
+                val dteTag = when {
+                    isExpired -> "Expired"
+                    dteDays == 0L -> "0 DTE • Today"
+                    else -> "$dteDays DTE"
+                }
+                val fallbackContract = currentContractUpper.ifBlank { "${angelExch.firstOrNull() ?: "NFO"}:$targetUnderlying" }
+                options += ContractExpiryOption(
+                    expiryDate = currentExpiryIso,
+                    label = "${curDate.format(dispFmt)} ($dteTag)",
+                    tradingSymbol = fallbackContract,
+                    contractSymbol = fallbackContract,
+                    provider = preferredProvider,
+                    exchange = fallbackContract.substringBefore(":", angelExch.firstOrNull() ?: "NFO"),
+                    dteDays = dteDays,
+                    isExpired = isExpired,
+                    isExpiredAtSignal = curDate.isBefore(sigDateIst),
+                    isSelected = true,
+                    lotSize = record.resolvedLotSize
+                )
+            }
+        }
+
+        val activeAtSignal = options.filter { !it.isExpiredAtSignal }.sortedBy { it.expiryDate }
+        val expiredBeforeSignal = options.filter { it.isExpiredAtSignal }.sortedByDescending { it.expiryDate }
+        return activeAtSignal + expiredBeforeSignal
+    }
+
+    suspend fun selectContractExpiryForSignal(
+        signalId: Long,
+        expiryIso: String,
+        contractSymbol: String? = null,
+        provider: String? = null,
+        reverify: Boolean = true
+    ): SignalChartData? {
+        val core = db.coreDao()
+        val record = core.getSignalJoinedById(signalId) ?: return null
+        val available = getAvailableExpiriesForSignal(signalId)
+        val cleanExpiry = expiryIso.trim()
+        val cleanContract = contractSymbol?.trim()?.takeIf { it.isNotBlank() }
+        val matched = available.firstOrNull { opt ->
+            opt.expiryDate == cleanExpiry && (cleanContract == null || opt.contractSymbol.equals(cleanContract, ignoreCase = true))
+        } ?: available.firstOrNull { it.expiryDate == cleanExpiry }
+
+        val targetExpiry = matched?.expiryDate ?: cleanExpiry.takeIf { it.isNotBlank() } ?: return null
+        val targetContract = matched?.contractSymbol ?: cleanContract
+        val targetProvider = matched?.provider ?: provider?.trim()?.lowercase(Locale.US)?.takeIf { it in setOf("angel_one", "fyers") }
+        val targetUnderlying = FyersSymbolMapper.normalizeUnderlying(record.resolvedUnderlying ?: record.symbol.orEmpty())
+            .ifBlank { record.symbol }
+        val now = TimeUtils.utcNowIso()
+
+        val rules = getDefaultSlRules()
+        val prof = DefaultRulesEngine.resolveInstrumentProfile(rules, record.category, record.symbol, record.optionType)
+        val lockedLot = prof.symbolLotSize?.takeIf { it > 0.0 }
+        val resolvedLot = lockedLot ?: matched?.lotSize?.takeIf { it > 0.0 } ?: record.resolvedLotSize
+        val resolvedLotSrc = if (lockedLot != null) {
+            prof.lotSizeSource?.takeIf { it.isNotBlank() } ?: "manual"
+        } else {
+            record.resolvedLotSource
+        }
+
+        core.updateSignalExpiryOnly(signalId, targetExpiry, now)
+        core.updateSignalResolvedContract(
+            id = signalId,
+            resolvedUnderlying = targetUnderlying,
+            resolvedExpiryDate = targetExpiry,
+            resolvedContractSymbol = targetContract,
+            resolvedProvider = targetProvider,
+            resolvedLotSize = resolvedLot,
+            resolvedLotSource = resolvedLotSrc,
+            updatedAt = now
+        )
+        if (reverify) {
+            verificationService.processSignal(signalId, "manual")
+        }
+        eventBus.emit(AppEvent("signal.changed", signalId, "expiry_updated", targetExpiry, now))
+        return getSignalChart(signalId, refresh = reverify)
     }
 
     suspend fun getMultiStrikeCandidateSignals(

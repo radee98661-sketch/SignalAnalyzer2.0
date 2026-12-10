@@ -711,13 +711,7 @@ class SignalIngestionService(
             parsedCat: String,
             symbol: String?,
             optionType: String?
-        ): String? {
-            val rawLower = rawCat.trim().lowercase(Locale.US)
-            if (rawLower in setOf("forex", "fx", "crypto")) return null
-            if (parsedCat.equals("FOREX", ignoreCase = true)) return "Forex"
-            if (rawLower == "mcx" && optionType.isNullOrBlank() && DefaultRulesEngine.isUnambiguousForexSymbol(symbol)) return "Forex"
-            return null
-        }
+        ): String? = null
 
         internal fun isTeaserSupportedCategory(rawCat: String): Boolean =
             rawCat.trim().lowercase(Locale.US) in setOf("crypto", "forex", "fx")

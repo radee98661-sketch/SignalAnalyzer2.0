@@ -139,6 +139,7 @@ object FyersSymbolMapper {
         val cat = category.trim().lowercase(Locale.US)
         return when {
             clean in BSE_INDICES -> "BSE"
+            clean in NSE_INDICES -> "NSE"
             cat == "mcx" || clean in MCX_SYMBOLS -> "MCX"
             else -> "NSE"
         }
@@ -313,7 +314,9 @@ object FyersSymbolMapper {
         val targetUnderlying = normalizeUnderlying(rawSym)
         val isFnoCategory = category in setOf("index options", "stock options", "mcx", "indian options", "options") ||
             isOption ||
-            targetUnderlying in MCX_SYMBOLS
+            targetUnderlying in MCX_SYMBOLS ||
+            targetUnderlying in NSE_INDICES ||
+            targetUnderlying in BSE_INDICES
 
         val fyersExch = fyersExchangeFor(category, targetUnderlying)
         val allowedExchanges = when (fyersExch) {
@@ -323,14 +326,18 @@ object FyersSymbolMapper {
         }
         val refDate = TimeUtils.notificationInstant(item.notificationTime, item.receivedAt)
             .atZone(IST_ZONE).toLocalDate()
-        val parsedResolvedHint = item.resolvedExpiryDate?.takeIf { it.isNotBlank() }?.let {
-            com.example.domain.verification.OptionsContractHelper.parseExpiryHint(it, refDate)
-        }
         val parsedSigHint = item.expiryDate?.takeIf { it.isNotBlank() }?.let {
             com.example.domain.verification.OptionsContractHelper.parseExpiryHint(it, refDate)
         }
+        val parsedResolvedHint = item.resolvedExpiryDate?.takeIf { it.isNotBlank() }?.let {
+            com.example.domain.verification.OptionsContractHelper.parseExpiryHint(it, refDate)
+        }
+        val resolvedPoisonedBeforeSignal = parsedResolvedHint != null &&
+            !parsedResolvedHint.isMonthOnly &&
+            parsedResolvedHint.date.isBefore(refDate) &&
+            (parsedSigHint == null || parsedSigHint.isMonthOnly || parsedSigHint.date != parsedResolvedHint.date)
         val lockedExpDate = when {
-            parsedResolvedHint != null && !parsedResolvedHint.isMonthOnly -> parsedResolvedHint.date
+            !resolvedPoisonedBeforeSignal && parsedResolvedHint != null && !parsedResolvedHint.isMonthOnly -> parsedResolvedHint.date
             parsedSigHint != null && !parsedSigHint.isMonthOnly -> parsedSigHint.date
             else -> null
         }
@@ -341,11 +348,12 @@ object FyersSymbolMapper {
         }
 
         // Preserve an already-persisted FYERS contract symbol for this exact option/future signal
-        // (essential after expiry when live Symbol Master purges expired contracts).
+        // (essential after expiry when live Symbol Master purges expired contracts), unless it expired prior to signal date.
         val persistedContract = (item.resolvedContractSymbol ?: "").trim().uppercase(Locale.US)
         val persistedProvider = (item.resolvedProvider ?: "").trim().lowercase(Locale.US)
         val suffixAfterColon = persistedContract.substringAfter(":", "")
-        if ((persistedProvider.isEmpty() || persistedProvider == "fyers") &&
+        if (!resolvedPoisonedBeforeSignal &&
+            (persistedProvider.isEmpty() || persistedProvider == "fyers") &&
             (persistedContract.startsWith("NSE:") || persistedContract.startsWith("BSE:") || persistedContract.startsWith("MCX:")) &&
             suffixAfterColon.any { it.isLetter() }
         ) {

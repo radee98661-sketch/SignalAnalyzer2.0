@@ -1300,7 +1300,10 @@ function renderSignalExpiryPicker(signalId, payload) {
   row.style.display = 'flex';
   const expiries = Array.isArray(payload.expiries) ? payload.expiries : [];
   if (!expiries.length) {
-    sel.innerHTML = '<option value="">No contracts in master (refresh Instrument Master)</option>';
+    const curLabel = [payload.current_expiry, payload.current_contract].filter(Boolean).join(' • ');
+    sel.innerHTML = curLabel
+      ? `<option value="">${esc(curLabel)} (refresh Instrument Master for other expiries)</option>`
+      : '<option value="">No contracts in master (refresh Instrument Master)</option>';
     sel.disabled = true;
     if (statusEl) statusEl.textContent = '';
     return;
@@ -1326,8 +1329,9 @@ async function loadSignalExpiries(signalId, force = false) {
     const data = await api(`/api/v1/signals/${signalId}/expiries`);
     signalExpiriesCache.set(signalId, data);
     renderSignalExpiryPicker(signalId, data);
-  } catch (_) {
-    // Non-fatal: keep existing state
+  } catch (err) {
+    const statusEl = document.querySelector(`#expiry-status-${signalId}`);
+    if (statusEl) statusEl.textContent = 'Expiry load error';
   }
 }
 
@@ -1562,6 +1566,7 @@ function createSignalCardElement(r) {
             <select id="expiry-select-${r.id}" class="expiry-select" data-expiry-select="${r.id}" disabled>
               <option value="">Loading expiries...</option>
             </select>
+            <button type="button" class="chart-refresh-btn" data-expiry-reload="${r.id}" title="Reload available expiries from master">&#x21bb;</button>
             <span id="expiry-status-${r.id}" class="expiry-picker-status"></span>
           </div>
           <div id="chart-hover-${r.id}" class="muted" style="font-size:11px;margin-bottom:6px">Expand to load 1m OHLC chart...</div>
@@ -1625,6 +1630,14 @@ function bindSignalCardEvents(card, id) {
         await loadCardChart(id, { forceRefresh: true, silent: false, preserveViewport: true });
         await loadSignals({ skipChartRefresh: true });
       });
+    };
+  }
+
+  const expiryReloadBtn = card.querySelector(`[data-expiry-reload="${id}"]`);
+  if (expiryReloadBtn) {
+    expiryReloadBtn.onclick = e => {
+      e.stopPropagation();
+      loadSignalExpiries(id, true);
     };
   }
 

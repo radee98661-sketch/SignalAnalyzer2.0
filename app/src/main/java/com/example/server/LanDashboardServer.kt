@@ -1923,9 +1923,11 @@ class LanDashboardServer(
         response.header("X-Content-Type-Options", "nosniff")
         response.header("X-Frame-Options", "DENY")
         response.header("Referrer-Policy", "no-referrer")
-        if (isApi) {
-            response.header(HttpHeaders.CacheControl, "no-store")
-        }
+        response.header(
+            HttpHeaders.CacheControl,
+            if (isApi) "no-store" else "no-store, no-cache, must-revalidate, max-age=0"
+        )
+        response.header(HttpHeaders.Pragma, "no-cache")
     }
 
     private suspend fun ApplicationCall.readJsonBody(): JSONObject? = try {

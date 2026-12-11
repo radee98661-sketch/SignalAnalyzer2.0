@@ -1308,9 +1308,14 @@ private fun SignalAccordionCard(
                         }
 
                         // Manual Contract Expiry Selector (Indian Options, MCX & Indian Index/Stock Futures)
-                        if (expiryOptions.isNotEmpty()) {
+                        val cleanSymUpper = (r.symbol ?: "").trim().uppercase().replace("/", "").replace("-", "").replace(" ", "")
+                        val catLower = (r.category ?: "").trim().lowercase().replace('_', ' ')
+                        val isEligibleIndian = cleanSymUpper.isNotBlank() &&
+                            catLower !in setOf("crypto", "cryptocurrency", "forex", "fx") &&
+                            cleanSymUpper !in com.example.data.repository.VerificationService.FOREX_ROUTED_SYMBOLS
+                        if (isEligibleIndian || expiryOptions.isNotEmpty()) {
                             var expiryMenuOpen by remember(r.id) { mutableStateOf(false) }
-                            val selectedOpt = expiryOptions.firstOrNull { it.isSelected } ?: expiryOptions.first()
+                            val selectedOpt = expiryOptions.firstOrNull { it.isSelected } ?: expiryOptions.firstOrNull()
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1338,7 +1343,7 @@ private fun SignalAccordionCard(
                                             color = TextSecondary
                                         )
                                         Text(
-                                            text = "${expiryOptions.size} available",
+                                            text = if (expiryOptions.isNotEmpty()) "${expiryOptions.size} available" else "Refresh master for expiries",
                                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                                             color = TextMuted
                                         )
@@ -1346,34 +1351,37 @@ private fun SignalAccordionCard(
                                 }
                                 Box {
                                     OutlinedButton(
-                                        onClick = { expiryMenuOpen = true },
+                                        onClick = { if (expiryOptions.isNotEmpty()) expiryMenuOpen = true },
+                                        enabled = expiryOptions.isNotEmpty(),
                                         modifier = Modifier
                                             .heightIn(min = 48.dp)
                                             .testTag("signal_expiry_selector_${r.id}"),
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                         border = BorderStroke(
                                             1.dp,
-                                            if (selectedOpt.isExpired) AmberWarn.copy(alpha = 0.6f) else NavyBorderActive
+                                            if (selectedOpt?.isExpired == true) AmberWarn.copy(alpha = 0.6f) else NavyBorderActive
                                         ),
                                         shape = RoundedCornerShape(8.dp)
                                     ) {
                                         Text(
-                                            text = selectedOpt.label,
+                                            text = selectedOpt?.label ?: (r.resolvedExpiryDate ?: r.expiryDate ?: "Loading..."),
                                             style = MaterialTheme.typography.labelSmall.copy(
                                                 fontFamily = MonoFontFamily,
                                                 fontWeight = FontWeight.SemiBold
                                             ),
-                                            color = if (selectedOpt.isExpired) AmberWarn else TextPrimary,
+                                            color = if (selectedOpt?.isExpired == true) AmberWarn else TextPrimary,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
-                                        Spacer(Modifier.size(4.dp))
-                                        Icon(
-                                            imageVector = Icons.Default.ExpandMore,
-                                            contentDescription = "Choose contract expiry",
-                                            tint = TextSecondary,
-                                            modifier = Modifier.size(16.dp)
-                                        )
+                                        if (expiryOptions.isNotEmpty()) {
+                                            Spacer(Modifier.size(4.dp))
+                                            Icon(
+                                                imageVector = Icons.Default.ExpandMore,
+                                                contentDescription = "Choose contract expiry",
+                                                tint = TextSecondary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
                                     }
                                     DropdownMenu(
                                         expanded = expiryMenuOpen,

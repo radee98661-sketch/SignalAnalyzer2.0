@@ -49,7 +49,8 @@ data class LocalAnalysisPreview(
 class FormatTemplateRepository(
     private val db: AppDatabase,
     private val eventBus: EventBus,
-    val aiService: SignalFormatAiService = SignalFormatAiService()
+    val aiService: SignalFormatAiService = SignalFormatAiService(),
+    private val secretStore: com.example.data.local.SecretStore? = null
 ) {
 
     suspend fun listTemplates(): List<SignalFormatTemplateEntity> =
@@ -65,10 +66,71 @@ class FormatTemplateRepository(
 
     suspend fun setDefaultAiProvider(mode: String) {
         val clean = when (mode.trim().lowercase(Locale.US)) {
-            "groq_first", "gemini", "groq" -> mode.trim().lowercase(Locale.US)
+            "groq_first", "gemini", "gemini_direct", "groq", "local_llm", "on_device" -> mode.trim().lowercase(Locale.US)
             else -> "auto"
         }
         db.coreDao().upsertSetting(ApplicationSettingEntity("ai_format_provider", clean, TimeUtils.utcNowIso()))
+        eventBus.emit(AppEvent("templates.changed", null, "ai_provider_changed", clean, TimeUtils.utcNowIso()))
+    }
+
+    suspend fun testAiProvider(provider: String): com.example.ai.AiProviderTestResult =
+        aiService.testProviderConnection(provider)
+
+    suspend fun saveLocalAiProviderConfig(
+        provider: String,
+        apiKey: String? = null,
+        clearApiKey: Boolean = false,
+        model: String? = null,
+        baseUrl: String? = null,
+        enabled: Boolean? = null
+    ): AiProviderAvailability {
+        val store = secretStore ?: throw IllegalStateException("Encrypted SecretStore unavailable.")
+        val norm = provider.trim().lowercase(Locale.US)
+        val now = TimeUtils.utcNowIso()
+        val existingJson = runCatching {
+            org.json.JSONObject(db.coreDao().getIntegration(norm)?.configJson ?: "{}")
+        }.getOrElse { org.json.JSONObject() }
+
+        when (norm) {
+            "gemini_ai", "groq_ai" -> {
+                if (clearApiKey) {
+                    store.removeProviderSecretKeys(norm, listOf("api_key"))
+                } else if (!apiKey.isNullOrBlank()) {
+                    store.putProviderSecrets(norm, mapOf("api_key" to apiKey.trim()))
+                }
+                if (model != null) {
+                    val m = model.trim()
+                    if (m.isNotEmpty()) existingJson.put("model", m) else existingJson.remove("model")
+                }
+            }
+            "local_llm" -> {
+                if (clearApiKey) {
+                    store.removeProviderSecretKeys(norm, listOf("api_key"))
+                } else if (!apiKey.isNullOrBlank()) {
+                    store.putProviderSecrets(norm, mapOf("api_key" to apiKey.trim()))
+                }
+                if (baseUrl != null) existingJson.put("base_url", baseUrl.trim())
+                if (model != null) existingJson.put("model", model.trim().ifBlank { "llama3.2" })
+                if (enabled != null) existingJson.put("enabled", enabled)
+            }
+            else -> throw IllegalArgumentException("Unsupported AI provider: $provider")
+        }
+
+        val status = when (norm) {
+            "local_llm" -> if (existingJson.optBoolean("enabled", false) && existingJson.optString("base_url").isNotBlank()) "configured" else "disabled"
+            else -> if (store.getProviderSecrets(norm)["api_key"].isNullOrBlank()) "not_configured" else "configured"
+        }
+        db.coreDao().upsertIntegration(norm, existingJson.toString(), status, now)
+        db.coreDao().insertSystemLog(
+            SystemLogEntity(
+                createdAt = now,
+                severity = "INFO",
+                source = "ai_providers",
+                message = "Updated local-device AI provider '$norm' (status=$status)"
+            )
+        )
+        eventBus.emit(AppEvent("templates.changed", null, "ai_provider_saved", norm, now))
+        return getAiAvailability()
     }
 
     /**

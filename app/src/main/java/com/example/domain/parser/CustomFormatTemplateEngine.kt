@@ -214,6 +214,306 @@ object CustomFormatTemplateEngine {
     private val MULTI_SPACE = Regex("""\s+""")
     private val EXPIRY_REGEX = Regex("""\b(\d{4}-\d{2}-\d{2}|\d{1,2}\s*(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|SEPT|OCT|NOV|DEC)[A-Z]*(?:\s*\d{2,4})?|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\b""", RegexOption.IGNORE_CASE)
     private val OPTION_TYPE_REGEX = Regex("""\b(CE|PE|CALL|PUT)\b""", RegexOption.IGNORE_CASE)
+    private val LABELED_LINE_REGEX = Regex("""^[^\p{L}\p{N}]*([A-Za-z][A-Za-z0-9 /\-_.]{0,28}?)\s*(?:=>|->|:=|:|=|\|)\s*(.+)$""")
+
+    private val SYMBOL_ANCHOR_WORDS = setOf(
+        "INSTRUMENT", "SCRIPT", "SCRIP", "SYMBOL", "ASSET", "PAIR", "CARD", "COIN", "CONTRACT",
+        "STOCK", "INDEX", "COMMODITY", "TICKER", "NAME", "TRADE", "PRODUCT", "MARKET"
+    )
+    private val DIRECTION_ANCHOR_WORDS = setOf(
+        "ACTION", "SIDE", "BIAS", "TYPE", "SIGNAL", "CALL", "VIEW", "DIRECTION", "POSITION", "TREND", "ORDER"
+    )
+    private val ENTRY_ANCHOR_WORDS = setOf(
+        "ENTRY", "ENTRIES", "ZONE", "BUY ZONE", "SELL ZONE", "CMP", "LEVEL", "LEVELS", "LADDER",
+        "PRICE", "BUY AT", "SELL AT", "BUY ABOVE", "SELL BELOW", "BUY RANGE", "SELL RANGE",
+        "RANGE", "ABOVE", "BELOW", "NEAR", "AROUND", "AT", "OPEN", "EXECUTE", "TRIGGER", "ACTIVATION", "IN"
+    )
+    private val SL_ANCHOR_WORDS = setOf(
+        "SL", "S/L", "STOPLOSS", "STOP LOSS", "STOP", "RISK", "INVALIDATION", "EXIT", "CUT",
+        "LOSS", "PROTECT", "STRICT SL", "HARD SL", "MAX RISK"
+    )
+    private val TARGET_ANCHOR_WORDS = setOf(
+        "TARGET", "TARGETS", "TGT", "TGTS", "TP", "TPS", "TP1", "TP2", "TP3", "TP4", "TP5",
+        "BOOK", "BOOKING", "PAYOUT", "PROFIT", "PROFITS", "GOAL", "GOALS", "UPSIDE", "DOWNSIDE",
+        "REWARD", "TAKE PROFIT", "TAKEPROFIT", "T1", "T2", "T3", "T4"
+    )
+    private val EXPIRY_ANCHOR_WORDS = setOf("EXPIRY", "EXP", "CONTRACT EXPIRY", "SERIES", "MATURITY")
+
+    data class SmartLocalAnalysisResult(
+        val expectedFields: ExpectedSignalFields,
+        val anchorHints: TemplateAnchorHints,
+        val draft: LearnedTemplateDraft
+    )
+
+    /**
+     * 100% offline, on-device structural & semantic signal format analyzer.
+     * Works with zero internet, zero API keys, and zero cloud calls on any local Android device.
+     */
+    fun analyzeUnseenMessageSmart(
+        rawMessage: String,
+        category: String = "",
+        channel: String = ""
+    ): SmartLocalAnalysisResult {
+        val cleanedMsg = rawMessage.trim()
+        val lines = nonEmptyLines(cleanedMsg)
+        val builtin = SignalParser.parseSignals(cleanedMsg, category, slRules = null, forexRrConfig = null).firstOrNull()
+
+        var symbol: String? = null
+        var symbolAnchor: String? = null
+        var direction: String? = null
+        var directionAnchor: String? = null
+        var entryAnchor: String? = null
+        val entries = mutableListOf<Double>()
+        var entryMode = "limit"
+        var slAnchor: String? = null
+        var rawSl: Double? = null
+        var slLineText = ""
+        var targetsAnchor: String? = null
+        val rawTargets = mutableListOf<Double>()
+        val targetLinesText = StringBuilder()
+        var optionType: String? = null
+        var strikePrice: Double? = null
+        var expiryDate: String? = null
+        var expiryAnchor: String? = null
+        val discoveredKeywords = linkedSetOf<String>()
+
+        for (line in lines) {
+            val m = LABELED_LINE_REGEX.find(line)
+            if (m != null) {
+                val rawLabel = m.groupValues[1].trim()
+                val valuePart = m.groupValues[2].trim()
+                val normLabel = normalizeForKeywordMatch(rawLabel)
+                val cleanAnchor = cleanAnchorCandidate(rawLabel)
+
+                when {
+                    matchesAnchorFamily(normLabel, SYMBOL_ANCHOR_WORDS) -> {
+                        if (symbol == null) {
+                            val opt = OPTION_TYPE_REGEX.find(valuePart)?.value?.uppercase(Locale.US)
+                            if (opt != null) optionType = if (opt == "CALL") "CE" else if (opt == "PUT") "PE" else opt
+                            val cand = valuePart.split(Regex("""\s*(?:[:=|\-@$\u20B9]|\b(?:BUY|SELL|LONG|SHORT|NOW|CMP|CE|PE|CALL|PUT|FUT)\b|\d)"""), limit = 2).firstOrNull().orEmpty()
+                            symbol = cleanExtractedSymbol(cand, category) ?: cleanExtractedSymbol(valuePart, category)
+                            symbolAnchor = cleanAnchor
+                            if (cleanAnchor != null) discoveredKeywords += cleanAnchor.uppercase(Locale.US)
+                        }
+                        if (direction == null) findDirectionInText(valuePart, emptyMap())?.let { direction = it }
+                    }
+                    matchesAnchorFamily(normLabel, DIRECTION_ANCHOR_WORDS) -> {
+                        if (direction == null) {
+                            direction = findDirectionInText(valuePart, emptyMap())
+                            directionAnchor = cleanAnchor
+                            if (cleanAnchor != null) discoveredKeywords += cleanAnchor.uppercase(Locale.US)
+                        }
+                    }
+                    matchesAnchorFamily(normLabel, SL_ANCHOR_WORDS) -> {
+                        val nums = parseAllNumbers(valuePart)
+                        if (rawSl == null && nums.isNotEmpty()) {
+                            rawSl = nums.first()
+                            slAnchor = cleanAnchor
+                            slLineText = line
+                            if (cleanAnchor != null) discoveredKeywords += cleanAnchor.uppercase(Locale.US)
+                        }
+                    }
+                    matchesAnchorFamily(normLabel, TARGET_ANCHOR_WORDS) -> {
+                        val nums = parseAllNumbers(valuePart)
+                        if (nums.isNotEmpty()) {
+                            rawTargets += nums
+                            if (targetsAnchor == null) {
+                                targetsAnchor = cleanAnchor
+                                if (cleanAnchor != null) discoveredKeywords += cleanAnchor.uppercase(Locale.US)
+                            }
+                            targetLinesText.append(' ').append(line)
+                        }
+                    }
+                    matchesAnchorFamily(normLabel, ENTRY_ANCHOR_WORDS) -> {
+                        val nums = parseAllNumbers(valuePart)
+                        if (nums.isNotEmpty()) {
+                            entries += nums
+                            if (entryAnchor == null) {
+                                entryAnchor = cleanAnchor
+                                if (cleanAnchor != null) discoveredKeywords += cleanAnchor.uppercase(Locale.US)
+                            }
+                        } else if (Regex("""\b(NOW|CMP|MARKET)\b""", RegexOption.IGNORE_CASE).containsMatchIn(valuePart)) {
+                            entryMode = "market_now"
+                            if (entryAnchor == null) entryAnchor = cleanAnchor
+                        }
+                        if (direction == null) findDirectionInText(rawLabel, emptyMap())?.let { direction = it }
+                    }
+                    matchesAnchorFamily(normLabel, EXPIRY_ANCHOR_WORDS) -> {
+                        expiryDate = EXPIRY_REGEX.find(valuePart)?.value?.trim() ?: valuePart.take(24)
+                        expiryAnchor = cleanAnchor
+                    }
+                }
+            } else {
+                // Unlabeled line heuristics (e.g. "BUY GOLD 129650 129550", "TARGET 800 1500 POINT", "STOPLOSS 128500")
+                val upper = normalizeForKeywordMatch(line)
+                val firstWord = upper.split(' ').firstOrNull().orEmpty()
+                val firstTwo = upper.split(' ').take(2).joinToString(" ")
+                when {
+                    matchesAnchorFamily(firstTwo, SL_ANCHOR_WORDS) || matchesAnchorFamily(firstWord, SL_ANCHOR_WORDS) -> {
+                        val nums = parseAllNumbers(line)
+                        if (rawSl == null && nums.isNotEmpty()) {
+                            rawSl = nums.first()
+                            slAnchor = cleanAnchorCandidate(line.substring(0, extractLineNumbersWithPos(line).first().second))
+                            slLineText = line
+                            slAnchor?.let { discoveredKeywords += it.uppercase(Locale.US) }
+                        }
+                    }
+                    matchesAnchorFamily(firstTwo, TARGET_ANCHOR_WORDS) || matchesAnchorFamily(firstWord, TARGET_ANCHOR_WORDS) -> {
+                        val nums = parseAllNumbers(line)
+                        if (nums.isNotEmpty()) {
+                            rawTargets += nums
+                            if (targetsAnchor == null) {
+                                targetsAnchor = cleanAnchorCandidate(line.substring(0, extractLineNumbersWithPos(line).first().second))
+                                targetsAnchor?.let { discoveredKeywords += it.uppercase(Locale.US) }
+                            }
+                            targetLinesText.append(' ').append(line)
+                        }
+                    }
+                    else -> {
+                        val dirHit = findDirectionInText(line, emptyMap())
+                        if (dirHit != null && direction == null) {
+                            direction = dirHit
+                            val nums = parseAllNumbers(line)
+                            if (entries.isEmpty() && nums.isNotEmpty()) {
+                                val optMatch = OPTION_TYPE_REGEX.find(line)
+                                if (optMatch != null && nums.size >= 2) {
+                                    optionType = when (optMatch.value.uppercase(Locale.US)) {
+                                        "CALL", "CE" -> "CE"
+                                        "PUT", "PE" -> "PE"
+                                        else -> optMatch.value.uppercase(Locale.US)
+                                    }
+                                    strikePrice = nums.first()
+                                    entries += nums.drop(1)
+                                } else {
+                                    entries += nums
+                                }
+                            }
+                            if (symbol == null) {
+                                val stripped = line
+                                    .replace(Regex("""\b(BUY|SELL|LONG|SHORT|BULLISH|BEARISH|NOW|CMP|ABOVE|BELOW|AT|NEAR|AROUND|CE|PE|CALL|PUT|FUT|INTRADAY)\b""", RegexOption.IGNORE_CASE), " ")
+                                    .replace(NUMBER_REGEX, " ")
+                                symbol = cleanExtractedSymbol(stripped, category)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fill any still-missing fields from built-in SignalParser or message-wide scan
+        if (symbol.isNullOrBlank()) symbol = builtin?.symbol
+        if (direction.isNullOrBlank()) direction = builtin?.direction
+        if (entries.isEmpty() && builtin?.entryPrice != null) {
+            entries += builtin.entryPrice
+            entries += builtin.additionalEntries
+        }
+        if (rawSl == null) rawSl = builtin?.stopLoss
+        if (rawTargets.isEmpty() && !builtin?.targets.isNullOrEmpty()) {
+            rawTargets += builtin!!.targets
+        }
+        if (optionType == null) optionType = builtin?.optionType
+        if (strikePrice == null) strikePrice = builtin?.strikePrice
+        if (expiryDate == null) expiryDate = builtin?.expiryDate ?: EXPIRY_REGEX.find(cleanedMsg)?.value?.trim()
+
+        val entry1 = entries.firstOrNull()
+        val extraEntries = if (entries.size > 1) entries.drop(1) else emptyList()
+
+        // Infer BUY/SELL from price geometry if direction words were omitted
+        if (direction == null && entry1 != null) {
+            val firstTp = rawTargets.firstOrNull()
+            direction = when {
+                firstTp != null && rawSl != null && firstTp > entry1 && rawSl < entry1 -> "BUY"
+                firstTp != null && rawSl != null && firstTp < entry1 && rawSl > entry1 -> "SELL"
+                firstTp != null && firstTp > entry1 -> "BUY"
+                firstTp != null && firstTp < entry1 -> "SELL"
+                rawSl != null && rawSl < entry1 -> "BUY"
+                rawSl != null && rawSl > entry1 -> "SELL"
+                else -> "BUY"
+            }
+        }
+
+        // Detect points/pips offset mode for targets & SL
+        val targetText = targetLinesText.toString().ifBlank { cleanedMsg }
+        val offsetMode = when {
+            Regex("""\b(PIPS?)\b""", RegexOption.IGNORE_CASE).containsMatchIn(targetText) -> "pips_from_entry1"
+            Regex("""\b(POINTS?|PTS?)\b""", RegexOption.IGNORE_CASE).containsMatchIn(targetText) -> "points_from_entry1"
+            entry1 != null && rawTargets.isNotEmpty() && entry1 >= 100.0 && rawTargets.all { it > 0.0 && it < entry1 * 0.35 } -> "points_from_entry1"
+            else -> "absolute"
+        }
+        val slOffsetMode = when {
+            Regex("""\b(PIPS?)\b""", RegexOption.IGNORE_CASE).containsMatchIn(slLineText) -> "pips_from_entry1"
+            Regex("""\b(POINTS?|PTS?)\b""", RegexOption.IGNORE_CASE).containsMatchIn(slLineText) -> "points_from_entry1"
+            else -> "absolute"
+        }
+
+        val finalTargets = convertOffsets(
+            rawValues = rawTargets,
+            entry1 = entry1,
+            direction = direction,
+            symbol = symbol,
+            category = category,
+            offsetMode = offsetMode,
+            isStopLoss = false
+        )
+        val finalSl = rawSl?.let {
+            convertOffsets(
+                rawValues = listOf(it),
+                entry1 = entry1,
+                direction = direction,
+                symbol = symbol,
+                category = category,
+                offsetMode = slOffsetMode,
+                isStopLoss = true
+            ).firstOrNull()
+        }
+
+        if (entry1 == null && Regex("""\b(NOW|CMP|MARKET|AT\s+MARKET)\b""", RegexOption.IGNORE_CASE).containsMatchIn(cleanedMsg)) {
+            entryMode = "market_now"
+        }
+
+        val expected = ExpectedSignalFields(
+            symbol = symbol,
+            direction = direction,
+            entryPrice = entry1,
+            additionalEntries = extraEntries,
+            stopLoss = finalSl,
+            targets = finalTargets,
+            optionType = optionType,
+            strikePrice = strikePrice,
+            expiryDate = expiryDate,
+            entryMode = entryMode,
+            offsetMode = offsetMode,
+            slOffsetMode = slOffsetMode
+        )
+        val hints = TemplateAnchorHints(
+            symbolAnchor = symbolAnchor,
+            directionAnchor = directionAnchor,
+            entryAnchor = entryAnchor,
+            stopLossAnchor = slAnchor,
+            targetsAnchor = targetsAnchor,
+            expiryAnchor = expiryAnchor,
+            requiredKeywords = discoveredKeywords.take(4)
+        )
+        val draft = learnFromExample(
+            rawMessage = cleanedMsg,
+            expected = expected,
+            category = category,
+            channel = channel,
+            preferOverBuiltin = true,
+            aiHints = hints
+        )
+        return SmartLocalAnalysisResult(
+            expectedFields = expected,
+            anchorHints = hints,
+            draft = draft
+        )
+    }
+
+    private fun matchesAnchorFamily(normLabel: String, family: Set<String>): Boolean {
+        if (normLabel.isEmpty()) return false
+        if (normLabel in family) return true
+        return family.any { key -> key.length >= 3 && (normLabel == key || normLabel.startsWith("$key ") || normLabel.endsWith(" $key")) }
+    }
 
     /**
      * Synthesizes a deterministic, reusable FormatTemplateRuleSpec from a raw signal message and

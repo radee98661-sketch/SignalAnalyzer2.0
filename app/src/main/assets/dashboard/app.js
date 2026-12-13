@@ -2059,11 +2059,14 @@ async function reviewParse(id, queueIds = null) {
 
       <div class="qf-ai-bar">
         <button type="button" class="primary" id="qf-ai-fill-btn">&#x2728; AI Fill Fields</button>
-        <select id="qf-ai-provider" style="width:auto;min-width:130px">
-          <option value="auto">Auto (Gemini &rarr; Groq)</option>
-          <option value="groq_first">Groq &rarr; Gemini</option>
+        <select id="qf-ai-provider" style="width:auto;min-width:155px">
+          <option value="auto">Auto Smart (Fallback)</option>
           <option value="gemini">Gemini AI</option>
+          <option value="gemini_direct">Gemini Direct Key</option>
           <option value="groq">Groq AI</option>
+          <option value="local_llm">Local / LAN LLM</option>
+          <option value="on_device">Offline Smart</option>
+          <option value="groq_first">Groq First</option>
         </select>
         <span id="qf-ai-msg" class="muted" style="font-size:11.5px;flex:1"></span>
       </div>
@@ -2208,7 +2211,7 @@ async function reviewParse(id, queueIds = null) {
           }
           if ($('#qf-learn-offset') && f.offset_mode) $('#qf-learn-offset').value = f.offset_mode;
           if ($('#qf-learn-name') && aiRes.suggested_name) $('#qf-learn-name').value = aiRes.suggested_name;
-          const provLabel = aiRes.provider_used === 'groq_ai' ? 'Groq' : 'Gemini';
+          const provLabel = formatAiProviderLabel(aiRes.provider_used);
           if (msgEl) {
             msgEl.className = 'green';
             msgEl.textContent = `${provLabel} (${aiRes.model_used}): ${aiRes.explanation || 'Fields filled'}`;
@@ -3205,6 +3208,7 @@ async function integrations() {
       $('#fyers-routing-select').value = s.indian_market_provider;
     }
   } catch (_) {}
+  await loadAiProvidersCard().catch(() => {});
 }
 
 async function coverage() {
@@ -4630,6 +4634,153 @@ function ftRenderTemplates(items) {
   });
 }
 
+function formatAiProviderLabel(code) {
+  switch (String(code || '').toLowerCase()) {
+    case 'gemini_ai': return 'Gemini (Firebase)';
+    case 'gemini_direct': return 'Gemini Direct';
+    case 'groq_ai': return 'Groq AI';
+    case 'local_llm': return 'Local / LAN LLM';
+    case 'on_device_smart': return 'Offline Smart';
+    default: return code || 'AI';
+  }
+}
+
+function formatAiReadinessParts(avail) {
+  const parts = [];
+  if (avail.gemini_device_key_configured) parts.push('Gemini(Key)');
+  else if (avail.gemini_available) parts.push('Gemini');
+  if (avail.groq_configured) parts.push(avail.groq_source === 'device_keystore' ? 'Groq(Key)' : 'Groq');
+  if (avail.local_llm_configured) parts.push('Local LLM');
+  if (avail.on_device_smart_available !== false) parts.push('Offline');
+  return parts;
+}
+
+function applyAiProvidersState(avail) {
+  if (!avail) return;
+  const parts = formatAiReadinessParts(avail);
+  const badge = $('#ai-providers-badge');
+  if (badge) {
+    const hasConfigured = avail.gemini_device_key_configured || avail.groq_configured || avail.local_llm_configured;
+    badge.className = `pill ${hasConfigured ? 'badge-green' : 'badge-blue'}`;
+    badge.textContent = parts.join(' • ') || 'Offline Ready';
+  }
+  const gemStatus = $('#ai-gemini-status');
+  if (gemStatus) {
+    gemStatus.className = `pill ${avail.gemini_device_key_configured ? 'badge-green' : 'badge-muted'}`;
+    gemStatus.textContent = avail.gemini_device_key_configured ? 'Keystore Saved' : 'Firebase Only';
+  }
+  if ($('#ai-gemini-key')) {
+    $('#ai-gemini-key').placeholder = avail.gemini_device_key_configured
+      ? 'Saved in Keystore (leave blank to keep)'
+      : 'Optional personal AI Studio key (encrypted in Keystore)';
+  }
+  if ($('#ai-gemini-model') && avail.gemini_direct_model) $('#ai-gemini-model').value = avail.gemini_direct_model;
+  if ($('#ai-gemini-clear')) $('#ai-gemini-clear').style.display = avail.gemini_device_key_configured ? '' : 'none';
+
+  const groqStatus = $('#ai-groq-status');
+  if (groqStatus) {
+    groqStatus.className = `pill ${avail.groq_configured ? 'badge-green' : 'badge-muted'}`;
+    groqStatus.textContent = avail.groq_source === 'device_keystore'
+      ? 'Keystore Saved'
+      : (avail.groq_source === 'build_config' ? 'Build Default' : 'Not Set');
+  }
+  if ($('#ai-groq-key')) {
+    $('#ai-groq-key').placeholder = avail.groq_source === 'device_keystore'
+      ? 'Saved in Keystore (leave blank to keep)'
+      : 'gsk_... (encrypted in Keystore)';
+  }
+  if ($('#ai-groq-model') && avail.groq_model) $('#ai-groq-model').value = avail.groq_model;
+  if ($('#ai-groq-clear')) $('#ai-groq-clear').style.display = avail.groq_source === 'device_keystore' ? '' : 'none';
+
+  const locStatus = $('#ai-local-status');
+  if (locStatus) {
+    locStatus.className = `pill ${avail.local_llm_configured ? 'badge-green' : 'badge-muted'}`;
+    locStatus.textContent = avail.local_llm_configured ? 'Enabled' : (avail.local_llm_enabled ? 'Needs URL' : 'Disabled');
+  }
+  if ($('#ai-local-enabled')) $('#ai-local-enabled').value = avail.local_llm_enabled ? 'true' : 'false';
+  if ($('#ai-local-url')) $('#ai-local-url').value = avail.local_llm_base_url || '';
+  if ($('#ai-local-model') && avail.local_llm_model) $('#ai-local-model').value = avail.local_llm_model;
+}
+
+async function loadAiProvidersCard() {
+  const avail = await api('/api/v1/ai-providers');
+  applyAiProvidersState(avail);
+}
+
+async function runAiProviderSave(provider, payload, btn) {
+  const out = $('#ai-providers-result');
+  await busy(btn, 'Saving...', async () => {
+    try {
+      const res = await api(`/api/v1/ai-providers/${encodeURIComponent(provider)}`, {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
+      if (res.ai_availability) applyAiProvidersState(res.ai_availability);
+      if (provider === 'gemini_ai' && $('#ai-gemini-key')) $('#ai-gemini-key').value = '';
+      if (provider === 'groq_ai' && $('#ai-groq-key')) $('#ai-groq-key').value = '';
+      if (provider === 'local_llm' && $('#ai-local-key')) $('#ai-local-key').value = '';
+      if (out) out.textContent = `Saved ${formatAiProviderLabel(provider)} settings on Android device.`;
+    } catch (err) {
+      if (out) out.textContent = `Save error: ${err.message}`;
+    }
+  });
+}
+
+async function runAiProviderTest(provider, btn) {
+  const out = $('#ai-providers-result');
+  await busy(btn, 'Testing...', async () => {
+    try {
+      const res = await api(`/api/v1/ai-providers/${encodeURIComponent(provider)}/test`, { method: 'POST' });
+      const tag = res.ok ? 'PASS' : 'FAIL';
+      if (out) out.textContent = `[${tag}] ${formatAiProviderLabel(res.provider)} (${res.model}) • ${res.latency_ms}ms — ${res.detail}`;
+    } catch (err) {
+      if (out) out.textContent = `[FAIL] Test error: ${err.message}`;
+    }
+  });
+}
+
+if ($('#ai-gemini-save')) {
+  $('#ai-gemini-save').onclick = () => runAiProviderSave('gemini_ai', {
+    api_key: ($('#ai-gemini-key')?.value || '').trim() || null,
+    model: ($('#ai-gemini-model')?.value || '').trim()
+  }, $('#ai-gemini-save'));
+}
+if ($('#ai-gemini-clear')) {
+  $('#ai-gemini-clear').onclick = () => runAiProviderSave('gemini_ai', { clear_api_key: true }, $('#ai-gemini-clear'));
+}
+if ($('#ai-gemini-test')) {
+  $('#ai-gemini-test').onclick = () => runAiProviderTest('gemini_direct', $('#ai-gemini-test'));
+}
+if ($('#ai-groq-save')) {
+  $('#ai-groq-save').onclick = () => runAiProviderSave('groq_ai', {
+    api_key: ($('#ai-groq-key')?.value || '').trim() || null,
+    model: ($('#ai-groq-model')?.value || '').trim()
+  }, $('#ai-groq-save'));
+}
+if ($('#ai-groq-clear')) {
+  $('#ai-groq-clear').onclick = () => runAiProviderSave('groq_ai', { clear_api_key: true }, $('#ai-groq-clear'));
+}
+if ($('#ai-groq-test')) {
+  $('#ai-groq-test').onclick = () => runAiProviderTest('groq_ai', $('#ai-groq-test'));
+}
+if ($('#ai-local-save')) {
+  $('#ai-local-save').onclick = () => runAiProviderSave('local_llm', {
+    enabled: ($('#ai-local-enabled')?.value || 'false') === 'true',
+    base_url: ($('#ai-local-url')?.value || '').trim(),
+    model: ($('#ai-local-model')?.value || '').trim(),
+    api_key: ($('#ai-local-key')?.value || '').trim() || null
+  }, $('#ai-local-save'));
+}
+if ($('#ai-local-test')) {
+  $('#ai-local-test').onclick = () => runAiProviderTest('local_llm', $('#ai-local-test'));
+}
+if ($('#ai-offline-test')) {
+  $('#ai-offline-test').onclick = () => runAiProviderTest('on_device', $('#ai-offline-test'));
+}
+if ($('#ai-firebase-test')) {
+  $('#ai-firebase-test').onclick = () => runAiProviderTest('gemini_ai', $('#ai-firebase-test'));
+}
+
 async function loadFormatTrainerView() {
   try {
     const res = await api('/api/v1/parser-templates');
@@ -4638,8 +4789,10 @@ async function loadFormatTrainerView() {
     const avail = res.ai_availability || {};
     const statusPill = $('#ft-ai-status-pill');
     if (statusPill) {
-      statusPill.className = `pill ${avail.groq_configured ? 'badge-green' : 'badge-blue'}`;
-      statusPill.textContent = avail.groq_configured ? 'Gemini + Groq Ready' : 'Gemini Ready • Groq key optional';
+      const parts = formatAiReadinessParts(avail);
+      const hasAnyExtra = avail.gemini_device_key_configured || avail.groq_configured || avail.local_llm_configured;
+      statusPill.className = `pill ${hasAnyExtra ? 'badge-green' : 'badge-blue'}`;
+      statusPill.textContent = parts.join(' • ') || 'Offline Smart Ready';
     }
     if ($('#ft-ai-provider') && avail.default_provider) {
       $('#ft-ai-provider').value = avail.default_provider;
@@ -4746,7 +4899,7 @@ if ($('#ft-ai-analyze-btn')) {
       ftApplyExpectedFields(res.expected_fields);
       if ($('#ft-name') && res.suggested_name) $('#ft-name').value = res.suggested_name;
       ftRenderVerification(res.draft);
-      const provLabel = res.provider_used === 'groq_ai' ? 'Groq AI' : 'Gemini AI';
+      const provLabel = formatAiProviderLabel(res.provider_used);
       if (banner) {
         banner.style.display = 'block';
         banner.className = 'ft-banner ft-banner-ok';

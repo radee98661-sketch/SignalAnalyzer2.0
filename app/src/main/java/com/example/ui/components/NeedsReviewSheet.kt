@@ -331,7 +331,13 @@ fun NeedsReviewQuickFixSheet(
                                 Text(" AI Fill")
                             }
                         }
-                        listOf("auto" to "Auto", "gemini" to "Gemini", "groq" to "Groq").forEach { (k, lbl) ->
+                        listOf(
+                            "auto" to "Auto",
+                            "gemini" to "Gemini",
+                            "groq" to "Groq",
+                            "local_llm" to "Local LLM",
+                            "on_device" to "Offline"
+                        ).forEach { (k, lbl) ->
                             FilterChip(
                                 selected = aiProvider == k,
                                 onClick = { aiProvider = k },
@@ -341,7 +347,13 @@ fun NeedsReviewQuickFixSheet(
                     }
                     when (val st = aiState) {
                         is FormatAiUiState.Success -> {
-                            val prov = if (st.result.providerUsed == "groq_ai") "Groq" else "Gemini"
+                            val prov = when (st.result.providerUsed) {
+                                "groq_ai" -> "Groq"
+                                "gemini_direct" -> "Gemini Direct"
+                                "local_llm" -> "Local LLM"
+                                "on_device_smart" -> "Offline Smart"
+                                else -> "Gemini"
+                            }
                             Text(
                                 text = "AI ($prov • ${st.result.modelUsed}): ${st.result.explanation}",
                                 style = MaterialTheme.typography.labelSmall,

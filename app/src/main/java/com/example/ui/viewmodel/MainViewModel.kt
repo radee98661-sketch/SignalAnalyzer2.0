@@ -647,6 +647,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _aiAvailability.value = repo.formatTemplates.getAiAvailability()
     }
 
+    fun saveLocalAiProvider(
+        provider: String,
+        apiKey: String? = null,
+        clearApiKey: Boolean = false,
+        model: String? = null,
+        baseUrl: String? = null,
+        enabled: Boolean? = null
+    ) = viewModelScope.launch(Dispatchers.IO) {
+        _isBusy.value = true
+        try {
+            val updated = repo.formatTemplates.saveLocalAiProviderConfig(
+                provider = provider,
+                apiKey = apiKey,
+                clearApiKey = clearApiKey,
+                model = model,
+                baseUrl = baseUrl,
+                enabled = enabled
+            )
+            _aiAvailability.value = updated
+            refreshIntegrations()
+            val niceName = when (provider) {
+                "gemini_ai" -> "Gemini Device Key"
+                "groq_ai" -> "Groq API"
+                "local_llm" -> "Local / LAN LLM"
+                else -> provider
+            }
+            _statusMessage.value = if (clearApiKey) "Cleared saved key for $niceName." else "Saved $niceName settings securely on device."
+        } catch (e: Exception) {
+            _statusMessage.value = "AI provider save error: ${e.message}"
+        } finally {
+            _isBusy.value = false
+        }
+    }
+
+    fun testLocalAiProvider(provider: String) = viewModelScope.launch(Dispatchers.IO) {
+        _isBusy.value = true
+        try {
+            val res = repo.formatTemplates.testAiProvider(provider)
+            _statusMessage.value = if (res.ok) {
+                "AI Test OK (${res.provider}): ${res.detail}"
+            } else {
+                "AI Test failed (${res.provider}): ${res.detail}"
+            }
+        } catch (e: Exception) {
+            _statusMessage.value = "AI Test error: ${e.message}"
+        } finally {
+            _isBusy.value = false
+        }
+    }
+
     fun clearFormatAiState() {
         _formatAiState.value = FormatAiUiState.Idle
     }
@@ -696,9 +746,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) = viewModelScope.launch(Dispatchers.IO) {
         val label = when (providerMode) {
             "gemini" -> "Gemini AI"
+            "gemini_direct" -> "Gemini Direct"
             "groq" -> "Groq AI"
-            "groq_first" -> "Groq → Gemini"
-            else -> "Gemini → Groq"
+            "groq_first" -> "Groq → Auto"
+            "local_llm" -> "Local / LAN LLM"
+            "on_device" -> "Offline Smart"
+            else -> "Smart Auto"
         }
         _formatAiState.value = FormatAiUiState.Loading(label)
         try {
@@ -710,11 +763,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             _formatDraft.value = res.draft
             _formatAiState.value = FormatAiUiState.Success(res)
-            val providerDisplay = if (res.providerUsed == "groq_ai") "Groq" else "Gemini"
-            _statusMessage.value = "AI analyzed format via $providerDisplay (${res.modelUsed}). Review & save!"
+            val providerDisplay = when (res.providerUsed) {
+                "groq_ai" -> "Groq"
+                "gemini_direct" -> "Gemini Direct"
+                "local_llm" -> "Local LLM"
+                "on_device_smart" -> "Offline Smart"
+                else -> "Gemini AI"
+            }
+            _statusMessage.value = "Analyzed via $providerDisplay (${res.modelUsed}). Review & save!"
         } catch (e: TimeoutCancellationException) {
             Log.e("MainViewModel", "AI format analysis timed out", e)
-            _formatAiState.value = FormatAiUiState.Error("AI analysis timed out. Try switching provider or use Local Learn.")
+            _formatAiState.value = FormatAiUiState.Error("AI analysis timed out. Try switching to 'Offline Smart' or another provider.")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

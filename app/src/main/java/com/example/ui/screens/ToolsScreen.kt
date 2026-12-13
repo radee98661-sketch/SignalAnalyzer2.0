@@ -59,6 +59,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.provider.OkHttpMarketDataProviders
 import com.example.ui.components.FormatTrainerTab
+import com.example.ui.components.LocalAiProvidersCard
 import com.example.ui.components.SectionCard
 import com.example.ui.components.StatusPill
 import com.example.ui.components.formatShortTimestamp
@@ -748,6 +749,10 @@ private fun IntegrationsTab(viewModel: MainViewModel) {
                     }
                 }
             }
+        }
+
+        item {
+            LocalAiProvidersCard(viewModel)
         }
     }
 

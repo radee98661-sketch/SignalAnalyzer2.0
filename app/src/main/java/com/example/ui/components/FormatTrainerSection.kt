@@ -212,17 +212,23 @@ fun FormatTrainerTab(viewModel: MainViewModel) {
                     }
                 }
 
-                // AI Engine Selector (Gemini AI Logic + Groq API)
+                // AI Engine Selector (Cloud + Local Device + Offline Smart)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("AI Assist Engine", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                    val readyParts = buildList {
+                        add(if (aiAvailability.geminiDeviceKeyConfigured) "Gemini(Key)" else "Gemini")
+                        if (aiAvailability.groqConfigured) add("Groq")
+                        if (aiAvailability.localLlmEnabled) add("Local LLM")
+                        add("Offline")
+                    }
                     StatusPill(
-                        text = if (aiAvailability.groqConfigured) "Gemini + Groq Ready" else "Gemini Ready • Groq key optional",
-                        bg = if (aiAvailability.groqConfigured) EmeraldContainer else SignalBlueContainer,
-                        fg = if (aiAvailability.groqConfigured) EmeraldAccent else SignalBlue
+                        text = readyParts.joinToString(" • "),
+                        bg = EmeraldContainer,
+                        fg = EmeraldAccent
                     )
                 }
                 Row(
@@ -230,10 +236,12 @@ fun FormatTrainerTab(viewModel: MainViewModel) {
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     listOf(
-                        "auto" to "Auto (Gemini→Groq)",
-                        "groq_first" to "Groq→Gemini",
-                        "gemini" to "Gemini AI",
-                        "groq" to "Groq AI"
+                        "auto" to "Auto (Smart)",
+                        "gemini" to "Gemini",
+                        "groq" to "Groq",
+                        "local_llm" to "Local LLM",
+                        "on_device" to "Offline Smart",
+                        "groq_first" to "Groq First"
                     ).forEach { (key, label) ->
                         FilterChip(
                             selected = aiProviderMode == key,
@@ -348,7 +356,13 @@ fun FormatTrainerTab(viewModel: MainViewModel) {
                 // AI State Feedback Banner
                 when (val st = aiState) {
                     is FormatAiUiState.Success -> {
-                        val provLabel = if (st.result.providerUsed == "groq_ai") "Groq AI" else "Gemini AI"
+                        val provLabel = when (st.result.providerUsed) {
+                            "groq_ai" -> "Groq AI"
+                            "gemini_direct" -> "Gemini Direct"
+                            "local_llm" -> "Local LLM"
+                            "on_device_smart" -> "Offline Smart"
+                            else -> "Gemini AI"
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()

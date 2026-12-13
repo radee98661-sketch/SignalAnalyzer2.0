@@ -3,6 +3,7 @@ package com.example
 import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.example.ai.RuntimeAiCredentials
 import com.example.ai.SignalFormatAiService
 import com.example.data.local.AppDatabase
 import com.example.data.local.InMemorySecretStore
@@ -549,5 +550,292 @@ class FormatTemplateLearningAndGroqTest {
 
         val updatedTemplate = db.formatTemplateDao().getTemplateById(saveRes.template.id)!!
         assertTrue("Expected match_count >= 1 after live ingestion", updatedTemplate.matchCount >= 1)
+    }
+
+    @Test
+    fun `offline on-device smart analyzer parses custom anchors and relative point targets with zero network calls`() = runBlocking {
+        val ai = SignalFormatAiService(
+            groqKeyProvider = { "GROQ_API_KEY_DEFAULT_VALUE" },
+            runtimeCredentialsProvider = { RuntimeAiCredentials() }
+        )
+
+        val customLayout = """
+            ⚡ CARD: SILVERM
+            BIAS => LONG
+            LADDER: 92500 / 92200
+            INVALIDATION: 91800
+            PAYOUT: 93200 / 93800
+        """.trimIndent()
+
+        val res1 = ai.analyzeSignalFormat(
+            rawMessage = customLayout,
+            category = "MCX",
+            channel = "Local Offline Desk",
+            providerMode = "on_device"
+        )
+        assertEquals("on_device_smart", res1.providerUsed)
+        assertEquals("SILVERM", res1.expectedFields.symbol)
+        assertEquals("BUY", res1.expectedFields.direction)
+        assertEquals(92500.0, res1.expectedFields.entryPrice!!, 0.001)
+        assertEquals(listOf(92200.0), res1.expectedFields.additionalEntries)
+        assertEquals(91800.0, res1.expectedFields.stopLoss!!, 0.001)
+        assertEquals(listOf(93200.0, 93800.0), res1.expectedFields.targets)
+        assertTrue("Expected verified offline template: ${res1.draft.verification.summary}", res1.draft.verification.verified)
+        assertEquals(0, server.requestCount)
+
+        val pointMsg = """
+            SELL BANKNIFTY 64900 65200
+            TARGET 700 1300 2000 POINT
+            STOPLOSS 65850
+        """.trimIndent()
+
+        val res2 = ai.analyzeSignalFormat(
+            rawMessage = pointMsg,
+            category = "MCX",
+            channel = "Points Desk",
+            providerMode = "on_device"
+        )
+        assertEquals("on_device_smart", res2.providerUsed)
+        assertEquals("BANKNIFTY", res2.expectedFields.symbol)
+        assertEquals("SELL", res2.expectedFields.direction)
+        assertEquals("points_from_entry1", res2.expectedFields.offsetMode)
+        assertEquals(64900.0, res2.expectedFields.entryPrice!!, 0.001)
+        assertEquals(listOf(64200.0, 63600.0, 62900.0), res2.expectedFields.targets)
+        assertEquals(65850.0, res2.expectedFields.stopLoss!!, 0.001)
+        assertTrue(res2.draft.verification.verified)
+
+        val selfTest = ai.testProviderConnection("on_device")
+        assertTrue("Offline self-test must pass", selfTest.ok)
+        assertEquals("on_device_smart", selfTest.provider)
+    }
+
+    @Test
+    fun `direct Gemini REST API uses encrypted device key fails over to flash-lite on HTTP 429 and verifies draft`() = runBlocking {
+        val ai = SignalFormatAiService(
+            geminiDirectBaseUrl = server.url("/v1beta").toString().trimEnd('/'),
+            groqKeyProvider = { "GROQ_API_KEY_DEFAULT_VALUE" },
+            runtimeCredentialsProvider = {
+                RuntimeAiCredentials(
+                    geminiDeviceApiKey = "AIzaSy_local_device_test_key",
+                    geminiDirectModel = "gemini-2.5-flash"
+                )
+            }
+        )
+
+        val innerJson = JSONObject().apply {
+            put("symbol", "GOLD")
+            put("direction", "BUY")
+            put("entry_mode", "limit")
+            put("entry_1", 72500.0)
+            put("additional_entries", JSONArray(listOf(72300.0)))
+            put("stop_loss", 71900.0)
+            put("targets", JSONArray(listOf(73000.0, 73500.0)))
+            put("offset_mode", "absolute")
+            put("sl_offset_mode", "absolute")
+            put("suggested_template_name", "Gold Direct Layout")
+            put("symbol_anchor", "SCRIPT")
+            put("direction_anchor", "SIDE")
+            put("entry_anchor", "ZONE")
+            put("stop_loss_anchor", "RISK")
+            put("targets_anchor", "BOOK")
+            put("required_keywords", JSONArray(listOf("SCRIPT", "ZONE", "RISK", "BOOK")))
+            put("explanation", "Parsed via Direct Gemini REST key.")
+        }
+        val geminiEnvelope = JSONObject().apply {
+            put(
+                "candidates",
+                JSONArray().put(
+                    JSONObject().put(
+                        "content",
+                        JSONObject().put(
+                            "parts",
+                            JSONArray().put(JSONObject().put("text", innerJson.toString()))
+                        )
+                    )
+                )
+            )
+        }
+
+        // First call (gemini-2.5-flash) hits 429 -> must fail over to gemini-2.5-flash-lite
+        server.enqueue(MockResponse().setResponseCode(429).setBody("""{"error":{"message":"Quota exceeded"}}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(geminiEnvelope.toString()))
+
+        val sample = """
+            SCRIPT: GOLD
+            SIDE: BUY
+            ZONE: 72500 / 72300
+            RISK: 71900
+            BOOK: 73000 / 73500
+        """.trimIndent()
+
+        val result = ai.analyzeSignalFormat(
+            rawMessage = sample,
+            category = "MCX",
+            channel = "Sideload Phone",
+            providerMode = "gemini_direct"
+        )
+
+        assertEquals(2, server.requestCount)
+        val req1 = server.takeRequest()
+        val req2 = server.takeRequest()
+        assertEquals("AIzaSy_local_device_test_key", req1.getHeader("x-goog-api-key"))
+        assertTrue(req1.path!!.contains("gemini-2.5-flash:generateContent"))
+        assertTrue(req2.path!!.contains("gemini-2.5-flash-lite:generateContent"))
+        assertEquals("gemini_direct", result.providerUsed)
+        assertEquals("gemini-2.5-flash-lite", result.modelUsed)
+        assertEquals("GOLD", result.expectedFields.symbol)
+        assertTrue(result.draft.verification.verified)
+    }
+
+    @Test
+    fun `local LAN OpenAI-compatible LLM retries without response_format on HTTP 400 and blocks public cleartext HTTP`() = runBlocking {
+        // 1) Localhost / LAN HTTP endpoint works and retries cleanly when response_format is rejected
+        val localUrl = server.url("").toString().trimEnd('/')
+        val ai = SignalFormatAiService(
+            groqKeyProvider = { "GROQ_API_KEY_DEFAULT_VALUE" },
+            runtimeCredentialsProvider = {
+                RuntimeAiCredentials(
+                    localLlmEnabled = true,
+                    localLlmBaseUrl = localUrl,
+                    localLlmModel = "qwen2.5:7b"
+                )
+            }
+        )
+
+        val innerJson = JSONObject().apply {
+            put("symbol", "COPPER")
+            put("direction", "SELL")
+            put("entry_mode", "limit")
+            put("entry_1", 865.0)
+            put("additional_entries", JSONArray())
+            put("stop_loss", 878.0)
+            put("targets", JSONArray(listOf(852.0, 845.0)))
+            put("offset_mode", "absolute")
+            put("sl_offset_mode", "absolute")
+            put("suggested_template_name", "Ollama Copper Layout")
+            put("symbol_anchor", "ASSET")
+            put("direction_anchor", "BIAS")
+            put("entry_anchor", "ENTRY")
+            put("stop_loss_anchor", "STOP")
+            put("targets_anchor", "EXIT")
+            put("required_keywords", JSONArray(listOf("ASSET", "ENTRY", "STOP", "EXIT")))
+            put("explanation", "Parsed by local Ollama.")
+        }
+        val ollamaResponse = JSONObject().apply {
+            put(
+                "choices",
+                JSONArray().put(
+                    JSONObject().put(
+                        "message",
+                        JSONObject().put("content", "```json\n${innerJson}\n```")
+                    )
+                )
+            )
+        }
+
+        // First request includes response_format -> simulated local model rejects with 400; retry omits response_format and succeeds!
+        server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":"response_format not supported"}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(ollamaResponse.toString()))
+
+        val msg = """
+            ASSET: COPPER
+            BIAS: SELL
+            ENTRY: 865
+            STOP: 878
+            EXIT: 852 / 845
+        """.trimIndent()
+
+        val res = ai.analyzeSignalFormat(
+            rawMessage = msg,
+            category = "MCX",
+            channel = "LAN Ollama",
+            providerMode = "local_llm"
+        )
+
+        assertEquals(2, server.requestCount)
+        val firstReq = server.takeRequest()
+        val secondReq = server.takeRequest()
+        assertEquals("/v1/chat/completions", firstReq.path)
+        assertTrue(firstReq.body.readUtf8().contains("response_format"))
+        assertFalse(secondReq.body.readUtf8().contains("response_format"))
+        assertEquals("local_llm", res.providerUsed)
+        assertEquals("qwen2.5:7b", res.modelUsed)
+        assertEquals("COPPER", res.expectedFields.symbol)
+        assertEquals("SELL", res.expectedFields.direction)
+        assertTrue(res.draft.verification.verified)
+
+        // 2) Public cleartext HTTP host MUST be rejected by transport security guard
+        val unsafePublicAi = SignalFormatAiService(
+            runtimeCredentialsProvider = {
+                RuntimeAiCredentials(
+                    localLlmEnabled = true,
+                    localLlmBaseUrl = "http://public-llm.example.com:8080",
+                    localLlmModel = "llama3.2"
+                )
+            }
+        )
+        val unsafeTest = unsafePublicAi.testProviderConnection("local_llm")
+        assertFalse("Public non-LAN cleartext HTTP must be blocked", unsafeTest.ok)
+        assertTrue(
+            "Expected HTTPS security error detail, got: ${unsafeTest.detail}",
+            unsafeTest.detail.contains("HTTPS", ignoreCase = true) || unsafeTest.detail.contains("LAN", ignoreCase = true)
+        )
+    }
+
+    @Test
+    fun `encrypted device SecretStore Groq key overrides build default and auto mode gracefully falls back to offline smart`() = runBlocking {
+        // Verify saving encrypted device keys via FormatTemplateRepository persists cleanly in SecretStore + Room
+        val savedAvail = repo.formatTemplates.saveLocalAiProviderConfig(
+            provider = "groq_ai",
+            apiKey = "gsk_saved_on_device_keystore_999",
+            model = "llama-3.1-8b-instant"
+        )
+        assertTrue(savedAvail.groqConfigured)
+        assertEquals("device_keystore", savedAvail.groqSource)
+        assertEquals("llama-3.1-8b-instant", savedAvail.groqModel)
+
+        val gemAvail = repo.formatTemplates.saveLocalAiProviderConfig(
+            provider = "gemini_ai",
+            apiKey = "AIzaSy_saved_in_keystore_777",
+            model = "gemini-2.5-flash"
+        )
+        assertTrue(gemAvail.geminiDeviceKeyConfigured)
+        assertEquals("gemini-2.5-flash", gemAvail.geminiDirectModel)
+
+        val clearedGem = repo.formatTemplates.saveLocalAiProviderConfig(
+            provider = "gemini_ai",
+            clearApiKey = true
+        )
+        assertFalse(clearedGem.geminiDeviceKeyConfigured)
+
+        // Verify resilient "auto" fallback: when all cloud & LAN endpoints fail/unavailable (e.g. offline sideloaded phone),
+        // auto mode still returns a verified result via on_device_smart instead of crashing!
+        server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":"unavailable"}"""))
+        server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":"unavailable"}"""))
+        val resilientAuto = SignalFormatAiService(
+            groqEndpoint = server.url("/openai/v1/chat/completions").toString(),
+            groqKeyProvider = { "gsk_offline_phone_test" },
+            runtimeCredentialsProvider = { RuntimeAiCredentials() }
+        )
+
+        val sample = """
+            INSTRUMENT: ZINC
+            ACTION => BUY
+            ZONE: 280 / 278
+            RISK: 274
+            BOOK: 286 / 291
+        """.trimIndent()
+
+        val autoResult = resilientAuto.analyzeSignalFormat(
+            rawMessage = sample,
+            category = "MCX",
+            channel = "Offline Auto Test",
+            providerMode = "auto"
+        )
+        assertEquals("on_device_smart", autoResult.providerUsed)
+        assertEquals("ZINC", autoResult.expectedFields.symbol)
+        assertEquals("BUY", autoResult.expectedFields.direction)
+        assertEquals(280.0, autoResult.expectedFields.entryPrice!!, 0.001)
+        assertTrue(autoResult.draft.verification.verified)
     }
 }

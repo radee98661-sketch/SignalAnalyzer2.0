@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Signal Analyzer — LAN Dashboard</title>
-  <link rel="stylesheet" href="/style.css?v=2.3">
+  <link rel="stylesheet" href="/style.css?v=2.4">
 </head>
 <body>
 <aside>
@@ -23,7 +23,7 @@
     <button data-view="logs">System Logs</button>
     <button data-view="notifications">Notification Log</button>
   </nav>
-  <p class="foot">Android Local-First • LAN v2.3</p>
+  <p class="foot">Android Local-First • LAN v2.4</p>
 </aside>
 
 <main>
@@ -301,6 +301,74 @@
       </div>
       <output id="fyers-result"></output>
     </article>
+
+    <article class="card">
+      <div class="toolbar">
+        <h2>AI Providers — Local Device, Cloud &amp; Ollama</h2>
+        <span id="ai-providers-badge" class="pill badge-blue">OFFLINE READY</span>
+      </div>
+      <p class="muted">Configure encrypted on-device AI keys (for sideloaded local phones), a LAN Ollama / LM Studio server, or verify the 100% offline on-device smart analyzer. Keys stay in Android Keystore and are never returned to browsers.</p>
+
+      <div class="backup-subhead">1. Gemini Direct API (Optional On-Device Key for Local APKs)</div>
+      <div class="form-grid" style="margin-bottom:8px">
+        <label>Gemini API Key <span id="ai-gemini-status" class="pill badge-muted" style="margin-left:6px">Firebase Only</span>
+          <input id="ai-gemini-key" type="password" placeholder="Optional personal AI Studio key (encrypted in Keystore)">
+        </label>
+        <label>Direct Model
+          <input id="ai-gemini-model" value="gemini-2.5-flash" placeholder="gemini-2.5-flash">
+        </label>
+      </div>
+      <div class="actions" style="margin-bottom:14px">
+        <button type="button" class="primary" id="ai-gemini-save">Save Gemini Key</button>
+        <button type="button" id="ai-gemini-test">Test Gemini Direct</button>
+        <button type="button" id="ai-gemini-clear" class="btn-danger" style="display:none">Clear Key</button>
+      </div>
+
+      <div class="backup-subhead">2. Groq Cloud API (Encrypted Device Key Overrides Build Default)</div>
+      <div class="form-grid" style="margin-bottom:8px">
+        <label>Groq API Key <span id="ai-groq-status" class="pill badge-muted" style="margin-left:6px">Not Set</span>
+          <input id="ai-groq-key" type="password" placeholder="gsk_... (encrypted in Keystore)">
+        </label>
+        <label>Groq Model
+          <input id="ai-groq-model" value="llama-3.3-70b-versatile" placeholder="llama-3.3-70b-versatile">
+        </label>
+      </div>
+      <div class="actions" style="margin-bottom:14px">
+        <button type="button" class="primary" id="ai-groq-save">Save Groq Key</button>
+        <button type="button" id="ai-groq-test">Test Groq</button>
+        <button type="button" id="ai-groq-clear" class="btn-danger" style="display:none">Clear Key</button>
+      </div>
+
+      <div class="backup-subhead backup-accent">3. Local / LAN LLM (Ollama, LM Studio, Termux llama.cpp)</div>
+      <div class="form-grid" style="margin-bottom:8px">
+        <label>Status <span id="ai-local-status" class="pill badge-muted" style="margin-left:6px">Disabled</span>
+          <select id="ai-local-enabled">
+            <option value="false">Disabled</option>
+            <option value="true">Enabled</option>
+          </select>
+        </label>
+        <label>Base URL (LAN HTTP or HTTPS)
+          <input id="ai-local-url" placeholder="http://192.168.1.50:11434 or http://127.0.0.1:8080">
+        </label>
+        <label>Model Name
+          <input id="ai-local-model" value="llama3.2" placeholder="llama3.2 / qwen2.5:7b">
+        </label>
+        <label>Optional Bearer Key
+          <input id="ai-local-key" type="password" placeholder="Optional — leave blank for Ollama">
+        </label>
+      </div>
+      <div class="actions" style="margin-bottom:14px">
+        <button type="button" class="primary" id="ai-local-save">Save Local LLM</button>
+        <button type="button" id="ai-local-test">Test Local LLM</button>
+      </div>
+
+      <div class="backup-subhead">4. On-Device Offline Smart Analyzer (Zero Network / Zero Keys)</div>
+      <div class="actions">
+        <button type="button" id="ai-offline-test">Verify Offline Smart Analyzer</button>
+        <button type="button" id="ai-firebase-test">Test Firebase AI Logic</button>
+      </div>
+      <output id="ai-providers-result"></output>
+    </article>
   </section>
 
   <section id="signals" class="view">
@@ -523,10 +591,13 @@
         </label>
         <label>AI Assist Engine
           <select id="ft-ai-provider">
-            <option value="auto" selected>Auto (Gemini &rarr; Groq)</option>
-            <option value="groq_first">Groq &rarr; Gemini</option>
-            <option value="gemini">Gemini AI Only</option>
-            <option value="groq">Groq AI Only</option>
+            <option value="auto" selected>Auto Smart (Cloud &rarr; Local &rarr; Offline)</option>
+            <option value="gemini">Gemini AI (Firebase / Key)</option>
+            <option value="gemini_direct">Gemini Direct Key Only</option>
+            <option value="groq">Groq AI</option>
+            <option value="local_llm">Local / LAN LLM (Ollama)</option>
+            <option value="on_device">Offline Smart (On-Device)</option>
+            <option value="groq_first">Groq &rarr; Gemini &rarr; Offline</option>
           </select>
         </label>
         <label>Load Needs-Review Sample
@@ -987,6 +1058,6 @@
   </div>
 </div>
 
-<script src="/app.js?v=2.3"></script>
+<script src="/app.js?v=2.4"></script>
 </body>
 </html>

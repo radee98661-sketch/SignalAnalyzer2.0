@@ -1038,14 +1038,7 @@ class LanDashboardServer(
             call.respondJson(
                 JSONObject().apply {
                     put("items", JSONArray(templates.map { formatTemplateToJson(it) }))
-                    put(
-                        "ai_availability",
-                        JSONObject().apply {
-                            put("gemini_available", avail.geminiAvailable)
-                            put("groq_configured", avail.groqConfigured)
-                            put("default_provider", avail.defaultProvider)
-                        }
-                    )
+                    put("ai_availability", aiAvailabilityToJson(avail))
                     put("channels", JSONArray(channels))
                     put(
                         "needs_review_samples",
@@ -1069,6 +1062,55 @@ class LanDashboardServer(
             )
         }
 
+        get("/ai-providers") {
+            if (!call.requireAuth()) return@get
+            val avail = repository.formatTemplates.getAiAvailability()
+            call.respondJson(aiAvailabilityToJson(avail))
+        }
+
+        post("/ai-providers/{provider}") {
+            if (!call.requireAuth()) return@post
+            val provider = call.parameters["provider"].orEmpty()
+            val body = call.readJsonBody() ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid JSON body.")
+            try {
+                val avail = repository.formatTemplates.saveLocalAiProviderConfig(
+                    provider = provider,
+                    apiKey = body.optNullableString("api_key"),
+                    clearApiKey = body.optBoolean("clear_api_key", false),
+                    model = if (body.has("model")) body.optString("model", "") else null,
+                    baseUrl = if (body.has("base_url")) body.optString("base_url", "") else null,
+                    enabled = if (body.has("enabled")) body.optBoolean("enabled", false) else null
+                )
+                call.respondJson(
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("ai_availability", aiAvailabilityToJson(avail))
+                    }
+                )
+            } catch (e: Exception) {
+                call.respondJsonError(HttpStatusCode.BadRequest, e.localizedMessage ?: "Failed to save AI provider.")
+            }
+        }
+
+        post("/ai-providers/{provider}/test") {
+            if (!call.requireAuth()) return@post
+            val provider = call.parameters["provider"].orEmpty()
+            try {
+                val res = repository.formatTemplates.testAiProvider(provider)
+                call.respondJson(
+                    JSONObject().apply {
+                        put("ok", res.ok)
+                        put("provider", res.provider)
+                        put("model", res.model)
+                        put("latency_ms", res.latencyMs)
+                        put("detail", res.detail)
+                    }
+                )
+            } catch (e: Exception) {
+                call.respondJsonError(HttpStatusCode.BadGateway, e.localizedMessage ?: "AI provider test failed.")
+            }
+        }
+
         post("/parser-templates/ai-provider") {
             if (!call.requireAuth()) return@post
             val body = call.readJsonBody() ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid JSON body.")
@@ -1080,6 +1122,7 @@ class LanDashboardServer(
                     put("ok", true)
                     put("default_provider", avail.defaultProvider)
                     put("groq_configured", avail.groqConfigured)
+                    put("ai_availability", aiAvailabilityToJson(avail))
                 }
             )
         }
@@ -2547,6 +2590,21 @@ class LanDashboardServer(
         put("breakeven_cycles", r.breakevenCycles)
         put("avg_breakeven_confidence", r.avgBreakevenConfidence ?: JSONObject.NULL)
         put("breakeven_confidence_tier", r.breakevenConfidenceTier ?: JSONObject.NULL)
+    }
+
+    private fun aiAvailabilityToJson(avail: com.example.ai.AiProviderAvailability): JSONObject = JSONObject().apply {
+        put("gemini_available", avail.geminiAvailable)
+        put("gemini_device_key_configured", avail.geminiDeviceKeyConfigured)
+        put("gemini_direct_model", avail.geminiDirectModel)
+        put("groq_configured", avail.groqConfigured)
+        put("groq_source", avail.groqSource)
+        put("groq_model", avail.groqModel)
+        put("local_llm_enabled", avail.localLlmEnabled)
+        put("local_llm_configured", avail.localLlmConfigured)
+        put("local_llm_base_url", avail.localLlmBaseUrl)
+        put("local_llm_model", avail.localLlmModel)
+        put("on_device_smart_available", avail.onDeviceSmartAvailable)
+        put("default_provider", avail.defaultProvider)
     }
 
     private fun formatTemplateToJson(t: SignalFormatTemplateEntity): JSONObject = JSONObject().apply {

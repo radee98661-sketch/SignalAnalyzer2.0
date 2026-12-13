@@ -599,9 +599,31 @@ class SignalRepository(
     val verificationService: VerificationService,
     val syncClient: GoogleSheetsSyncClient,
     val eventBus: EventBus,
-    val aiService: SignalFormatAiService = SignalFormatAiService()
+    aiService: SignalFormatAiService? = null
 ) {
-    val formatTemplates = FormatTemplateRepository(db, eventBus, aiService)
+    val aiService: SignalFormatAiService = aiService ?: SignalFormatAiService(
+        runtimeCredentialsProvider = { readRuntimeAiCredentials() }
+    )
+    val formatTemplates = FormatTemplateRepository(db, eventBus, this.aiService, secretStore)
+
+    private suspend fun readRuntimeAiCredentials(): com.example.ai.RuntimeAiCredentials {
+        val geminiSecrets = secretStore.getProviderSecrets("gemini_ai")
+        val groqSecrets = secretStore.getProviderSecrets("groq_ai")
+        val localSecrets = secretStore.getProviderSecrets("local_llm")
+        val geminiCfg = runCatching { JSONObject(db.coreDao().getIntegration("gemini_ai")?.configJson ?: "{}") }.getOrElse { JSONObject() }
+        val groqCfg = runCatching { JSONObject(db.coreDao().getIntegration("groq_ai")?.configJson ?: "{}") }.getOrElse { JSONObject() }
+        val localCfg = runCatching { JSONObject(db.coreDao().getIntegration("local_llm")?.configJson ?: "{}") }.getOrElse { JSONObject() }
+        return com.example.ai.RuntimeAiCredentials(
+            geminiDeviceApiKey = geminiSecrets["api_key"].orEmpty(),
+            geminiDirectModel = geminiCfg.optString("model", "gemini-2.5-flash").ifBlank { "gemini-2.5-flash" },
+            groqDeviceApiKey = groqSecrets["api_key"].orEmpty(),
+            groqModel = groqCfg.optString("model", "llama-3.3-70b-versatile").ifBlank { "llama-3.3-70b-versatile" },
+            localLlmEnabled = localCfg.optBoolean("enabled", false),
+            localLlmBaseUrl = localCfg.optString("base_url", "").trim(),
+            localLlmModel = localCfg.optString("model", "llama3.2").ifBlank { "llama3.2" },
+            localLlmApiKey = localSecrets["api_key"].orEmpty()
+        )
+    }
     private val istZone = ZoneOffset.ofHoursMinutes(5, 30)
     private val angelDateFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(istZone)
 
@@ -4709,7 +4731,7 @@ class SignalRepository(
     }
 
     companion object {
-        val SUPPORTED_PROVIDERS = setOf("google_sheets", "binance", "angel_one", "twelve_data", "fyers")
+        val SUPPORTED_PROVIDERS = setOf("google_sheets", "binance", "angel_one", "twelve_data", "fyers", "gemini_ai", "groq_ai", "local_llm")
 
         val CATEGORY_ALIASES = linkedMapOf(
             "Index Options" to listOf("index options", "indian options", "options"),

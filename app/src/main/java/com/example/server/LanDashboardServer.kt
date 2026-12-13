@@ -3,6 +3,7 @@ package com.example.server
 import com.example.data.local.IntegrationEntity
 import com.example.data.local.NotificationJoinedRow
 import com.example.data.local.RawNotificationEntity
+import com.example.data.local.SignalFormatTemplateEntity
 import com.example.data.provider.ProviderError
 import com.example.data.repository.EnrichedSignal
 import com.example.data.repository.MultiStrikeComparisonSetup
@@ -15,7 +16,11 @@ import com.example.domain.model.ChannelGroupSummary
 import com.example.domain.model.ContractExpiryOption
 import com.example.domain.model.DefaultSlCategoryRule
 import com.example.domain.model.SourceNotificationRow
+import com.example.domain.parser.CustomFormatTemplateEngine
 import com.example.domain.parser.DefaultRulesEngine
+import com.example.domain.parser.ExpectedSignalFields
+import com.example.domain.parser.FormatTemplateRuleSpec
+import com.example.domain.parser.LearnedTemplateDraft
 import com.example.domain.parser.SignalParser
 import com.example.service.BackgroundHealthTracker
 import com.example.util.JsonUtils
@@ -23,10 +28,9 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
-import io.ktor.server.application.call
 import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
-import io.ktor.server.engine.ApplicationEngine
+import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.plugins.origin
 import io.ktor.server.request.header
@@ -56,9 +60,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
-import java.time.Duration
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.time.Duration.Companion.seconds
 
 data class ServerRuntimeInfo(
     val running: Boolean,
@@ -78,7 +82,7 @@ class LanDashboardServer(
     },
     private val backgroundHealthTracker: BackgroundHealthTracker? = null
 ) {
-    private var engine: ApplicationEngine? = null
+    private var engine: EmbeddedServer<*, *>? = null
     private var currentHost: String = "127.0.0.1"
     private var currentPort: Int = 8765
     private val wsClients = AtomicInteger(0)
@@ -90,7 +94,7 @@ class LanDashboardServer(
     suspend fun actualPort(): Int {
         val eng = engine ?: return currentPort
         return try {
-            eng.resolvedConnectors().firstOrNull()?.port ?: currentPort
+            eng.engine.resolvedConnectors().firstOrNull()?.port ?: currentPort
         } catch (_: Exception) {
             currentPort
         }
@@ -103,8 +107,8 @@ class LanDashboardServer(
         currentPort = port
         val server = embeddedServer(CIO, port = port, host = bindHost) {
             install(WebSockets) {
-                pingPeriod = Duration.ofSeconds(20)
-                timeout = Duration.ofSeconds(30)
+                pingPeriod = 20.seconds
+                timeout = 30.seconds
                 maxFrameSize = 1024 * 64
                 masking = false
             }
@@ -624,7 +628,23 @@ class LanDashboardServer(
             if (!repository.updateSignal(id, edit)) {
                 return call.respondJsonError(HttpStatusCode.NotFound, "Signal not found.")
             }
-            call.respondJson(JSONObject().put("status", "updated"))
+            val resp = JSONObject().put("status", "updated")
+            val learnObj = body.optJSONObject("learn_format")
+            if (learnObj != null && learnObj.optBoolean("enabled", false)) {
+                val learned = repository.learnFormatFromQuickFix(
+                    signalId = id,
+                    edit = edit,
+                    templateName = learnObj.optString("name", ""),
+                    scope = learnObj.optString("scope", "channel"),
+                    offsetMode = learnObj.optString("offset_mode", "absolute")
+                )
+                if (learned != null) {
+                    resp.put("learned_template", formatTemplateToJson(learned.template))
+                    resp.put("reparsed_count", learned.reparsedCount)
+                    resp.put("fixed_count", learned.fixedCount)
+                }
+            }
+            call.respondJson(resp)
         }
         put("/signals/{id}") { handleUpdateSignal(call) }
         post("/signals/{id}") { handleUpdateSignal(call) }
@@ -985,17 +1005,232 @@ class LanDashboardServer(
             val body = call.readJsonBody() ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid JSON body.")
             val message = body.optString("message", "")
             val category = body.optString("category", "")
-            val rules = repository.getDefaultSlRules()
-            val forexRrConfig = DefaultRulesEngine.resolveForexRrConfig(repository.getSettings())
-            val items = SignalParser.parseSignals(message, category, slRules = rules, forexRrConfig = forexRrConfig)
-            val primaryObj = JsonUtils.parsedSignalToJsonObject(items.first())
+            val channel = body.optString("channel", "")
+            val local = repository.formatTemplates.analyzeLocally(
+                rawMessage = message,
+                category = category,
+                channel = channel
+            )
+            val items = local.currentParsed
+            val primaryObj = if (items.isNotEmpty()) {
+                JsonUtils.parsedSignalToJsonObject(items.first())
+            } else {
+                JSONObject()
+            }
             val allSignalsJson = JSONArray(items.map { JsonUtils.parsedSignalToJsonObject(it) })
             primaryObj.put("signals", allSignalsJson)
             primaryObj.put("signal_count", items.size)
+            primaryObj.put("matched_template_id", local.matchedTemplateId ?: JSONObject.NULL)
+            primaryObj.put("matched_template_name", local.matchedTemplateName ?: JSONObject.NULL)
+            primaryObj.put("matched_template_scope", local.matchedTemplateScope ?: JSONObject.NULL)
             if (items.size > 1) {
                 primaryObj.put("split_signals", JSONArray(items.map { JsonUtils.parsedSignalToJsonObject(it) }))
             }
             call.respondJson(primaryObj)
+        }
+
+        get("/parser-templates") {
+            if (!call.requireAuth()) return@get
+            val templates = repository.formatTemplates.listTemplates()
+            val avail = repository.formatTemplates.getAiAvailability()
+            val reviewSamples = repository.formatTemplates.getRecentNeedsReviewSamples(25)
+            val channels = repository.db.coreDao().getDistinctChannels()
+            call.respondJson(
+                JSONObject().apply {
+                    put("items", JSONArray(templates.map { formatTemplateToJson(it) }))
+                    put(
+                        "ai_availability",
+                        JSONObject().apply {
+                            put("gemini_available", avail.geminiAvailable)
+                            put("groq_configured", avail.groqConfigured)
+                            put("default_provider", avail.defaultProvider)
+                        }
+                    )
+                    put("channels", JSONArray(channels))
+                    put(
+                        "needs_review_samples",
+                        JSONArray(
+                            reviewSamples.map { r ->
+                                JSONObject().apply {
+                                    put("id", r.id)
+                                    put("channel", r.channel ?: "")
+                                    put("category", r.category ?: "")
+                                    put("message", r.message ?: "")
+                                    put("symbol", r.symbol ?: JSONObject.NULL)
+                                    put("direction", r.direction ?: JSONObject.NULL)
+                                    put("entry_price", r.entryPrice ?: JSONObject.NULL)
+                                    put("stop_loss", r.stopLoss ?: JSONObject.NULL)
+                                    put("parsing_explanation", r.parsingExplanation ?: "")
+                                }
+                            }
+                        )
+                    )
+                }
+            )
+        }
+
+        post("/parser-templates/ai-provider") {
+            if (!call.requireAuth()) return@post
+            val body = call.readJsonBody() ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid JSON body.")
+            val provider = body.optString("provider", "auto")
+            repository.formatTemplates.setDefaultAiProvider(provider)
+            val avail = repository.formatTemplates.getAiAvailability()
+            call.respondJson(
+                JSONObject().apply {
+                    put("ok", true)
+                    put("default_provider", avail.defaultProvider)
+                    put("groq_configured", avail.groqConfigured)
+                }
+            )
+        }
+
+        post("/parser-templates/analyze-local") {
+            if (!call.requireAuth()) return@post
+            val body = call.readJsonBody() ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid JSON body.")
+            val message = body.optString("message", "")
+            val category = body.optString("category", "")
+            val channel = body.optString("channel", "")
+            val preferOverBuiltin = body.optBoolean("prefer_over_builtin", true)
+            val expectedObj = body.optJSONObject("expected")
+            val expected = expectedObj?.let { parseExpectedFieldsJson(it) }
+            val local = repository.formatTemplates.analyzeLocally(
+                rawMessage = message,
+                category = category,
+                channel = channel,
+                expectedFields = expected,
+                preferOverBuiltin = preferOverBuiltin
+            )
+            call.respondJson(
+                JSONObject().apply {
+                    put("signals", JSONArray(local.currentParsed.map { JsonUtils.parsedSignalToJsonObject(it) }))
+                    put("matched_template_id", local.matchedTemplateId ?: JSONObject.NULL)
+                    put("matched_template_name", local.matchedTemplateName ?: JSONObject.NULL)
+                    put("matched_template_scope", local.matchedTemplateScope ?: JSONObject.NULL)
+                    put("draft", local.draft?.let { learnedDraftToJson(it) } ?: JSONObject.NULL)
+                }
+            )
+        }
+
+        post("/parser-templates/ai-analyze") {
+            if (!call.requireAuth()) return@post
+            val body = call.readJsonBody() ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid JSON body.")
+            val message = body.optString("message", "").trim()
+            if (message.isEmpty()) {
+                return@post call.respondJsonError(HttpStatusCode.BadRequest, "Message is required.")
+            }
+            val category = body.optString("category", "")
+            val channel = body.optString("channel", "")
+            val provider = body.optString("provider", "")
+            try {
+                val res = repository.formatTemplates.analyzeWithAi(
+                    rawMessage = message,
+                    category = category,
+                    channel = channel,
+                    providerOverride = provider.takeIf { it.isNotBlank() }
+                )
+                call.respondJson(
+                    JSONObject().apply {
+                        put("provider_used", res.providerUsed)
+                        put("model_used", res.modelUsed)
+                        put("suggested_name", res.suggestedName)
+                        put("explanation", res.explanation)
+                        put("expected_fields", expectedFieldsToJson(res.expectedFields))
+                        put("draft", learnedDraftToJson(res.draft))
+                    }
+                )
+            } catch (e: Exception) {
+                call.respondJsonError(HttpStatusCode.BadGateway, e.localizedMessage ?: "AI analysis failed.")
+            }
+        }
+
+        suspend fun handleSaveFormatTemplate(call: ApplicationCall, editId: Long?) {
+            if (!call.requireAuth()) return
+            val body = call.readJsonBody() ?: return call.respondJsonError(HttpStatusCode.BadRequest, "Invalid JSON body.")
+            val sampleMessage = body.optString("sample_message", "").trim()
+            val name = body.optString("name", "").trim()
+            val scope = body.optString("scope", "channel")
+            val channelName = body.optNullableString("channel_name")
+            val category = body.optNullableString("category")
+            val priority = body.optInt("priority", 100)
+            val enabled = body.optBoolean("enabled", true)
+            val source = body.optString("source", "local_learned")
+            val preferOverBuiltin = body.optBoolean("prefer_over_builtin", true)
+            val reparseNow = body.optBoolean("reparse_matching_now", true)
+
+            val expectedObj = body.optJSONObject("expected")
+            val rawRuleJson = body.optString("template_json", "").trim()
+            val draft = if (expectedObj != null && sampleMessage.isNotEmpty()) {
+                CustomFormatTemplateEngine.learnFromExample(
+                    rawMessage = sampleMessage,
+                    expected = parseExpectedFieldsJson(expectedObj),
+                    category = category.orEmpty(),
+                    channel = channelName.orEmpty(),
+                    preferOverBuiltin = preferOverBuiltin
+                )
+            } else null
+
+            val ruleSpec = when {
+                rawRuleJson.isNotEmpty() && rawRuleJson != "{}" && draft == null -> FormatTemplateRuleSpec.fromJsonString(rawRuleJson)
+                draft != null -> draft.ruleSpec
+                else -> FormatTemplateRuleSpec.fromJsonString(rawRuleJson)
+            }
+            val saved = repository.saveFormatTemplateAndReparse(
+                id = editId,
+                name = name.ifBlank { draft?.suggestedName ?: "Custom Signal Format" },
+                scope = scope,
+                channelName = channelName,
+                category = category,
+                priority = priority,
+                enabled = enabled,
+                source = source,
+                sampleMessage = sampleMessage,
+                ruleSpec = ruleSpec,
+                explanation = body.optNullableString("explanation") ?: draft?.explanation,
+                reparseMatchingNow = reparseNow
+            )
+            call.respondJson(
+                JSONObject().apply {
+                    put("ok", true)
+                    put("template", formatTemplateToJson(saved.template))
+                    put("reparsed_count", saved.reparsedCount)
+                    put("fixed_count", saved.fixedCount)
+                }
+            )
+        }
+
+        post("/parser-templates") { handleSaveFormatTemplate(call, null) }
+        put("/parser-templates/{id}") {
+            val id = call.parameters["id"]?.toLongOrNull()
+                ?: return@put call.respondJsonError(HttpStatusCode.BadRequest, "Invalid template id.")
+            handleSaveFormatTemplate(call, id)
+        }
+
+        post("/parser-templates/{id}/toggle") {
+            if (!call.requireAuth()) return@post
+            val id = call.parameters["id"]?.toLongOrNull()
+                ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid template id.")
+            val body = call.readJsonBody() ?: JSONObject()
+            val enabled = body.optBoolean("enabled", true)
+            val ok = repository.formatTemplates.toggleTemplateEnabled(id, enabled)
+            if (!ok) return@post call.respondJsonError(HttpStatusCode.NotFound, "Template not found.")
+            call.respondJson(JSONObject().put("ok", true).put("enabled", enabled))
+        }
+
+        post("/parser-templates/{id}/reparse") {
+            if (!call.requireAuth()) return@post
+            val id = call.parameters["id"]?.toLongOrNull()
+                ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid template id.")
+            val (checked, fixed) = repository.reparseScopeForTemplate(id)
+            call.respondJson(JSONObject().put("ok", true).put("checked", checked).put("fixed", fixed))
+        }
+
+        delete("/parser-templates/{id}") {
+            if (!call.requireAuth()) return@delete
+            val id = call.parameters["id"]?.toLongOrNull()
+                ?: return@delete call.respondJsonError(HttpStatusCode.BadRequest, "Invalid template id.")
+            val ok = repository.formatTemplates.deleteTemplate(id)
+            if (!ok) return@delete call.respondJsonError(HttpStatusCode.NotFound, "Template not found.")
+            call.respondJson(JSONObject().put("ok", true))
         }
 
         get("/settings") {
@@ -2312,6 +2547,71 @@ class LanDashboardServer(
         put("breakeven_cycles", r.breakevenCycles)
         put("avg_breakeven_confidence", r.avgBreakevenConfidence ?: JSONObject.NULL)
         put("breakeven_confidence_tier", r.breakevenConfidenceTier ?: JSONObject.NULL)
+    }
+
+    private fun formatTemplateToJson(t: SignalFormatTemplateEntity): JSONObject = JSONObject().apply {
+        put("id", t.id)
+        put("name", t.name)
+        put("scope", t.scope)
+        put("channel_name", t.channelName ?: JSONObject.NULL)
+        put("category", t.category ?: JSONObject.NULL)
+        put("priority", t.priority)
+        put("enabled", t.enabled == 1)
+        put("source", t.source)
+        put("sample_message", t.sampleMessage)
+        put("template_json", t.templateJson)
+        put("explanation", t.explanation ?: JSONObject.NULL)
+        put("match_count", t.matchCount)
+        put("last_matched_at", t.lastMatchedAt ?: JSONObject.NULL)
+        put("created_at", t.createdAt)
+        put("updated_at", t.updatedAt)
+    }
+
+    private fun expectedFieldsToJson(e: ExpectedSignalFields): JSONObject = JSONObject().apply {
+        put("symbol", e.symbol ?: JSONObject.NULL)
+        put("direction", e.direction ?: JSONObject.NULL)
+        put("entry_price", e.entryPrice ?: JSONObject.NULL)
+        put("additional_entries", JSONArray(e.additionalEntries))
+        put("stop_loss", e.stopLoss ?: JSONObject.NULL)
+        put("targets", JSONArray(e.targets))
+        put("option_type", e.optionType ?: JSONObject.NULL)
+        put("strike_price", e.strikePrice ?: JSONObject.NULL)
+        put("expiry_date", e.expiryDate ?: JSONObject.NULL)
+        put("entry_mode", e.entryMode)
+        put("offset_mode", e.offsetMode)
+        put("sl_offset_mode", e.slOffsetMode)
+    }
+
+    private fun parseExpectedFieldsJson(obj: JSONObject): ExpectedSignalFields = ExpectedSignalFields(
+        symbol = obj.optNullableString("symbol"),
+        direction = obj.optNullableString("direction"),
+        entryPrice = obj.optNullableDouble("entry_price"),
+        additionalEntries = parseDoubleListFlexible(obj.opt("additional_entries")),
+        stopLoss = obj.optNullableDouble("stop_loss"),
+        targets = parseDoubleListFlexible(obj.opt("targets")),
+        optionType = obj.optNullableString("option_type"),
+        strikePrice = obj.optNullableDouble("strike_price"),
+        expiryDate = obj.optNullableString("expiry_date"),
+        entryMode = obj.optNullableString("entry_mode") ?: "limit",
+        offsetMode = obj.optNullableString("offset_mode") ?: "absolute",
+        slOffsetMode = obj.optNullableString("sl_offset_mode") ?: "absolute"
+    )
+
+    private fun learnedDraftToJson(d: LearnedTemplateDraft): JSONObject = JSONObject().apply {
+        put("suggested_name", d.suggestedName)
+        put("template_json", d.ruleSpec.toJsonString())
+        put("explanation", d.explanation)
+        put(
+            "verification",
+            JSONObject().apply {
+                put("verified", d.verification.verified)
+                put("score", d.verification.score)
+                put("matched_fields", JSONArray(d.verification.matchedFields))
+                put("mismatched_fields", JSONArray(d.verification.mismatchedFields))
+                put("summary", d.verification.summary)
+                put("preview_signal", d.verification.previewSignal?.let { JsonUtils.parsedSignalToJsonObject(it) } ?: JSONObject.NULL)
+            }
+        )
     }
 
     private fun parseDoubleListFlexible(raw: Any?): List<Double> = when (raw) {

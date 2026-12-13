@@ -718,16 +718,23 @@ fun SignalsScreen(
         )
     }
 
+    val quickFixAiState by viewModel.formatAiState.collectAsStateWithLifecycle()
+    val quickFixAiAvailability by viewModel.aiAvailability.collectAsStateWithLifecycle()
+
     // Needs-Review Queue Sheet OR Single-Signal Quick-Fix Sheet
     if (showReviewQueue) {
         NeedsReviewQuickFixSheet(
             queue = needsReviewQueue,
             isQueueMode = true,
             isBusy = isBusy,
+            aiState = quickFixAiState,
+            defaultAiProvider = quickFixAiAvailability.defaultProvider,
             onDismiss = { showReviewQueue = false },
             onReparse = { viewModel.reparseSingleSignal(it) },
-            onSave = { id, payload, verify ->
-                viewModel.saveManualSignalEdit(id, payload, verifyImmediately = verify)
+            onAnalyzeWithAi = { msg, cat, ch, prov -> viewModel.analyzeFormatWithAi(msg, cat, ch, prov) },
+            onClearAiState = { viewModel.clearFormatAiState() },
+            onSave = { id, payload, verify, learnReq ->
+                viewModel.saveManualSignalEdit(id, payload, verifyImmediately = verify, learnFormat = learnReq)
             }
         )
     } else if (singleEditSignalId != null) {
@@ -737,10 +744,14 @@ fun SignalsScreen(
                 queue = listOf(target),
                 isQueueMode = false,
                 isBusy = isBusy,
+                aiState = quickFixAiState,
+                defaultAiProvider = quickFixAiAvailability.defaultProvider,
                 onDismiss = { singleEditSignalId = null },
                 onReparse = { viewModel.reparseSingleSignal(it) },
-                onSave = { id, payload, verify ->
-                    viewModel.saveManualSignalEdit(id, payload, verifyImmediately = verify)
+                onAnalyzeWithAi = { msg, cat, ch, prov -> viewModel.analyzeFormatWithAi(msg, cat, ch, prov) },
+                onClearAiState = { viewModel.clearFormatAiState() },
+                onSave = { id, payload, verify, learnReq ->
+                    viewModel.saveManualSignalEdit(id, payload, verifyImmediately = verify, learnFormat = learnReq)
                 }
             )
         }

@@ -41,7 +41,7 @@ googleServices = "4.5.0"
 credentials = "1.5.0"
 googleid = "1.1.1"
 desugarJdkLibs = "2.1.5"
-ktor = "2.3.12"
+ktor = "3.2.4"
 workRuntimeKtx = "2.10.0"
 zxingCore = "3.5.3"
 

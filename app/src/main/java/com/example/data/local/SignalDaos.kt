@@ -6,6 +6,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.RawQuery
+import androidx.room.Update
 import androidx.sqlite.db.SupportSQLiteQuery
 import kotlinx.coroutines.flow.Flow
 
@@ -677,6 +678,26 @@ interface CoreDao {
             "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
             "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
             "WHERE r.is_duplicate = 0 " +
+            "AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%') " +
+            "AND s.parsing_status <> 'teaser_linked' " +
+            "ORDER BY s.id DESC LIMIT :limit"
+    )
+    suspend fun getSignalsJoined(limit: Int = 500): List<SignalJoinedRow>
+
+    @Query(
+        "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, COALESCE(NULLIF(TRIM(s.signal_category), ''), r.category) AS category, r.title, r.message, " +
+            "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
+            "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
+            "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
+            "tr.entry_hit_at, tr.target_hit_at, tr.stop_loss_hit_at, tr.events_json, tr.detail AS trade_detail, " +
+            "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
+            "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
+            "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json, " +
+            "tr.closest_entry_price, tr.closest_entry_time, tr.closest_entry_gap, tr.missed_tp_level, tr.missed_outcome_time " +
+            "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
+            "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
+            "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
+            "WHERE r.is_duplicate = 0 " +
             "AND s.parsing_status NOT IN ('waiting_setup', 'teaser_linked') " +
             "AND s.strike_price > 0 " +
             "AND UPPER(COALESCE(s.option_type, '')) IN ('CE', 'PE') " +
@@ -1304,3 +1325,31 @@ interface ChannelGroupDao {
     @Query("DELETE FROM channel_group_members WHERE group_id = :groupId")
     suspend fun clearGroupMembers(groupId: Long): Int
 }
+
+@Dao
+interface SignalFormatTemplateDao {
+    @Query("SELECT * FROM signal_format_templates ORDER BY enabled DESC, CASE scope WHEN 'channel' THEN 0 WHEN 'category' THEN 1 ELSE 2 END ASC, priority DESC, match_count DESC, id DESC")
+    suspend fun getAllTemplates(): List<SignalFormatTemplateEntity>
+
+    @Query("SELECT * FROM signal_format_templates WHERE enabled = 1 ORDER BY CASE scope WHEN 'channel' THEN 0 WHEN 'category' THEN 1 ELSE 2 END ASC, priority DESC, match_count DESC, id DESC")
+    suspend fun getEnabledTemplates(): List<SignalFormatTemplateEntity>
+
+    @Query("SELECT * FROM signal_format_templates WHERE id = :id LIMIT 1")
+    suspend fun getTemplateById(id: Long): SignalFormatTemplateEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertTemplate(entity: SignalFormatTemplateEntity): Long
+
+    @Update
+    suspend fun updateTemplate(entity: SignalFormatTemplateEntity): Int
+
+    @Query("UPDATE signal_format_templates SET enabled = :enabled, updated_at = :updatedAt WHERE id = :id")
+    suspend fun setTemplateEnabled(id: Long, enabled: Int, updatedAt: String): Int
+
+    @Query("UPDATE signal_format_templates SET match_count = match_count + 1, last_matched_at = :matchedAt WHERE id = :id")
+    suspend fun incrementMatchCount(id: Long, matchedAt: String): Int
+
+    @Query("DELETE FROM signal_format_templates WHERE id = :id")
+    suspend fun deleteTemplateById(id: Long): Int
+}
+

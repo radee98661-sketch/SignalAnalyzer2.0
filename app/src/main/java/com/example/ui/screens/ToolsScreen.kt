@@ -58,6 +58,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.provider.OkHttpMarketDataProviders
+import com.example.ui.components.FormatTrainerTab
 import com.example.ui.components.SectionCard
 import com.example.ui.components.StatusPill
 import com.example.ui.components.formatShortTimestamp
@@ -77,7 +78,7 @@ import org.json.JSONObject
 @Composable
 fun ToolsScreen(viewModel: MainViewModel) {
     var selectedTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("Parse & Import", "Integrations", "Notifications")
+    val tabs = listOf("Parse & Train", "Integrations", "Notifications")
 
     Column(modifier = Modifier.fillMaxSize()) {
         TabRow(selectedTabIndex = selectedTab) {
@@ -91,7 +92,7 @@ fun ToolsScreen(viewModel: MainViewModel) {
             }
         }
         when (selectedTab) {
-            0 -> ParseAndImportTab(viewModel)
+            0 -> FormatTrainerTab(viewModel)
             1 -> IntegrationsTab(viewModel)
             else -> NotificationsLogTab(viewModel)
         }

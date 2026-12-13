@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Signal Analyzer — LAN Dashboard</title>
-  <link rel="stylesheet" href="/style.css?v=2.2">
+  <link rel="stylesheet" href="/style.css?v=2.3">
 </head>
 <body>
 <aside>
@@ -23,7 +23,7 @@
     <button data-view="logs">System Logs</button>
     <button data-view="notifications">Notification Log</button>
   </nav>
-  <p class="foot">Android Local-First • LAN v2.2</p>
+  <p class="foot">Android Local-First • LAN v2.3</p>
 </aside>
 
 <main>
@@ -488,10 +488,19 @@
 
   <section id="analyzer" class="view">
     <article>
-      <h2>Parse a notification safely</h2>
-      <p class="muted">Preview only — no data is saved.</p>
-      <div class="signal-filters" style="margin-bottom:8px">
-        <label>Category hint (optional)
+      <div class="toolbar" style="margin-bottom:10px">
+        <div>
+          <h2 id="ft-studio-title">Signal Format Trainer &amp; Live Analyzer</h2>
+          <p class="muted">Teach any new Telegram signal format once (locally or with Gemini / Groq AI). Saved templates automatically parse future notifications and immediately fix matching Needs-Review signals.</p>
+        </div>
+        <div class="actions">
+          <span id="ft-ai-status-pill" class="pill badge-blue">Checking AI engines...</span>
+          <button type="button" id="ft-reset-btn">New Template</button>
+        </div>
+      </div>
+
+      <div class="signal-filters" style="margin-bottom:10px">
+        <label>Category
           <select id="parse-category">
             <option value="">Auto-detect</option>
             <option value="Index Options">Index Options</option>
@@ -501,10 +510,106 @@
             <option value="Crypto">Crypto</option>
           </select>
         </label>
+        <label>Channel
+          <input id="ft-channel" list="ft-channel-list" placeholder="Exact channel name (for channel scope)">
+          <datalist id="ft-channel-list"></datalist>
+        </label>
+        <label>Template Scope
+          <select id="ft-scope">
+            <option value="channel" selected>This Channel (Default)</option>
+            <option value="category">Market Category</option>
+            <option value="global">Global (All Channels)</option>
+          </select>
+        </label>
+        <label>AI Assist Engine
+          <select id="ft-ai-provider">
+            <option value="auto" selected>Auto (Gemini &rarr; Groq)</option>
+            <option value="groq_first">Groq &rarr; Gemini</option>
+            <option value="gemini">Gemini AI Only</option>
+            <option value="groq">Groq AI Only</option>
+          </select>
+        </label>
+        <label>Load Needs-Review Sample
+          <select id="ft-review-sample">
+            <option value="">-- Pick a failing message --</option>
+          </select>
+        </label>
       </div>
-      <textarea id="parse-message" placeholder="XAUUSD SELL NOW 4073&#10;SL 4082&#10;TP 4065 4058"></textarea>
-      <button class="primary" id="parse-preview">Analyze message</button>
-      <pre id="parse-output"></pre>
+
+      <textarea id="parse-message" rows="5" placeholder="Paste any new or failing signal format here, e.g.:&#10;BUY GOLD 3750 3745&#10;TARGET 70 100 150 POINT&#10;STOPLOSS 3680"></textarea>
+
+      <div class="actions" style="margin:10px 0">
+        <button type="button" id="parse-preview">Test Current Parsers</button>
+        <button type="button" class="primary" id="ft-ai-analyze-btn">&#x2728; Analyze with AI</button>
+        <button type="button" id="ft-dry-run-btn">Auto-Learn &amp; Dry-Run</button>
+      </div>
+      <div id="ft-ai-banner" class="ft-banner" style="display:none"></div>
+
+      <div class="ft-grid">
+        <div class="ft-card">
+          <h3>Teach Expected Fields (No Regex Needed)</h3>
+          <div class="form-grid" style="margin-top:8px">
+            <label>Template Name<input id="ft-name" placeholder="e.g. MCX Gold Point Format"></label>
+            <label>Symbol<input id="ft-symbol" placeholder="GOLD / XAUUSD / NIFTY"></label>
+            <label>Direction
+              <select id="ft-direction">
+                <option value="BUY">BUY</option>
+                <option value="SELL">SELL</option>
+              </select>
+            </label>
+            <label>Entry Mode
+              <select id="ft-entry-mode">
+                <option value="limit">Limit Price(s)</option>
+                <option value="market_now">Market Now (CMP)</option>
+              </select>
+            </label>
+            <label>Entry 1<input id="ft-entry1" type="number" step="any" placeholder="Primary entry"></label>
+            <label>Extra Entries (comma)<input id="ft-extra-entries" placeholder="e.g. 3745"></label>
+            <label>Stop Loss<input id="ft-sl" type="number" step="any" placeholder="SL price"></label>
+            <label>Targets (comma)<input id="ft-targets" placeholder="TP1, TP2, TP3"></label>
+            <label>Target Offset Mode
+              <select id="ft-offset-mode">
+                <option value="absolute">Absolute Prices</option>
+                <option value="points_from_entry1">Points from Entry 1</option>
+                <option value="pips_from_entry1">Pips from Entry 1</option>
+              </select>
+            </label>
+            <label>Option Type (optional)
+              <select id="ft-option-type">
+                <option value="">None (Futures/Spot)</option>
+                <option value="CE">CE (Call)</option>
+                <option value="PE">PE (Put)</option>
+              </select>
+            </label>
+            <label>Strike (optional)<input id="ft-strike" type="number" step="any"></label>
+            <label>Expiry (optional)<input id="ft-expiry" placeholder="e.g. 2026-12-31"></label>
+          </div>
+          <div id="ft-verify-box" class="ft-verify-box" style="display:none"></div>
+          <div class="actions" style="margin-top:10px">
+            <button type="button" class="primary" id="ft-save-btn">Save Format &amp; Re-Parse Matching Signals</button>
+            <output id="ft-save-output"></output>
+          </div>
+        </div>
+
+        <div class="ft-card">
+          <div class="toolbar" style="margin-bottom:6px">
+            <h3 style="margin:0">Current Parser Preview</h3>
+            <span id="ft-parser-source-badge" class="pill badge-blue">Ready</span>
+          </div>
+          <pre id="parse-output" style="max-height:360px;overflow:auto"></pre>
+        </div>
+      </div>
+    </article>
+
+    <article>
+      <div class="toolbar" style="margin-bottom:10px">
+        <div>
+          <h2>Saved Format Templates</h2>
+          <p class="muted">Evaluated in strict priority order: Channel &rarr; Category &rarr; Global &rarr; Built-in Parser. Learned templates run 100% offline with zero latency.</p>
+        </div>
+        <button type="button" id="ft-refresh-templates">Refresh Templates</button>
+      </div>
+      <div id="ft-templates-list" class="ft-templates-grid"></div>
     </article>
   </section>
 
@@ -882,6 +987,6 @@
   </div>
 </div>
 
-<script src="/app.js?v=2.2"></script>
+<script src="/app.js?v=2.3"></script>
 </body>
 </html>

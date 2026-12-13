@@ -436,3 +436,30 @@ data class InstrumentLotSizeEntity(
     val source: String,
     @ColumnInfo(name = "updated_at") val updatedAt: String
 )
+
+@Entity(
+    tableName = "signal_format_templates",
+    indices = [
+        Index(value = ["scope", "enabled"], name = "idx_format_templates_scope"),
+        Index(value = ["channel_name"], name = "idx_format_templates_channel"),
+        Index(value = ["category"], name = "idx_format_templates_category")
+    ]
+)
+data class SignalFormatTemplateEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val name: String,
+    val scope: String = "channel", // "channel" | "category" | "global"
+    @ColumnInfo(name = "channel_name") val channelName: String? = null,
+    val category: String? = null,
+    val priority: Int = 100,
+    val enabled: Int = 1,
+    val source: String = "local_learned", // "local_learned" | "gemini_ai" | "groq_ai" | "quick_fix_learned"
+    @ColumnInfo(name = "sample_message") val sampleMessage: String = "",
+    @ColumnInfo(name = "template_json") val templateJson: String = "{}",
+    val explanation: String? = null,
+    @ColumnInfo(name = "match_count") val matchCount: Int = 0,
+    @ColumnInfo(name = "last_matched_at") val lastMatchedAt: String? = null,
+    @ColumnInfo(name = "created_at") val createdAt: String,
+    @ColumnInfo(name = "updated_at") val updatedAt: String
+)
+

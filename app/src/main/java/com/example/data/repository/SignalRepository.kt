@@ -10,8 +10,12 @@ import com.example.data.provider.MarketDataProviders
 import com.example.data.provider.OkHttpMarketDataProviders
 import com.example.data.provider.ProviderError
 import com.example.data.provider.ProviderErrorClassifier
+import com.example.ai.SignalFormatAiService
 import com.example.domain.model.*
+import com.example.domain.parser.CustomFormatTemplateEngine
 import com.example.domain.parser.DefaultRulesEngine
+import com.example.domain.parser.ExpectedSignalFields
+import com.example.domain.parser.FormatTemplateRuleSpec
 import com.example.domain.parser.SignalParser
 import com.example.domain.verification.BucketStrikeSlot
 import com.example.domain.verification.MultiStrikeComparisonRow
@@ -594,10 +598,97 @@ class SignalRepository(
     val ingestionService: SignalIngestionService,
     val verificationService: VerificationService,
     val syncClient: GoogleSheetsSyncClient,
-    val eventBus: EventBus
+    val eventBus: EventBus,
+    val aiService: SignalFormatAiService = SignalFormatAiService()
 ) {
+    val formatTemplates = FormatTemplateRepository(db, eventBus, aiService)
     private val istZone = ZoneOffset.ofHoursMinutes(5, 30)
     private val angelDateFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(istZone)
+
+    suspend fun saveFormatTemplateAndReparse(
+        id: Long? = null,
+        name: String,
+        scope: String,
+        channelName: String?,
+        category: String?,
+        priority: Int = 100,
+        enabled: Boolean = true,
+        source: String = "local_learned",
+        sampleMessage: String,
+        ruleSpec: FormatTemplateRuleSpec,
+        explanation: String? = null,
+        reparseMatchingNow: Boolean = true
+    ): SaveFormatTemplateResult {
+        return formatTemplates.saveTemplate(
+            id = id,
+            name = name,
+            scope = scope,
+            channelName = channelName,
+            category = category,
+            priority = priority,
+            enabled = enabled,
+            source = source,
+            sampleMessage = sampleMessage,
+            ruleSpec = ruleSpec,
+            explanation = explanation,
+            reparseMatchingNow = reparseMatchingNow,
+            reparseSignalCallback = { sid, runType -> reparseSignal(sid, runType) }
+        )
+    }
+
+    suspend fun reparseScopeForTemplate(templateId: Long): Pair<Int, Int> {
+        val tpl = formatTemplates.getTemplate(templateId) ?: return 0 to 0
+        val res = formatTemplates.reparseMatchingNeedsReview(tpl) { sid, runType ->
+            reparseSignal(sid, runType)
+        }
+        if (res.second > 0) {
+            eventBus.emit(AppEvent("signal.changed", null, "template_reparsed", "fixed=${res.second}", TimeUtils.utcNowIso()))
+        }
+        return res
+    }
+
+    suspend fun learnFormatFromQuickFix(
+        signalId: Long,
+        edit: SignalEditPayload,
+        templateName: String,
+        scope: String,
+        offsetMode: String = "absolute"
+    ): SaveFormatTemplateResult? {
+        val joined = db.coreDao().getSignalJoinedById(signalId) ?: return null
+        val rawMessage = joined.message.orEmpty().trim()
+        if (rawMessage.isEmpty()) return null
+        val expected = ExpectedSignalFields(
+            symbol = edit.symbol ?: joined.symbol,
+            direction = edit.direction ?: joined.direction,
+            entryPrice = edit.entryPrice ?: joined.entryPrice,
+            additionalEntries = edit.additionalEntries.orEmpty(),
+            stopLoss = edit.stopLoss,
+            targets = edit.targets.orEmpty(),
+            optionType = edit.optionType,
+            strikePrice = edit.strikePrice,
+            expiryDate = edit.expiryDate,
+            entryMode = edit.entryMode.orEmpty().ifBlank { "limit" },
+            offsetMode = offsetMode
+        )
+        val draft = CustomFormatTemplateEngine.learnFromExample(
+            rawMessage = rawMessage,
+            expected = expected,
+            category = joined.category.orEmpty(),
+            channel = joined.channel.orEmpty(),
+            preferOverBuiltin = true
+        )
+        return saveFormatTemplateAndReparse(
+            name = templateName.trim().ifBlank { draft.suggestedName },
+            scope = scope,
+            channelName = joined.channel,
+            category = joined.category,
+            source = "quick_fix_learned",
+            sampleMessage = rawMessage,
+            ruleSpec = draft.ruleSpec,
+            explanation = draft.explanation,
+            reparseMatchingNow = true
+        )
+    }
 
     suspend fun getSettings(): Map<String, String> =
         db.coreDao().getAllSettings().associate { it.key to it.value }
@@ -2178,7 +2269,13 @@ class SignalRepository(
         val rules = getDefaultSlRules()
         val origRaw = db.coreDao().getRawNotificationById(joined.rawNotificationId)
         val rawCat = origRaw?.category.orEmpty().ifBlank { joined.category.orEmpty() }
-        var items = SignalParser.parseSignals(joined.message.orEmpty(), rawCat, slRules = null, forexRrConfig = null)
+        val parseDecision = formatTemplates.parseMessage(
+            rawMessage = joined.message.orEmpty(),
+            channel = joined.channel.orEmpty(),
+            category = rawCat,
+            recordTelemetry = true
+        )
+        var items = parseDecision.signals
         val sigDt = TimeUtils.notificationInstant(joined.notificationTime, joined.receivedAt)
         val isDup = joined.isDuplicate == 1
         val now = TimeUtils.utcNowIso()

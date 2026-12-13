@@ -54,6 +54,7 @@ import com.example.ui.screens.SignalsScreen
 import com.example.ui.screens.ToolsScreen
 import com.example.ui.theme.NavySidebar
 import com.example.ui.theme.SignalAnalyzerTheme
+import com.example.ai.configureAppCheck
 import com.example.ui.viewmodel.MainViewModel
 
 private data class NavDestination(
@@ -74,6 +75,7 @@ private val TopDestinations = listOf(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
         enableEdgeToEdge()
         setContent {
             SignalAnalyzerTheme {

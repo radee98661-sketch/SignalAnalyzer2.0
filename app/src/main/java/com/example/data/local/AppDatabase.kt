@@ -33,9 +33,10 @@ import com.example.util.TimeUtils
         VerificationRunEntity::class,
         ParsingRunEntity::class,
         SystemLogEntity::class,
-        InstrumentLotSizeEntity::class
+        InstrumentLotSizeEntity::class,
+        SignalFormatTemplateEntity::class
     ],
-    version = 10,
+    version = 11,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -43,6 +44,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun marketDao(): MarketDao
     abstract fun verificationDao(): VerificationDao
     abstract fun channelGroupDao(): ChannelGroupDao
+    abstract fun formatTemplateDao(): SignalFormatTemplateDao
 
     suspend fun initializeDefaults() {
         val dao = coreDao()
@@ -105,6 +107,7 @@ abstract class AppDatabase : RoomDatabase() {
             "breakeven_threshold_value" to "50",
             "breakeven_strict_manual" to "false",
             "breakeven_min_confidence" to "60",
+            "ai_format_provider" to "auto",
             "default_sl_rules" to DefaultRulesEngine.rulesToJson(ParserConstants.defaultSlSeed())
         )
         for ((k, v) in defaults) {
@@ -279,6 +282,41 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `signal_format_templates` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `scope` TEXT NOT NULL DEFAULT 'channel',
+                        `channel_name` TEXT,
+                        `category` TEXT,
+                        `priority` INTEGER NOT NULL DEFAULT 100,
+                        `enabled` INTEGER NOT NULL DEFAULT 1,
+                        `source` TEXT NOT NULL DEFAULT 'local_learned',
+                        `sample_message` TEXT NOT NULL DEFAULT '',
+                        `template_json` TEXT NOT NULL DEFAULT '{}',
+                        `explanation` TEXT,
+                        `match_count` INTEGER NOT NULL DEFAULT 0,
+                        `last_matched_at` TEXT,
+                        `created_at` TEXT NOT NULL,
+                        `updated_at` TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `idx_format_templates_scope` ON `signal_format_templates` (`scope`, `enabled`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `idx_format_templates_channel` ON `signal_format_templates` (`channel_name`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `idx_format_templates_category` ON `signal_format_templates` (`category`)"
+                )
+            }
+        }
+
         @Volatile
         private var instance: AppDatabase? = null
 
@@ -289,7 +327,17 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     DB_NAME
                 )
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
+                    .addMigrations(
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6,
+                        MIGRATION_6_7,
+                        MIGRATION_7_8,
+                        MIGRATION_8_9,
+                        MIGRATION_9_10,
+                        MIGRATION_10_11
+                    )
                     .fallbackToDestructiveMigration(false)
                     .build()
                     .also { instance = it }

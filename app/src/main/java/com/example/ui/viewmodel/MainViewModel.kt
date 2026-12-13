@@ -4,7 +4,10 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import android.util.Log
 import com.example.SignalAnalyzerApp
+import com.example.ai.AiFormatAnalysisResult
+import com.example.ai.AiProviderAvailability
 import com.example.data.local.*
 import com.example.data.repository.EnrichedSignal
 import com.example.data.repository.OverviewData
@@ -22,9 +25,15 @@ import com.example.domain.model.FilteredChannelAnalyticsRow
 import com.example.domain.model.FilteredPnlSummary
 import com.example.domain.model.ParsedSignal
 import com.example.domain.model.SourceNotificationRow
+import com.example.domain.parser.CustomFormatTemplateEngine
 import com.example.domain.parser.DefaultRulesEngine
+import com.example.domain.parser.ExpectedSignalFields
+import com.example.domain.parser.FormatTemplateRuleSpec
+import com.example.domain.parser.LearnedTemplateDraft
 import com.example.domain.parser.SignalParser
 import com.example.domain.verification.SignalLifecyclePolicy
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import com.example.service.BackgroundHealthSnapshot
 import com.example.service.LanNetworkSnapshot
 import com.example.service.NetworkUtils
@@ -77,6 +86,19 @@ data class NotificationFilterState(
     val notificationFilter: String = "all",
     val category: String = "",
     val channel: String = ""
+)
+
+sealed interface FormatAiUiState {
+    data object Idle : FormatAiUiState
+    data class Loading(val providerLabel: String) : FormatAiUiState
+    data class Success(val result: AiFormatAnalysisResult) : FormatAiUiState
+    data class Error(val message: String) : FormatAiUiState
+}
+
+data class QuickFixLearnRequest(
+    val templateName: String,
+    val scope: String = "channel",
+    val offsetMode: String = "absolute"
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -178,6 +200,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _parsePreview = MutableStateFlow<List<ParsedSignal>>(emptyList())
     val parsePreview: StateFlow<List<ParsedSignal>> = _parsePreview.asStateFlow()
 
+    private val _parsePreviewSource = MutableStateFlow<String?>(null)
+    val parsePreviewSource: StateFlow<String?> = _parsePreviewSource.asStateFlow()
+
+    private val _formatTemplates = MutableStateFlow<List<SignalFormatTemplateEntity>>(emptyList())
+    val formatTemplates: StateFlow<List<SignalFormatTemplateEntity>> = _formatTemplates.asStateFlow()
+
+    private val _aiAvailability = MutableStateFlow(AiProviderAvailability(true, false, "auto"))
+    val aiAvailability: StateFlow<AiProviderAvailability> = _aiAvailability.asStateFlow()
+
+    private val _formatAiState = MutableStateFlow<FormatAiUiState>(FormatAiUiState.Idle)
+    val formatAiState: StateFlow<FormatAiUiState> = _formatAiState.asStateFlow()
+
+    private val _formatDraft = MutableStateFlow<LearnedTemplateDraft?>(null)
+    val formatDraft: StateFlow<LearnedTemplateDraft?> = _formatDraft.asStateFlow()
+
+    private val _needsReviewSamples = MutableStateFlow<List<SignalJoinedRow>>(emptyList())
+    val needsReviewSamples: StateFlow<List<SignalJoinedRow>> = _needsReviewSamples.asStateFlow()
+
     private val _lanToken = MutableStateFlow(container.lanAuthManager.currentBearerToken())
     val lanToken: StateFlow<String> = _lanToken.asStateFlow()
 
@@ -241,6 +281,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     "channel_group.changed" -> {
                         refreshAnalytics()
                     }
+                    "templates.changed" -> {
+                        refreshFormatTemplates()
+                    }
                     "sync.completed" -> {
                         refreshOverview()
                         refreshNotifications()
@@ -274,6 +317,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             refreshOverview()
             refreshSignals()
+            refreshFormatTemplates()
             refreshNotifications()
             refreshIntegrations()
             refreshAnalytics()
@@ -549,19 +593,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshSignals()
     }
 
-    fun saveManualSignalEdit(id: Long, edit: SignalEditPayload, verifyImmediately: Boolean = false) = viewModelScope.launch(Dispatchers.IO) {
+    fun saveManualSignalEdit(
+        id: Long,
+        edit: SignalEditPayload,
+        verifyImmediately: Boolean = false,
+        learnFormat: QuickFixLearnRequest? = null
+    ) = viewModelScope.launch(Dispatchers.IO) {
         _isBusy.value = true
         try {
             repo.updateSignal(id, edit)
+            var learnSummary = ""
+            if (learnFormat != null) {
+                val learned = repo.learnFormatFromQuickFix(
+                    signalId = id,
+                    edit = edit,
+                    templateName = learnFormat.templateName,
+                    scope = learnFormat.scope,
+                    offsetMode = learnFormat.offsetMode
+                )
+                if (learned != null) {
+                    learnSummary = " • Learned '${learned.template.name}' & fixed ${learned.fixedCount} matching signal(s)"
+                    refreshFormatTemplates()
+                }
+            }
             if (verifyImmediately) {
                 val res = repo.verificationService.processSignal(id, "manual")
                 val chart = repo.getSignalChart(id)
                 if (chart != null) {
                     _charts.value = _charts.value + (id to chart)
                 }
-                _statusMessage.value = "Saved & verified #$id → ${res.status}"
+                _statusMessage.value = "Saved & verified #$id → ${res.status}$learnSummary"
             } else {
-                _statusMessage.value = "Saved manual correction for signal #$id."
+                _statusMessage.value = "Saved manual correction for signal #$id.$learnSummary"
             }
             refreshSignals()
             refreshOverview()
@@ -573,10 +636,161 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun previewParse(message: String, category: String) = viewModelScope.launch(Dispatchers.IO) {
-        val rules = repo.getDefaultSlRules()
-        val forexRrConfig = com.example.domain.parser.DefaultRulesEngine.resolveForexRrConfig(repo.getSettings())
-        _parsePreview.value = SignalParser.parseSignals(message, category, slRules = rules, forexRrConfig = forexRrConfig)
+    fun refreshFormatTemplates() = viewModelScope.launch(Dispatchers.IO) {
+        _formatTemplates.value = repo.formatTemplates.listTemplates()
+        _aiAvailability.value = repo.formatTemplates.getAiAvailability()
+        _needsReviewSamples.value = repo.formatTemplates.getRecentNeedsReviewSamples(25)
+    }
+
+    fun setDefaultAiProvider(mode: String) = viewModelScope.launch(Dispatchers.IO) {
+        repo.formatTemplates.setDefaultAiProvider(mode)
+        _aiAvailability.value = repo.formatTemplates.getAiAvailability()
+    }
+
+    fun clearFormatAiState() {
+        _formatAiState.value = FormatAiUiState.Idle
+    }
+
+    fun previewParse(message: String, category: String, channel: String = "") = viewModelScope.launch(Dispatchers.IO) {
+        val local = repo.formatTemplates.analyzeLocally(
+            rawMessage = message,
+            category = category,
+            channel = channel
+        )
+        _parsePreview.value = local.currentParsed
+        _parsePreviewSource.value = if (local.matchedTemplateName != null) {
+            "Matched custom format '${local.matchedTemplateName}' (${local.matchedTemplateScope})"
+        } else {
+            "Built-in SignalParser"
+        }
+    }
+
+    fun buildLocalTemplateDraft(
+        message: String,
+        category: String,
+        channel: String,
+        expected: ExpectedSignalFields,
+        preferOverBuiltin: Boolean = true
+    ) = viewModelScope.launch(Dispatchers.IO) {
+        val local = repo.formatTemplates.analyzeLocally(
+            rawMessage = message,
+            category = category,
+            channel = channel,
+            expectedFields = expected,
+            preferOverBuiltin = preferOverBuiltin
+        )
+        _parsePreview.value = local.currentParsed
+        _parsePreviewSource.value = if (local.matchedTemplateName != null) {
+            "Matched custom format '${local.matchedTemplateName}' (${local.matchedTemplateScope})"
+        } else {
+            "Built-in SignalParser"
+        }
+        _formatDraft.value = local.draft
+    }
+
+    fun analyzeFormatWithAi(
+        message: String,
+        category: String,
+        channel: String,
+        providerMode: String
+    ) = viewModelScope.launch(Dispatchers.IO) {
+        val label = when (providerMode) {
+            "gemini" -> "Gemini AI"
+            "groq" -> "Groq AI"
+            "groq_first" -> "Groq → Gemini"
+            else -> "Gemini → Groq"
+        }
+        _formatAiState.value = FormatAiUiState.Loading(label)
+        try {
+            val res = repo.formatTemplates.analyzeWithAi(
+                rawMessage = message,
+                category = category,
+                channel = channel,
+                providerOverride = providerMode
+            )
+            _formatDraft.value = res.draft
+            _formatAiState.value = FormatAiUiState.Success(res)
+            val providerDisplay = if (res.providerUsed == "groq_ai") "Groq" else "Gemini"
+            _statusMessage.value = "AI analyzed format via $providerDisplay (${res.modelUsed}). Review & save!"
+        } catch (e: TimeoutCancellationException) {
+            Log.e("MainViewModel", "AI format analysis timed out", e)
+            _formatAiState.value = FormatAiUiState.Error("AI analysis timed out. Try switching provider or use Local Learn.")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e("MainViewModel", "AI format analysis failed", e)
+            _formatAiState.value = FormatAiUiState.Error(e.localizedMessage ?: "AI analysis failed.")
+        }
+    }
+
+    fun saveFormatTemplate(
+        editId: Long?,
+        name: String,
+        scope: String,
+        channelName: String,
+        category: String,
+        sampleMessage: String,
+        expected: ExpectedSignalFields,
+        source: String,
+        preferOverBuiltin: Boolean = true,
+        existingRuleSpecOverride: FormatTemplateRuleSpec? = null
+    ) = viewModelScope.launch(Dispatchers.IO) {
+        _isBusy.value = true
+        try {
+            val draft = CustomFormatTemplateEngine.learnFromExample(
+                rawMessage = sampleMessage,
+                expected = expected,
+                category = category,
+                channel = channelName,
+                preferOverBuiltin = preferOverBuiltin
+            )
+            val ruleSpec = existingRuleSpecOverride ?: draft.ruleSpec
+            val res = repo.saveFormatTemplateAndReparse(
+                id = editId,
+                name = name.trim().ifBlank { draft.suggestedName },
+                scope = scope,
+                channelName = channelName,
+                category = category,
+                source = source,
+                sampleMessage = sampleMessage,
+                ruleSpec = ruleSpec,
+                explanation = draft.explanation,
+                reparseMatchingNow = true
+            )
+            _formatDraft.value = draft
+            _statusMessage.value = "Saved '${res.template.name}' (${res.template.scope}) • Auto-fixed ${res.fixedCount} Needs-Review signal(s)"
+            refreshFormatTemplates()
+            refreshSignals()
+            refreshOverview()
+        } catch (e: Exception) {
+            _statusMessage.value = "Failed to save template: ${e.message}"
+        } finally {
+            _isBusy.value = false
+        }
+    }
+
+    fun toggleFormatTemplate(id: Long, enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) {
+        repo.formatTemplates.toggleTemplateEnabled(id, enabled)
+        refreshFormatTemplates()
+    }
+
+    fun reparseFormatTemplateScope(id: Long) = viewModelScope.launch(Dispatchers.IO) {
+        _isBusy.value = true
+        try {
+            val (checked, fixed) = repo.reparseScopeForTemplate(id)
+            _statusMessage.value = "Re-parsed $checked Needs-Review signal(s) in scope • Fixed $fixed"
+            refreshSignals()
+            refreshOverview()
+            refreshFormatTemplates()
+        } finally {
+            _isBusy.value = false
+        }
+    }
+
+    fun deleteFormatTemplate(id: Long) = viewModelScope.launch(Dispatchers.IO) {
+        repo.formatTemplates.deleteTemplate(id)
+        _statusMessage.value = "Deleted custom format template #$id."
+        refreshFormatTemplates()
     }
 
     fun importManualSignal(channel: String, category: String, message: String) = viewModelScope.launch(Dispatchers.IO) {

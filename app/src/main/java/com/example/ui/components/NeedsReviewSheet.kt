@@ -20,6 +20,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
@@ -27,6 +29,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -38,9 +41,11 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -54,6 +59,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.repository.EnrichedSignal
 import com.example.data.repository.SignalEditPayload
+import com.example.ui.viewmodel.FormatAiUiState
+import com.example.ui.viewmodel.QuickFixLearnRequest
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.CoralContainer
@@ -81,9 +88,13 @@ fun NeedsReviewQuickFixSheet(
     queue: List<EnrichedSignal>,
     isQueueMode: Boolean,
     isBusy: Boolean,
+    aiState: FormatAiUiState = FormatAiUiState.Idle,
+    defaultAiProvider: String = "auto",
     onDismiss: () -> Unit,
     onReparse: (Long) -> Unit,
-    onSave: (signalId: Long, payload: SignalEditPayload, verifyImmediately: Boolean) -> Unit
+    onAnalyzeWithAi: ((message: String, category: String, channel: String, provider: String) -> Unit)? = null,
+    onClearAiState: () -> Unit = {},
+    onSave: (signalId: Long, payload: SignalEditPayload, verifyImmediately: Boolean, learnFormat: QuickFixLearnRequest?) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var currentIndex by remember(queue.size) { mutableIntStateOf(0) }
@@ -208,6 +219,36 @@ fun NeedsReviewQuickFixSheet(
             var strike by remember(r.id, r.strikePrice) { mutableStateOf(r.strikePrice?.toString().orEmpty()) }
             var expiry by remember(r.id, r.expiryDate) { mutableStateOf(r.expiryDate.orEmpty()) }
 
+            // Save & Learn Format toggle state (passive format learning inside Quick Fix)
+            var learnFormatEnabled by remember(r.id) { mutableStateOf(false) }
+            var learnTemplateName by remember(r.id) {
+                mutableStateOf("${r.channel.orEmpty().ifBlank { r.category.orEmpty() }} Format".trim())
+            }
+            var learnScope by remember(r.id) { mutableStateOf("channel") }
+            var learnOffsetMode by remember(r.id) { mutableStateOf("absolute") }
+            var aiProvider by remember(r.id, defaultAiProvider) { mutableStateOf(defaultAiProvider) }
+
+            LaunchedEffect(r.id) {
+                onClearAiState()
+            }
+
+            LaunchedEffect(aiState) {
+                val ok = aiState as? FormatAiUiState.Success ?: return@LaunchedEffect
+                val exp = ok.result.expectedFields
+                if (!exp.symbol.isNullOrBlank()) symbol = exp.symbol
+                if (!exp.direction.isNullOrBlank()) direction = exp.direction
+                useMarketNow = exp.entryMode == "market_now" && exp.entryPrice == null
+                exp.entryPrice?.let { entry = it.toString() }
+                if (exp.additionalEntries.isNotEmpty()) extraEntries = exp.additionalEntries.joinToString(", ")
+                exp.stopLoss?.let { sl = it.toString() }
+                if (exp.targets.isNotEmpty()) targets = exp.targets.joinToString(", ")
+                exp.optionType?.let { optionType = it }
+                exp.strikePrice?.let { strike = it.toString() }
+                exp.expiryDate?.let { expiry = it }
+                learnOffsetMode = exp.offsetMode
+                if (ok.result.suggestedName.isNotBlank()) learnTemplateName = ok.result.suggestedName
+            }
+
             Column(
                 modifier = Modifier
                     .weight(1f, fill = false)
@@ -260,6 +301,61 @@ fun NeedsReviewQuickFixSheet(
                             style = MaterialTheme.typography.labelSmall,
                             color = AmberWarn
                         )
+                    }
+                }
+
+                // One-tap AI Assist bar (Gemini AI Logic + Groq API)
+                if (onAnalyzeWithAi != null && !r.message.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Button(
+                            onClick = {
+                                onAnalyzeWithAi(
+                                    r.message.orEmpty(),
+                                    r.category.orEmpty(),
+                                    r.channel.orEmpty(),
+                                    aiProvider
+                                )
+                            },
+                            enabled = aiState !is FormatAiUiState.Loading && !isBusy,
+                            modifier = Modifier.testTag("review_ai_analyze_btn")
+                        ) {
+                            if (aiState is FormatAiUiState.Loading) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = TextPrimary)
+                                Text(" Analyzing...")
+                            } else {
+                                Icon(Icons.Default.AutoAwesome, contentDescription = "Analyze with AI", modifier = Modifier.size(16.dp))
+                                Text(" AI Fill")
+                            }
+                        }
+                        listOf("auto" to "Auto", "gemini" to "Gemini", "groq" to "Groq").forEach { (k, lbl) ->
+                            FilterChip(
+                                selected = aiProvider == k,
+                                onClick = { aiProvider = k },
+                                label = { Text(lbl) }
+                            )
+                        }
+                    }
+                    when (val st = aiState) {
+                        is FormatAiUiState.Success -> {
+                            val prov = if (st.result.providerUsed == "groq_ai") "Groq" else "Gemini"
+                            Text(
+                                text = "AI ($prov • ${st.result.modelUsed}): ${st.result.explanation}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = EmeraldAccent
+                            )
+                        }
+                        is FormatAiUiState.Error -> {
+                            Text(
+                                text = "AI Error: ${st.message}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CoralRed
+                            )
+                        }
+                        else -> Unit
                     }
                 }
 
@@ -413,6 +509,82 @@ fun NeedsReviewQuickFixSheet(
                         )
                     }
                 }
+
+                // Passive Format Learning toggle inside Quick Fix
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(NavyWell)
+                        .border(1.dp, if (learnFormatEnabled) EmeraldAccent else NavyBorder, RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Save & Learn this Format",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                color = if (learnFormatEnabled) EmeraldAccent else TextPrimary
+                            )
+                            Text(
+                                "Auto-parse future calls & re-parse matching Needs-Review signals",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                        }
+                        Switch(
+                            checked = learnFormatEnabled,
+                            onCheckedChange = { learnFormatEnabled = it },
+                            modifier = Modifier.testTag("review_learn_format_switch")
+                        )
+                    }
+                    if (learnFormatEnabled) {
+                        OutlinedTextField(
+                            value = learnTemplateName,
+                            onValueChange = { learnTemplateName = it },
+                            label = { Text("Template Name") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().testTag("review_learn_name_input")
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(
+                                "channel" to "This Channel",
+                                "category" to "Category (${r.category.orEmpty()})",
+                                "global" to "Global"
+                            ).forEach { (k, lbl) ->
+                                FilterChip(
+                                    selected = learnScope == k,
+                                    onClick = { learnScope = k },
+                                    label = { Text(lbl) }
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(
+                                "absolute" to "Absolute",
+                                "points_from_entry1" to "Points",
+                                "pips_from_entry1" to "Pips"
+                            ).forEach { (k, lbl) ->
+                                FilterChip(
+                                    selected = learnOffsetMode == k,
+                                    onClick = { learnOffsetMode = k },
+                                    label = { Text(lbl) }
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             HorizontalDivider(color = NavyBorder)
@@ -441,7 +613,8 @@ fun NeedsReviewQuickFixSheet(
                                     manualReviewStatus = "resolved",
                                     revertToRawScale = true
                                 ),
-                                true
+                                true,
+                                null
                             )
                         },
                         enabled = !isBusy,
@@ -483,7 +656,14 @@ fun NeedsReviewQuickFixSheet(
                             entryMode = resolvedMode,
                             manualReviewStatus = "resolved"
                         )
-                        onSave(r.id, payload, true)
+                        val learnReq = if (learnFormatEnabled) {
+                            QuickFixLearnRequest(
+                                templateName = learnTemplateName.trim(),
+                                scope = learnScope,
+                                offsetMode = learnOffsetMode
+                            )
+                        } else null
+                        onSave(r.id, payload, true, learnReq)
                         if (isQueueMode && safeIndex < queue.lastIndex) {
                             currentIndex = safeIndex + 1
                         } else if (!isQueueMode) {

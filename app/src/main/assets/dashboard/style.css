@@ -626,3 +626,24 @@ th.sortable.sort-active{color:var(--blue)}
 .expiry-picker-status{font-size:10.5px;color:#8aa0c4;font-family:var(--mono,monospace);white-space:nowrap}
 .ms-bucket-tile{background:var(--well);border:1px solid #223354;border-radius:9px;padding:10px;display:flex;flex-direction:column;gap:6px}
 .ms-bucket-tile select{width:100%}
+.ft-grid{display:grid;grid-template-columns:1.35fr 1fr;gap:14px;margin-top:10px}
+@media (max-width:980px){.ft-grid{grid-template-columns:1fr}}
+.ft-card{background:var(--well,#0b1324);border:1px solid #223456;border-radius:10px;padding:12px}
+.ft-card h3{margin:0 0 6px;font-size:13.5px;color:#e7edf9}
+.ft-banner{margin:8px 0;padding:10px 12px;border-radius:8px;font-size:12px;line-height:1.45}
+.ft-banner-ok{background:rgba(16,185,129,0.14);border:1px solid rgba(16,185,129,0.45);color:#6ee7b7}
+.ft-banner-err{background:rgba(248,113,113,0.14);border:1px solid rgba(248,113,113,0.45);color:#fca5a5}
+.ft-verify-box{margin-top:10px;padding:9px 11px;border-radius:8px;font-size:12px;line-height:1.4}
+.ft-verify-ok{background:rgba(16,185,129,0.14);border:1px solid rgba(16,185,129,0.45);color:#6ee7b7}
+.ft-verify-warn{background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.45);color:#fcd34d}
+.ft-templates-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:12px}
+.ft-tpl-card{background:var(--well,#0b1324);border:1px solid #223456;border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:8px}
+.ft-tpl-card.disabled{opacity:0.6}
+.ft-tpl-head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
+.ft-tpl-meta{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.ft-tpl-sample{background:#070d1a;border:1px solid #1a2946;border-radius:6px;padding:7px 9px;font-family:var(--mono,monospace);font-size:11px;color:#cbd5e1;max-height:76px;overflow:auto;white-space:pre-wrap;margin:0}
+.qf-ai-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:6px 0;padding:8px 10px;border-radius:8px;background:#0b1324;border:1px solid #24375a}
+.qf-learn-card{background:#0b1324;border:1px solid #24375a;border-radius:10px;padding:10px 12px;display:grid;gap:8px}
+.qf-learn-card.active{border-color:#10b981}
+.qf-learn-head{display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer}
+

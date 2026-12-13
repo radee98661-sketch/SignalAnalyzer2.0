@@ -150,6 +150,7 @@ function refreshActiveView(wsBatch = null) {
   else if (currentView === 'notifications') notificationLog().catch(() => {});
   else if (currentView === 'market') { loadApiHealth().catch(() => {}); coverage().catch(() => {}); }
   else if (currentView === 'analytics') loadAnalytics().catch(() => {});
+  else if (currentView === 'analyzer') loadFormatTrainerView().catch(() => {});
   else if (currentView === 'logs') loadLogs().catch(() => {});
 }
 
@@ -2056,6 +2057,17 @@ async function reviewParse(id, queueIds = null) {
         ${s.parsing_explanation ? `<div style="font-size:11px;color:var(--orange)"><b>Parser:</b> ${esc(s.parsing_explanation)}</div>` : ''}
       </div>
 
+      <div class="qf-ai-bar">
+        <button type="button" class="primary" id="qf-ai-fill-btn">&#x2728; AI Fill Fields</button>
+        <select id="qf-ai-provider" style="width:auto;min-width:130px">
+          <option value="auto">Auto (Gemini &rarr; Groq)</option>
+          <option value="groq_first">Groq &rarr; Gemini</option>
+          <option value="gemini">Gemini AI</option>
+          <option value="groq">Groq AI</option>
+        </select>
+        <span id="qf-ai-msg" class="muted" style="font-size:11.5px;flex:1"></span>
+      </div>
+
       <form id="modal-fix-form" style="display:grid;gap:10px">
         <div style="display:grid;grid-template-columns:1.2fr 1fr;gap:10px;align-items:end">
           <label>Symbol<input name="symbol" value="${esc(s.symbol || '')}" placeholder="e.g. BTCUSDT, NIFTY"></label>
@@ -2093,6 +2105,33 @@ async function reviewParse(id, queueIds = null) {
           <label>Expiry<input name="expiry_date" value="${esc(s.expiry_date || '')}"></label>
         </div>` : ''}
 
+        <div class="qf-learn-card" id="qf-learn-card">
+          <label class="qf-learn-head">
+            <div>
+              <strong style="font-size:12.5px">Save &amp; Learn this Format for Future Signals</strong>
+              <div class="muted" style="font-size:11px">Learns anchors from your fix and immediately re-parses matching Needs-Review signals.</div>
+            </div>
+            <input type="checkbox" id="qf-learn-toggle" style="width:18px;height:18px">
+          </label>
+          <div id="qf-learn-fields" style="display:none;grid-template-columns:1.2fr 1fr 1fr;gap:8px">
+            <label>Template Name<input id="qf-learn-name" value="${esc(((s.channel || s.category || 'Custom') + ' Format').trim())}"></label>
+            <label>Scope
+              <select id="qf-learn-scope">
+                <option value="channel" selected>This Channel</option>
+                <option value="category">Category (${esc(s.category || 'All')})</option>
+                <option value="global">Global</option>
+              </select>
+            </label>
+            <label>Targets Mode
+              <select id="qf-learn-offset">
+                <option value="absolute" selected>Absolute</option>
+                <option value="points_from_entry1">Points</option>
+                <option value="pips_from_entry1">Pips</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
         <div class="review-drawer-foot">
           <button type="button" id="modal-reparse-btn">&#x2728; Re-parse Auto</button>
           ${s.price_scale_factor != null && s.raw_levels ? `<button type="button" id="modal-revert-scale-btn">Revert to Raw</button>` : ''}
@@ -2104,6 +2143,81 @@ async function reviewParse(id, queueIds = null) {
         <summary class="muted" style="cursor:pointer;font-size:12px">Re-parse history (${(x.history || []).length})</summary>
         <div class="table-wrap" style="margin-top:8px">${table(x.history || [], ['parsed_at', 'run_type', 'status', 'confidence', 'explanation'])}</div>
       </details>`;
+
+    const qfLearnToggle = $('#qf-learn-toggle');
+    const qfLearnFields = $('#qf-learn-fields');
+    const qfLearnCard = $('#qf-learn-card');
+    if (qfLearnToggle && qfLearnFields) {
+      qfLearnToggle.onchange = () => {
+        qfLearnFields.style.display = qfLearnToggle.checked ? 'grid' : 'none';
+        if (qfLearnCard) qfLearnCard.classList.toggle('active', qfLearnToggle.checked);
+      };
+    }
+
+    const qfAiBtn = $('#qf-ai-fill-btn');
+    if (qfAiBtn) {
+      qfAiBtn.onclick = () => busy(qfAiBtn, 'Analyzing...', async () => {
+        const msgEl = $('#qf-ai-msg');
+        if (msgEl) { msgEl.className = 'muted'; msgEl.textContent = 'Running AI format analysis on Android host...'; }
+        try {
+          const prov = $('#qf-ai-provider')?.value || 'auto';
+          const aiRes = await api('/api/v1/parser-templates/ai-analyze', {
+            method: 'POST',
+            body: JSON.stringify({
+              message: s.message || '',
+              category: s.category || '',
+              channel: s.channel || '',
+              provider: prov
+            })
+          });
+          const f = aiRes.expected_fields || {};
+          const form = $('#modal-fix-form');
+          if (form) {
+            if (f.symbol && form.symbol) form.symbol.value = f.symbol;
+            if (f.direction) {
+              curDir = String(f.direction).toUpperCase();
+              panel.querySelectorAll('[data-seg-dir]').forEach(b => {
+                b.classList.remove('active-buy', 'active-sell');
+                if (b.dataset.segDir === curDir) b.classList.add(curDir === 'BUY' ? 'active-buy' : 'active-sell');
+              });
+            }
+            useMarketNow = f.entry_mode === 'market_now' && f.entry_price == null;
+            const mktB = $('#qf-market-now-btn');
+            const entI = $('#qf-entry-input');
+            if (mktB) mktB.classList.toggle('active-mkt', useMarketNow);
+            if (entI) {
+              entI.disabled = useMarketNow;
+              entI.value = useMarketNow ? '' : (f.entry_price ?? '');
+            }
+            if (form.stop_loss && f.stop_loss != null) form.stop_loss.value = f.stop_loss;
+            if (form.targets && Array.isArray(f.targets) && f.targets.length) form.targets.value = f.targets.join(', ');
+            if (form.additional_entries && Array.isArray(f.additional_entries) && f.additional_entries.length) {
+              form.additional_entries.value = f.additional_entries.join(', ');
+            }
+            if (isOpt) {
+              if (f.option_type) {
+                curOptType = String(f.option_type).toUpperCase();
+                panel.querySelectorAll('[data-seg-opt]').forEach(b => {
+                  b.classList.remove('active-buy', 'active-sell');
+                  if (b.dataset.segOpt === curOptType) b.classList.add(curOptType === 'CE' ? 'active-buy' : 'active-sell');
+                });
+              }
+              if (form.strike_price && f.strike_price != null) form.strike_price.value = f.strike_price;
+              if (form.expiry_date && f.expiry_date) form.expiry_date.value = f.expiry_date;
+            }
+          }
+          if ($('#qf-learn-offset') && f.offset_mode) $('#qf-learn-offset').value = f.offset_mode;
+          if ($('#qf-learn-name') && aiRes.suggested_name) $('#qf-learn-name').value = aiRes.suggested_name;
+          const provLabel = aiRes.provider_used === 'groq_ai' ? 'Groq' : 'Gemini';
+          if (msgEl) {
+            msgEl.className = 'green';
+            msgEl.textContent = `${provLabel} (${aiRes.model_used}): ${aiRes.explanation || 'Fields filled'}`;
+          }
+        } catch (err) {
+          if (msgEl) { msgEl.className = 'red'; msgEl.textContent = `AI Error: ${err.message}`; }
+        }
+      });
+    }
 
     panel.querySelectorAll('[data-seg-dir]').forEach(btn => {
       btn.onclick = () => {
@@ -2170,8 +2284,23 @@ async function reviewParse(id, queueIds = null) {
           entry_mode: useMarketNow ? 'market_now' : (entryNum != null ? 'limit' : (s.entry_mode || 'limit')),
           manual_review_status: 'resolved',
         };
-        await api(`/api/v1/signals/${s.id}`, { method: 'PUT', body: JSON.stringify(payload) });
+        if ($('#qf-learn-toggle')?.checked) {
+          payload.learn_format = {
+            enabled: true,
+            name: $('#qf-learn-name')?.value || '',
+            scope: $('#qf-learn-scope')?.value || 'channel',
+            offset_mode: $('#qf-learn-offset')?.value || 'absolute'
+          };
+        }
+        const updRes = await api(`/api/v1/signals/${s.id}`, { method: 'PUT', body: JSON.stringify(payload) });
         await api(`/api/v1/signals/${s.id}/verify`, { method: 'POST' }).catch(() => {});
+        if (updRes && updRes.learned_template) {
+          const msgEl = $('#qf-ai-msg');
+          if (msgEl) {
+            msgEl.className = 'green';
+            msgEl.textContent = `Learned '${updRes.learned_template.name}' • Auto-fixed ${updRes.fixed_count || 0} matching signal(s)`;
+          }
+        }
         await refreshActiveView();
         if (reviewQueueMode) {
           reviewQueueIds = reviewQueueIds.filter(qId => qId !== s.id);
@@ -3990,6 +4119,7 @@ function show(view) {
   ({
     overview, inbox: loadInboxView, notifications: notificationLog, integrations, signals: () => loadSignals(),
     multistrike: loadMultiStrikeView,
+    analyzer: loadFormatTrainerView,
     market: async () => { await loadApiHealth(); await coverage(); updateProviderUI(); },
     analytics: loadAnalytics, logs: loadLogs,
     settings: async () => {
@@ -4341,10 +4471,326 @@ $('#instrument-form').onsubmit = async e => {
   $('#instruments').innerHTML = table(x, ['trading_symbol', 'instrument_token', 'exchange_segment', 'instrument_type', 'expiry', 'strike', 'lot_size']);
 };
 
+let ftEditingId = null;
+let ftLastSource = 'local_learned';
+let ftReviewSamplesCache = [];
+let ftTemplatesCache = [];
+
+function ftParseNumList(str) {
+  return String(str || '').split(/[,/\s]+/).map(v => v.trim()).filter(Boolean).map(Number).filter(n => !isNaN(n));
+}
+
+function ftReadExpectedFields() {
+  const mode = $('#ft-entry-mode')?.value || 'limit';
+  const e1Val = $('#ft-entry1')?.value;
+  const slVal = $('#ft-sl')?.value;
+  const strikeVal = $('#ft-strike')?.value;
+  return {
+    symbol: ($('#ft-symbol')?.value || '').trim().toUpperCase() || null,
+    direction: ($('#ft-direction')?.value || 'BUY').trim().toUpperCase(),
+    entry_mode: mode,
+    entry_price: mode === 'market_now' ? null : (e1Val !== '' && e1Val != null ? Number(e1Val) : null),
+    additional_entries: ftParseNumList($('#ft-extra-entries')?.value),
+    stop_loss: slVal !== '' && slVal != null ? Number(slVal) : null,
+    targets: ftParseNumList($('#ft-targets')?.value),
+    offset_mode: $('#ft-offset-mode')?.value || 'absolute',
+    option_type: ($('#ft-option-type')?.value || '').trim().toUpperCase() || null,
+    strike_price: strikeVal !== '' && strikeVal != null ? Number(strikeVal) : null,
+    expiry_date: ($('#ft-expiry')?.value || '').trim() || null
+  };
+}
+
+function ftApplyExpectedFields(f) {
+  if (!f) return;
+  if ($('#ft-symbol') && f.symbol) $('#ft-symbol').value = f.symbol;
+  if ($('#ft-direction') && f.direction) $('#ft-direction').value = String(f.direction).toUpperCase();
+  if ($('#ft-entry-mode') && f.entry_mode) $('#ft-entry-mode').value = f.entry_mode;
+  if ($('#ft-entry1')) $('#ft-entry1').value = f.entry_price != null ? f.entry_price : '';
+  if ($('#ft-extra-entries')) $('#ft-extra-entries').value = Array.isArray(f.additional_entries) ? f.additional_entries.join(', ') : '';
+  if ($('#ft-sl')) $('#ft-sl').value = f.stop_loss != null ? f.stop_loss : '';
+  if ($('#ft-targets')) $('#ft-targets').value = Array.isArray(f.targets) ? f.targets.join(', ') : '';
+  if ($('#ft-offset-mode') && f.offset_mode) $('#ft-offset-mode').value = f.offset_mode;
+  if ($('#ft-option-type')) $('#ft-option-type').value = f.option_type || '';
+  if ($('#ft-strike')) $('#ft-strike').value = f.strike_price != null ? f.strike_price : '';
+  if ($('#ft-expiry')) $('#ft-expiry').value = f.expiry_date || '';
+}
+
+function ftRenderVerification(draft) {
+  const box = $('#ft-verify-box');
+  if (!box) return;
+  if (!draft || !draft.verification) { box.style.display = 'none'; return; }
+  const v = draft.verification;
+  box.style.display = 'block';
+  box.className = `ft-verify-box ${v.verified ? 'ft-verify-ok' : 'ft-verify-warn'}`;
+  box.innerHTML = `<strong>${v.verified ? '&#x2705;' : '&#x26A0;'} ${esc(v.summary || '')}</strong><div style="margin-top:4px;opacity:.9">${esc(draft.explanation || '')}</div>`;
+}
+
+function ftResetForm() {
+  ftEditingId = null;
+  ftLastSource = 'local_learned';
+  if ($('#ft-studio-title')) $('#ft-studio-title').textContent = 'Signal Format Trainer & Live Analyzer';
+  ['ft-name', 'ft-symbol', 'ft-entry1', 'ft-extra-entries', 'ft-sl', 'ft-targets', 'ft-strike', 'ft-expiry'].forEach(id => {
+    const el = $('#' + id);
+    if (el) el.value = '';
+  });
+  if ($('#ft-direction')) $('#ft-direction').value = 'BUY';
+  if ($('#ft-entry-mode')) $('#ft-entry-mode').value = 'limit';
+  if ($('#ft-offset-mode')) $('#ft-offset-mode').value = 'absolute';
+  if ($('#ft-option-type')) $('#ft-option-type').value = '';
+  if ($('#ft-verify-box')) $('#ft-verify-box').style.display = 'none';
+  if ($('#ft-ai-banner')) $('#ft-ai-banner').style.display = 'none';
+  if ($('#ft-save-output')) $('#ft-save-output').textContent = '';
+}
+
+function ftRenderTemplates(items) {
+  const host = $('#ft-templates-list');
+  if (!host) return;
+  if (!items || !items.length) {
+    host.innerHTML = '<p class="muted">No custom signal formats saved yet. Paste a message above or toggle "Save &amp; Learn" inside Quick Fix.</p>';
+    return;
+  }
+  const sourceBadge = src => {
+    if (src === 'gemini_ai') return '<span class="pill badge-blue">Gemini AI</span>';
+    if (src === 'groq_ai') return '<span class="pill badge-green">Groq AI</span>';
+    if (src === 'quick_fix_learned') return '<span class="pill badge-orange">Quick Fix</span>';
+    return '<span class="pill">Local Learned</span>';
+  };
+  const scopeLabel = t => {
+    if (t.scope === 'channel') return `Channel: ${t.channel_name || '?'}`;
+    if (t.scope === 'category') return `Category: ${t.category || '?'}`;
+    return 'Global (All Channels)';
+  };
+  host.innerHTML = items.map(t => `
+    <div class="ft-tpl-card ${t.enabled ? '' : 'disabled'}" data-ft-id="${t.id}">
+      <div class="ft-tpl-head">
+        <div>
+          <strong>${esc(t.name)}</strong>
+          <div class="muted" style="font-size:11.5px;color:#93c5fd">${esc(scopeLabel(t))}</div>
+        </div>
+        <label style="display:flex;align-items:center;gap:5px;font-size:11px;cursor:pointer">
+          <input type="checkbox" class="ft-toggle-cb" data-id="${t.id}" ${t.enabled ? 'checked' : ''}> Active
+        </label>
+      </div>
+      <div class="ft-tpl-meta">
+        ${sourceBadge(t.source)}
+        <span class="pill badge-green">Matched ${t.match_count || 0}</span>
+        ${t.last_matched_at ? `<span class="muted" style="font-size:10.5px">Last: ${esc(fmtDateTime(t.last_matched_at))}</span>` : ''}
+      </div>
+      ${t.explanation ? `<div class="muted" style="font-size:11.5px">${esc(t.explanation)}</div>` : ''}
+      ${t.sample_message ? `<pre class="ft-tpl-sample">${esc(t.sample_message)}</pre>` : ''}
+      <div class="actions" style="margin-top:auto">
+        <button type="button" class="ch-btn ft-load-btn" data-id="${t.id}">Load</button>
+        <button type="button" class="ch-btn ft-reparse-btn" data-id="${t.id}">Re-Parse Scope</button>
+        <button type="button" class="ch-btn btn-danger ft-delete-btn" data-id="${t.id}">Delete</button>
+      </div>
+    </div>
+  `).join('');
+
+  host.querySelectorAll('.ft-toggle-cb').forEach(cb => {
+    cb.onchange = async () => {
+      await api(`/api/v1/parser-templates/${cb.dataset.id}/toggle`, {
+        method: 'POST',
+        body: JSON.stringify({ enabled: cb.checked })
+      });
+      await loadFormatTrainerView();
+    };
+  });
+  host.querySelectorAll('.ft-load-btn').forEach(btn => {
+    btn.onclick = () => {
+      const tpl = ftTemplatesCache.find(x => String(x.id) === String(btn.dataset.id));
+      if (!tpl) return;
+      ftEditingId = tpl.id;
+      ftLastSource = tpl.source || 'local_learned';
+      if ($('#ft-studio-title')) $('#ft-studio-title').textContent = `Edit Format Template #${tpl.id}`;
+      if ($('#ft-name')) $('#ft-name').value = tpl.name || '';
+      if ($('#ft-scope')) $('#ft-scope').value = tpl.scope || 'channel';
+      if ($('#ft-channel')) $('#ft-channel').value = tpl.channel_name || '';
+      if ($('#parse-category') && tpl.category) $('#parse-category').value = tpl.category;
+      if ($('#parse-message')) $('#parse-message').value = tpl.sample_message || '';
+      try {
+        const spec = JSON.parse(tpl.template_json || '{}');
+        if ($('#ft-offset-mode') && spec.offset_mode) $('#ft-offset-mode').value = spec.offset_mode;
+      } catch (_) {}
+      $('#parse-preview')?.click();
+    };
+  });
+  host.querySelectorAll('.ft-reparse-btn').forEach(btn => {
+    btn.onclick = () => busy(btn, 'Re-parsing...', async () => {
+      const r = await api(`/api/v1/parser-templates/${btn.dataset.id}/reparse`, { method: 'POST' });
+      if ($('#ft-save-output')) $('#ft-save-output').textContent = `Checked ${r.checked || 0} Needs-Review signals • Fixed ${r.fixed || 0}`;
+      await loadFormatTrainerView();
+    });
+  });
+  host.querySelectorAll('.ft-delete-btn').forEach(btn => {
+    btn.onclick = async () => {
+      if (!confirm('Delete this learned format template?')) return;
+      await api(`/api/v1/parser-templates/${btn.dataset.id}`, { method: 'DELETE' });
+      await loadFormatTrainerView();
+    };
+  });
+}
+
+async function loadFormatTrainerView() {
+  try {
+    const res = await api('/api/v1/parser-templates');
+    ftTemplatesCache = res.items || [];
+    ftReviewSamplesCache = res.needs_review_samples || [];
+    const avail = res.ai_availability || {};
+    const statusPill = $('#ft-ai-status-pill');
+    if (statusPill) {
+      statusPill.className = `pill ${avail.groq_configured ? 'badge-green' : 'badge-blue'}`;
+      statusPill.textContent = avail.groq_configured ? 'Gemini + Groq Ready' : 'Gemini Ready • Groq key optional';
+    }
+    if ($('#ft-ai-provider') && avail.default_provider) {
+      $('#ft-ai-provider').value = avail.default_provider;
+    }
+    const chList = $('#ft-channel-list');
+    if (chList && Array.isArray(res.channels)) {
+      chList.innerHTML = res.channels.map(c => `<option value="${esc(c)}"></option>`).join('');
+    }
+    const sampleSel = $('#ft-review-sample');
+    if (sampleSel) {
+      sampleSel.innerHTML = '<option value="">-- Pick a failing message (' + ftReviewSamplesCache.length + ') --</option>' +
+        ftReviewSamplesCache.map(s => `<option value="${s.id}">#${s.id} [${esc(s.channel || s.category || 'Unknown')}] ${esc((s.message || '').replace(/\s+/g, ' ').slice(0, 68))}</option>`).join('');
+    }
+    ftRenderTemplates(ftTemplatesCache);
+  } catch (err) {
+    if ($('#ft-templates-list')) $('#ft-templates-list').innerHTML = `<p class="red">Failed to load templates: ${esc(err.message)}</p>`;
+  }
+}
+
+if ($('#ft-reset-btn')) $('#ft-reset-btn').onclick = ftResetForm;
+if ($('#ft-refresh-templates')) $('#ft-refresh-templates').onclick = () => loadFormatTrainerView();
+if ($('#ft-ai-provider')) {
+  $('#ft-ai-provider').onchange = async () => {
+    await api('/api/v1/parser-templates/ai-provider', {
+      method: 'POST',
+      body: JSON.stringify({ provider: $('#ft-ai-provider').value })
+    }).catch(() => {});
+  };
+}
+if ($('#ft-review-sample')) {
+  $('#ft-review-sample').onchange = () => {
+    const id = $('#ft-review-sample').value;
+    const item = ftReviewSamplesCache.find(x => String(x.id) === String(id));
+    if (!item) return;
+    if ($('#parse-message')) $('#parse-message').value = item.message || '';
+    if ($('#ft-channel')) $('#ft-channel').value = item.channel || '';
+    if ($('#parse-category') && item.category) $('#parse-category').value = item.category;
+    ftApplyExpectedFields({
+      symbol: item.symbol,
+      direction: item.direction || 'BUY',
+      entry_price: item.entry_price,
+      stop_loss: item.stop_loss
+    });
+    $('#parse-preview')?.click();
+  };
+}
+
 $('#parse-preview').onclick = async () => {
-  const res = await api('/api/v1/parse', { method: 'POST', body: JSON.stringify({ message: $('#parse-message').value, category: $('#parse-category')?.value || '' }) });
+  const res = await api('/api/v1/parse', {
+    method: 'POST',
+    body: JSON.stringify({
+      message: $('#parse-message').value,
+      category: $('#parse-category')?.value || '',
+      channel: $('#ft-channel')?.value || ''
+    })
+  });
+  const srcBadge = $('#ft-parser-source-badge');
+  if (srcBadge) {
+    if (res.matched_template_name) {
+      srcBadge.className = 'pill badge-green';
+      srcBadge.textContent = `Template: ${res.matched_template_name} (${res.matched_template_scope})`;
+    } else {
+      srcBadge.className = 'pill badge-blue';
+      srcBadge.textContent = 'Built-in Parser';
+    }
+  }
   $('#parse-output').textContent = JSON.stringify(res, null, 2);
 };
+
+if ($('#ft-dry-run-btn')) {
+  $('#ft-dry-run-btn').onclick = () => busy($('#ft-dry-run-btn'), 'Testing...', async () => {
+    const res = await api('/api/v1/parser-templates/analyze-local', {
+      method: 'POST',
+      body: JSON.stringify({
+        message: $('#parse-message').value,
+        category: $('#parse-category')?.value || '',
+        channel: $('#ft-channel')?.value || '',
+        expected: ftReadExpectedFields()
+      })
+    });
+    if (res.draft && res.draft.suggested_name && !$('#ft-name').value.trim()) {
+      $('#ft-name').value = res.draft.suggested_name;
+    }
+    ftRenderVerification(res.draft);
+    $('#parse-output').textContent = JSON.stringify(res, null, 2);
+  });
+}
+
+if ($('#ft-ai-analyze-btn')) {
+  $('#ft-ai-analyze-btn').onclick = () => busy($('#ft-ai-analyze-btn'), 'Analyzing with AI...', async () => {
+    const banner = $('#ft-ai-banner');
+    if (banner) banner.style.display = 'none';
+    try {
+      const res = await api('/api/v1/parser-templates/ai-analyze', {
+        method: 'POST',
+        body: JSON.stringify({
+          message: $('#parse-message').value,
+          category: $('#parse-category')?.value || '',
+          channel: $('#ft-channel')?.value || '',
+          provider: $('#ft-ai-provider')?.value || 'auto'
+        })
+      });
+      ftLastSource = res.provider_used || 'gemini_ai';
+      ftApplyExpectedFields(res.expected_fields);
+      if ($('#ft-name') && res.suggested_name) $('#ft-name').value = res.suggested_name;
+      ftRenderVerification(res.draft);
+      const provLabel = res.provider_used === 'groq_ai' ? 'Groq AI' : 'Gemini AI';
+      if (banner) {
+        banner.style.display = 'block';
+        banner.className = 'ft-banner ft-banner-ok';
+        banner.innerHTML = `<strong>&#x2728; ${esc(provLabel)} (${esc(res.model_used || '')}):</strong> ${esc(res.explanation || '')}`;
+      }
+      $('#parse-output').textContent = JSON.stringify(res, null, 2);
+    } catch (err) {
+      if (banner) {
+        banner.style.display = 'block';
+        banner.className = 'ft-banner ft-banner-err';
+        banner.textContent = `AI Analysis Error: ${err.message}`;
+      }
+    }
+  });
+}
+
+if ($('#ft-save-btn')) {
+  $('#ft-save-btn').onclick = () => busy($('#ft-save-btn'), 'Saving & Re-parsing...', async () => {
+    const out = $('#ft-save-output');
+    try {
+      const payload = {
+        name: $('#ft-name')?.value || '',
+        scope: $('#ft-scope')?.value || 'channel',
+        channel_name: $('#ft-channel')?.value || '',
+        category: $('#parse-category')?.value || '',
+        sample_message: $('#parse-message')?.value || '',
+        source: ftLastSource || 'local_learned',
+        expected: ftReadExpectedFields(),
+        reparse_matching_now: true
+      };
+      const url = ftEditingId ? `/api/v1/parser-templates/${ftEditingId}` : '/api/v1/parser-templates';
+      const method = ftEditingId ? 'PUT' : 'POST';
+      const res = await api(url, { method, body: JSON.stringify(payload) });
+      ftEditingId = null;
+      if ($('#ft-studio-title')) $('#ft-studio-title').textContent = 'Signal Format Trainer & Live Analyzer';
+      if (out) {
+        out.textContent = `Saved '${res.template?.name || 'Template'}' • Checked ${res.reparsed_count || 0} & fixed ${res.fixed_count || 0} Needs-Review signals`;
+      }
+      await loadFormatTrainerView();
+    } catch (err) {
+      if (out) out.textContent = `Error: ${err.message}`;
+    }
+  });
+}
 
 $('#settings-form').onsubmit = async e => {
   e.preventDefault();

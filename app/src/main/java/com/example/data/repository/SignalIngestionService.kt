@@ -12,6 +12,7 @@ import com.example.domain.model.AppEvent
 import com.example.domain.model.DefaultSlCategoryRule
 import com.example.domain.model.ParsedSignal
 import com.example.domain.model.SourceNotificationRow
+import com.example.domain.parser.CustomFormatTemplateEngine
 import com.example.domain.parser.DefaultRulesEngine
 import com.example.domain.parser.SignalParser
 import com.example.domain.verification.OptionsContractHelper
@@ -43,10 +44,30 @@ class SignalIngestionService(
         val channel = row.channel.trim()
         val slRules = getDefaultSlRules()
 
+        var matchedTemplateId: Long? = null
         var parsedItems = if (!preParsed.isNullOrEmpty()) {
             preParsed.map { it.copy(entryMode = it.entryMode.ifBlank { "limit" }) }
         } else {
-            SignalParser.parseSignals(row.message, rawCat, slRules = null, forexRrConfig = null)
+            val builtin = SignalParser.parseSignals(row.message, rawCat, slRules = null, forexRrConfig = null)
+            val enabledTemplates = runCatching { db.formatTemplateDao().getEnabledTemplates() }.getOrDefault(emptyList())
+            val templateMatch = if (enabledTemplates.isNotEmpty()) {
+                CustomFormatTemplateEngine.parseWithTemplates(
+                    rawMessage = row.message,
+                    channel = channel,
+                    category = rawCat,
+                    templates = enabledTemplates,
+                    builtinResults = builtin
+                )
+            } else null
+            if (templateMatch != null) {
+                matchedTemplateId = templateMatch.template.id
+                templateMatch.signals
+            } else {
+                builtin
+            }
+        }
+        if (matchedTemplateId != null) {
+            runCatching { db.formatTemplateDao().incrementMatchCount(matchedTemplateId, TimeUtils.utcNowIso()) }
         }
 
         parsedItems = parsedItems.map { item ->

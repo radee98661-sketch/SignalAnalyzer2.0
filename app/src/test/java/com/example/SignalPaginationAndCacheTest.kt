@@ -1,0 +1,327 @@
+package com.example
+
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.AppDatabase
+import com.example.data.local.InMemorySecretStore
+import com.example.data.local.RawNotificationEntity
+import com.example.data.local.SignalEntity
+import com.example.data.local.TradeResultEntity
+import com.example.data.provider.GoogleSheetsSyncClient
+import com.example.data.provider.MarketDataProviders
+import com.example.data.repository.EventBus
+import com.example.data.repository.SignalIngestionService
+import com.example.data.repository.SignalRepository
+import com.example.data.repository.VerificationService
+import com.example.domain.model.AppEvent
+import com.example.domain.model.Candle
+import com.example.domain.model.LegResult
+import com.example.domain.model.TradeEvent
+import com.example.server.LanAuthManager
+import com.example.server.LanDashboardServer
+import com.example.util.JsonUtils
+import com.example.util.TimeUtils
+import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.time.Instant
+import java.util.concurrent.TimeUnit
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class SignalPaginationAndCacheTest {
+
+    private lateinit var db: AppDatabase
+    private lateinit var eventBus: EventBus
+    private lateinit var repository: SignalRepository
+    private lateinit var authManager: LanAuthManager
+    private lateinit var server: LanDashboardServer
+    private lateinit var client: OkHttpClient
+    private var port: Int = 0
+
+    private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    private val stubProviders = object : MarketDataProviders {
+        override suspend fun fetchBinanceCandles(symbol: String, interval: String, start: Instant, end: Instant, config: Map<String, Any?>) = emptyList<Candle>()
+        override suspend fun fetchTwelveDataCandles(symbol: String, interval: String, start: Instant?, end: Instant?, config: Map<String, Any?>, apiKey: String) = emptyList<Candle>() to 0.0
+        override suspend fun authenticateAngelOne(secrets: Map<String, String>, forceRefresh: Boolean) = "jwt" to TimeUtils.utcNowIso()
+        override suspend fun searchAngelScrip(jwtToken: String, apiKey: String, exchange: String, searchSymbol: String) = emptyList<JSONObject>()
+        override suspend fun fetchAngelCandles(jwtToken: String, apiKey: String, exchange: String, symbolToken: String, interval: String, startIstFormatted: String, endIstFormatted: String) = emptyList<Candle>()
+        override suspend fun downloadAngelScripMaster() = JSONArray()
+    }
+
+    @Before
+    fun setUp(): Unit = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        db = Room.inMemoryDatabaseBuilder(ctx, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        db.initializeDefaults()
+        val secretStore = InMemorySecretStore()
+        authManager = LanAuthManager(secretStore, maxFailuresPerMinute = 10)
+        eventBus = EventBus()
+        val ingestion = SignalIngestionService(db, eventBus)
+        val verification = VerificationService(db, secretStore, stubProviders, eventBus)
+        val syncClient = GoogleSheetsSyncClient(db, secretStore, ingestion, eventBus)
+        repository = SignalRepository(ctx, db, secretStore, stubProviders, ingestion, verification, syncClient, eventBus)
+
+        server = LanDashboardServer(
+            repository = repository,
+            authManager = authManager,
+            assetLoader = { name -> "<html>$name</html>".toByteArray() }
+        )
+        server.start("127.0.0.1", 0)
+        port = server.actualPort()
+        client = OkHttpClient.Builder().readTimeout(10, TimeUnit.SECONDS).build()
+    }
+
+    @After
+    fun tearDown() {
+        server.stop()
+        db.close()
+    }
+
+    private var seedCounter = 0
+
+    private suspend fun seedSignals(count: Int): List<Long> {
+        val core = db.coreDao()
+        val verificationDao = db.verificationDao()
+        val baseTime = Instant.parse("2026-06-01T10:00:00Z")
+        val ids = mutableListOf<Long>()
+        for (i in 1..count) {
+            seedCounter += 1
+            val ts = baseTime.minusSeconds(seedCounter * 60L).toString()
+            val isReview = i % 15 == 0
+            val sym = if (i == count) "UNIQUEGOLD" else if (i % 2 == 0) "XAUUSD" else "BTCUSDT"
+            val cat = if (i % 2 == 0) "Forex" else "Crypto"
+            val chan = if (i % 2 == 0) "Forex VIP" else "Crypto Alpha"
+            val rawId = core.insertRawNotification(
+                RawNotificationEntity(
+                    receivedAt = ts,
+                    notificationTime = ts,
+                    sourceApp = "Telegram",
+                    channel = chan,
+                    category = cat,
+                    title = chan,
+                    message = "BUY $sym @ 100 SL 90 TP 110 #$seedCounter",
+                    notificationId = "seed-$seedCounter",
+                    importedAt = ts,
+                    isDuplicate = 0
+                )
+            )
+            val sigId = core.insertSignal(
+                SignalEntity(
+                    rawNotificationId = rawId,
+                    symbol = sym,
+                    direction = "BUY",
+                    entryPrice = 100.0,
+                    stopLoss = 90.0,
+                    targets = "[110.0, 120.0]",
+                    parsingStatus = if (isReview) "needs_review" else "parsed",
+                    parsingConfidence = if (isReview) 0.3 else 0.95,
+                    manualReviewStatus = if (isReview) "required" else "not_required",
+                    verificationStatus = if (isReview) "pending" else "target_hit",
+                    signalCategory = cat,
+                    updatedAt = ts
+                )
+            )
+            val leg1 = LegResult(
+                leg = 1,
+                entryPrice = 100.0,
+                entered = true,
+                entryHitAt = ts,
+                outcome = "target_hit",
+                exitPrice = 110.0,
+                exitTime = ts,
+                pointsPnl = 10.0,
+                targetsHit = listOf(1),
+                moneyPnl = 100.0,
+                currency = "USD",
+                tp1Pnl = 100.0,
+                highestTpPnl = 100.0
+            )
+            val avgLeg = leg1.copy(leg = 0, legType = "avg")
+            val events = listOf(
+                TradeEvent("entry", "Entry 1 Hit", 100.0, ts, 1),
+                TradeEvent("target", "TP1 Hit", 110.0, ts, 1)
+            )
+            verificationDao.upsertTradeResult(
+                signalId = sigId,
+                entryHitAt = if (isReview) null else ts,
+                targetHitAt = if (isReview) null else ts,
+                stopLossHitAt = null,
+                eventsJson = JsonUtils.eventsToJson(events),
+                result = if (isReview) "pending" else "target_hit",
+                detail = if (isReview) "Pending" else "TP1 Hit",
+                pnlAmount = if (isReview) 0.0 else 100.0,
+                pnlCurrency = "USD",
+                tradesCount = if (isReview) 0 else 1,
+                legsJson = JsonUtils.legsToJson(listOf(leg1), avgLeg),
+                maxTpHit = if (isReview) 0 else 1,
+                allTargetsHit = 0,
+                closedBySlAfterTp = 0,
+                tp1PnlAmount = if (isReview) 0.0 else 100.0,
+                tp2PnlAmount = 0.0,
+                tp3PnlAmount = 0.0,
+                highestTpPnlAmount = if (isReview) 0.0 else 100.0,
+                slPnlAmount = 0.0,
+                tpLevelsJson = "[]",
+                updatedAt = ts
+            )
+            ids += sigId
+        }
+        eventBus.bumpMutationVersion()
+        return ids
+    }
+
+    @Test
+    fun `getSignalsPage paginates 120 signals in slices of 50 with full summary and lean hydration`(): Unit = runBlocking {
+        val seededIds = seedSignals(120)
+
+        val p1 = repository.getSignalsPage(offset = 0, limit = 50, includeSummary = true, leanListMode = true)
+        assertEquals(50, p1.items.size)
+        assertEquals(120, p1.totalCount)
+        assertTrue(p1.hasMore)
+        assertEquals(8, p1.needsReviewCount) // 120 / 15 == 8
+        assertNotNull(p1.summary)
+        assertEquals(120, p1.summary!!.totalSignals)
+
+        // Lean mode skips events parsing while preserving legs and averageLeg
+        val firstLean = p1.items.first()
+        assertTrue(firstLean.events.isEmpty())
+        assertEquals(1, firstLean.legs.size)
+        assertNotNull(firstLean.averageLeg)
+
+        // Full detail hydration restores events
+        val fullDetail = repository.getSignalEnriched(firstLean.row.id)
+        assertNotNull(fullDetail)
+        assertEquals(2, fullDetail!!.events.size)
+        assertEquals("Entry 1 Hit", fullDetail.events[0].label)
+
+        // Page 2 & Page 3 slices
+        val p2 = repository.getSignalsPage(offset = 50, limit = 50, includeSummary = false, leanListMode = true)
+        assertEquals(50, p2.items.size)
+        assertTrue(p2.hasMore)
+        assertEquals(null, p2.summary)
+
+        val p3 = repository.getSignalsPage(offset = 100, limit = 50, includeSummary = false, leanListMode = true)
+        assertEquals(20, p3.items.size)
+        assertFalse(p3.hasMore)
+
+        val allPagedIds = (p1.items + p2.items + p3.items).map { it.row.id }.toSet()
+        assertEquals(seededIds.toSet(), allPagedIds)
+
+        // Search finds signal #120 even though it's beyond page 1
+        val searchPage = repository.getSignalsPage(offset = 0, limit = 50, searchQuery = "UNIQUEGOLD", includeSummary = true)
+        assertEquals(1, searchPage.totalCount)
+        assertEquals(1, searchPage.items.size)
+        assertEquals("UNIQUEGOLD", searchPage.items[0].row.symbol)
+        assertFalse(searchPage.hasMore)
+    }
+
+    @Test
+    fun `repository caches invalidate immediately when EventBus emits mutation`(): Unit = runBlocking {
+        seedSignals(5)
+        val initialPage = repository.getSignalsPage(offset = 0, limit = 50)
+        assertEquals(5, initialPage.totalCount)
+
+        // Seed 2 more signals directly + emit EventBus mutation
+        val vBefore = eventBus.mutationVersion
+        seedSignals(2)
+        eventBus.emit(AppEvent("signal.changed", null, "updated", null, TimeUtils.utcNowIso()))
+        assertTrue(eventBus.mutationVersion > vBefore)
+
+        val updatedPage = repository.getSignalsPage(offset = 0, limit = 50)
+        assertEquals(7, updatedPage.totalCount)
+
+        // Settings cache invalidates on saveSettings
+        repository.saveSettings(mapOf("verification_initial_wait_minutes" to "25"))
+        assertEquals("25", repository.getSettings()["verification_initial_wait_minutes"])
+    }
+
+    @Test
+    fun `LAN API GET signals page returns combined items summary filters and hydrates full events on detail endpoint`(): Unit = runBlocking {
+        seedSignals(65)
+        val baseUrl = "http://127.0.0.1:$port"
+
+        // Pair session token
+        val pairBody = JSONObject().put("token", authManager.currentBearerToken()).toString().toRequestBody(jsonMedia)
+        val pairResp = client.newCall(Request.Builder().url("$baseUrl/api/v1/auth/pair").post(pairBody).build()).execute()
+        assertEquals(200, pairResp.code)
+        val sessionToken = JSONObject(pairResp.body!!.string()).getString("session_token")
+        pairResp.close()
+
+        // Request Page 1 with summary + filters + lean=1
+        val p1Resp = client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/v1/signals/page?offset=0&limit=50&include_summary=1&include_filters=1&lean=1")
+                .header("Authorization", "Bearer $sessionToken")
+                .get()
+                .build()
+        ).execute()
+        assertEquals(200, p1Resp.code)
+        val p1Json = JSONObject(p1Resp.body!!.string())
+        p1Resp.close()
+
+        assertEquals(65, p1Json.getInt("total_count"))
+        assertEquals(50, p1Json.getJSONArray("items").length())
+        assertTrue(p1Json.getBoolean("has_more"))
+        assertEquals(50, p1Json.getInt("next_offset"))
+        assertEquals(4, p1Json.getInt("needs_review_count"))
+        assertEquals(65, p1Json.getJSONObject("summary").getInt("total_signals"))
+        assertTrue(p1Json.getJSONObject("filters").getJSONArray("categories").length() > 0)
+        assertTrue(p1Json.getJSONObject("filters").getJSONArray("channels").length() >= 2)
+
+        val firstItem = p1Json.getJSONArray("items").getJSONObject(0)
+        assertTrue(firstItem.optBoolean("is_lean", false))
+        assertEquals(0, firstItem.getJSONArray("events").length())
+        val firstId = firstItem.getLong("id")
+
+        // Hydrate full detail on GET /api/v1/signals/{id}
+        val detailResp = client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/v1/signals/$firstId")
+                .header("Authorization", "Bearer $sessionToken")
+                .get()
+                .build()
+        ).execute()
+        assertEquals(200, detailResp.code)
+        val detailJson = JSONObject(detailResp.body!!.string())
+        detailResp.close()
+
+        assertFalse(detailJson.optBoolean("is_lean", false))
+        assertEquals(2, detailJson.getJSONArray("events").length())
+
+        // Page 2 without summary/filters
+        val p2Resp = client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/v1/signals/page?offset=50&limit=50&include_summary=0&include_filters=0&lean=1")
+                .header("Authorization", "Bearer $sessionToken")
+                .get()
+                .build()
+        ).execute()
+        assertEquals(200, p2Resp.code)
+        val p2Json = JSONObject(p2Resp.body!!.string())
+        p2Resp.close()
+
+        assertEquals(15, p2Json.getJSONArray("items").length())
+        assertFalse(p2Json.getBoolean("has_more"))
+        assertTrue(p2Json.isNull("summary"))
+        assertTrue(p2Json.isNull("filters"))
+    }
+}

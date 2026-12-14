@@ -71,7 +71,9 @@ data class ChannelGroupMemberEntity(
     indices = [
         Index(value = ["notification_id"], unique = true),
         Index(value = ["notification_time"], name = "idx_raw_time"),
+        Index(value = ["received_at"], name = "idx_raw_received"),
         Index(value = ["channel"], name = "idx_raw_channel"),
+        Index(value = ["category", "channel"], name = "idx_raw_cat_chan"),
         Index(value = ["is_duplicate", "duplicate_group_id"], name = "idx_raw_duplicate")
     ]
 )
@@ -106,6 +108,9 @@ data class RawNotificationEntity(
     ],
     indices = [
         Index(value = ["verification_status"], name = "idx_signals_status"),
+        Index(value = ["parsing_status"], name = "idx_signals_parsing"),
+        Index(value = ["signal_category"], name = "idx_signals_cat"),
+        Index(value = ["symbol"], name = "idx_signals_symbol"),
         Index(value = ["raw_notification_id"], name = "idx_signals_raw_id")
     ]
 )

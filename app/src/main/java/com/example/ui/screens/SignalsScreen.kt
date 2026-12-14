@@ -129,6 +129,11 @@ fun SignalsScreen(
     onNavigateToMarkets: () -> Unit = {}
 ) {
     val signals by viewModel.signals.collectAsStateWithLifecycle()
+    val signalsTotalCount by viewModel.signalsTotalCount.collectAsStateWithLifecycle()
+    val hasMoreSignals by viewModel.hasMoreSignals.collectAsStateWithLifecycle()
+    val isSignalsSyncing by viewModel.isSignalsSyncing.collectAsStateWithLifecycle()
+    val isLoadingMoreSignals by viewModel.isLoadingMoreSignals.collectAsStateWithLifecycle()
+    val hydratedDetails by viewModel.hydratedSignalDetails.collectAsStateWithLifecycle()
     val filter by viewModel.signalFilter.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val channels by viewModel.channels.collectAsStateWithLifecycle()
@@ -624,7 +629,15 @@ fun SignalsScreen(
             }
         }
 
-        HorizontalDivider(color = NavyBorder)
+        if (isSignalsSyncing) {
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth().height(2.dp).testTag("signals_syncing_indicator"),
+                color = SignalBlue,
+                trackColor = NavyBorder
+            )
+        } else {
+            HorizontalDivider(color = NavyBorder)
+        }
 
         if (signals.isEmpty()) {
             Column(
@@ -675,8 +688,9 @@ fun SignalsScreen(
 
                 items(signals, key = { it.row.id }) { sig ->
                     val isExp = sig.row.id in expandedIds
+                    val displaySig = hydratedDetails[sig.row.id]?.takeIf { it.row.updatedAt == sig.row.updatedAt } ?: sig
                     SignalAccordionCard(
-                        sig = sig,
+                        sig = displaySig,
                         activePnlBasis = filter.pnlBasis,
                         activeEntryMode = filter.entryMode,
                         activeExecutionMode = filter.executionMode,
@@ -691,6 +705,7 @@ fun SignalsScreen(
                                 expandedIds = expandedIds - sig.row.id
                             } else {
                                 expandedIds = expandedIds + sig.row.id
+                                viewModel.hydrateSignalDetail(sig.row.id)
                                 viewModel.loadChart(sig.row.id, forceVerify = false)
                             }
                         },
@@ -701,6 +716,53 @@ fun SignalsScreen(
                         onOpenFullscreen = { fullscreenSignalId = sig.row.id },
                         modifier = Modifier.padding(horizontal = 12.dp)
                     )
+                }
+
+                item(key = "signals_pagination_footer") {
+                    val total = maxOf(signalsTotalCount, signals.size)
+                    val remaining = (total - signals.size).coerceAtLeast(0)
+                    Surface(
+                        color = NavyCard,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, NavyBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .testTag("signals_pagination_footer")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (hasMoreSignals) {
+                                    "Showing ${signals.size} of $total signals"
+                                } else {
+                                    "Showing all $total signal${if (total == 1) "" else "s"}"
+                                },
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
+                                color = TextSecondary
+                            )
+                            if (hasMoreSignals) {
+                                val nextStep = minOf(50, remaining)
+                                FilledTonalButton(
+                                    onClick = { viewModel.loadMoreSignals(50) },
+                                    enabled = !isLoadingMoreSignals,
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("load_more_signals_button")
+                                ) {
+                                    Text(
+                                        text = if (isLoadingMoreSignals) "Loading..." else "Load $nextStep More",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

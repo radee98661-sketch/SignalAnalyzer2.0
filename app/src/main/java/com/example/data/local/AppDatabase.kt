@@ -36,7 +36,7 @@ import com.example.util.TimeUtils
         InstrumentLotSizeEntity::class,
         SignalFormatTemplateEntity::class
     ],
-    version = 11,
+    version = 12,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -317,6 +317,27 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS `idx_raw_received` ON `raw_notifications` (`received_at`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `idx_raw_cat_chan` ON `raw_notifications` (`category`, `channel`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `idx_signals_parsing` ON `signals` (`parsing_status`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `idx_signals_cat` ON `signals` (`signal_category`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `idx_signals_symbol` ON `signals` (`symbol`)")
+            }
+        }
+
+        private val performanceCallback = object : Callback() {
+            override fun onOpen(db: SupportSQLiteDatabase) {
+                super.onOpen(db)
+                runCatching {
+                    db.query("PRAGMA synchronous = NORMAL").close()
+                    db.query("PRAGMA temp_store = MEMORY").close()
+                    db.query("PRAGMA cache_size = -16000").close()
+                }
+            }
+        }
+
         @Volatile
         private var instance: AppDatabase? = null
 
@@ -327,6 +348,8 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     DB_NAME
                 )
+                    .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
+                    .addCallback(performanceCallback)
                     .addMigrations(
                         MIGRATION_2_3,
                         MIGRATION_3_4,
@@ -336,7 +359,8 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_7_8,
                         MIGRATION_8_9,
                         MIGRATION_9_10,
-                        MIGRATION_10_11
+                        MIGRATION_10_11,
+                        MIGRATION_11_12
                     )
                     .fallbackToDestructiveMigration(false)
                     .build()

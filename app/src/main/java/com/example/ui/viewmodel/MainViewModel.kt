@@ -40,6 +40,7 @@ import com.example.service.NetworkUtils
 import com.example.service.ServiceStatus
 import com.example.service.SignalProcessingService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -115,6 +116,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _signals = MutableStateFlow<List<EnrichedSignal>>(emptyList())
     val signals: StateFlow<List<EnrichedSignal>> = _signals.asStateFlow()
+
+    private val _signalsTotalCount = MutableStateFlow(0)
+    val signalsTotalCount: StateFlow<Int> = _signalsTotalCount.asStateFlow()
+
+    private val _hasMoreSignals = MutableStateFlow(false)
+    val hasMoreSignals: StateFlow<Boolean> = _hasMoreSignals.asStateFlow()
+
+    private val _isSignalsSyncing = MutableStateFlow(false)
+    val isSignalsSyncing: StateFlow<Boolean> = _isSignalsSyncing.asStateFlow()
+
+    private val _isLoadingMoreSignals = MutableStateFlow(false)
+    val isLoadingMoreSignals: StateFlow<Boolean> = _isLoadingMoreSignals.asStateFlow()
+
+    private val _hydratedSignalDetails = MutableStateFlow<Map<Long, EnrichedSignal>>(emptyMap())
+    val hydratedSignalDetails: StateFlow<Map<Long, EnrichedSignal>> = _hydratedSignalDetails.asStateFlow()
+
+    private var signalsRefreshJob: Job? = null
+    private var signalsDebounceJob: Job? = null
+    private var searchDebounceJob: Job? = null
+    private var overviewRefreshJob: Job? = null
 
     private val _signalFilter = MutableStateFlow(SignalFilterState())
     val signalFilter: StateFlow<SignalFilterState> = _signalFilter.asStateFlow()
@@ -269,29 +290,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         observeEvents()
     }
 
+    private fun scheduleDebouncedDataRefresh(
+        refreshOverview: Boolean = true,
+        refreshSignals: Boolean = true,
+        refreshAnalytics: Boolean = false,
+        refreshNotifications: Boolean = false,
+        refreshApiHealth: Boolean = false
+    ) {
+        signalsDebounceJob?.cancel()
+        signalsDebounceJob = viewModelScope.launch {
+            delay(400)
+            if (refreshOverview) this@MainViewModel.refreshOverview()
+            if (refreshSignals) this@MainViewModel.refreshSignals(resetPage = false)
+            if (refreshAnalytics) this@MainViewModel.refreshAnalytics()
+            if (refreshNotifications) this@MainViewModel.refreshNotifications()
+            if (refreshApiHealth) this@MainViewModel.refreshApiHealth()
+        }
+    }
+
     private fun observeEvents() {
         viewModelScope.launch {
             container.eventBus.events.collect { ev ->
-                delay(200)
                 when (ev.type) {
                     "signal.changed", "schedule.changed" -> {
                         if (!batchProgress.value.active) {
-                            refreshOverview()
-                            refreshSignals()
-                            refreshAnalytics()
+                            _hydratedSignalDetails.value = emptyMap()
+                            scheduleDebouncedDataRefresh(
+                                refreshOverview = true,
+                                refreshSignals = true,
+                                refreshAnalytics = true
+                            )
                         }
                     }
                     "channel_group.changed" -> {
-                        refreshAnalytics()
+                        scheduleDebouncedDataRefresh(
+                            refreshOverview = false,
+                            refreshSignals = true,
+                            refreshAnalytics = true
+                        )
                     }
                     "templates.changed" -> {
                         refreshFormatTemplates()
                     }
                     "sync.completed" -> {
-                        refreshOverview()
-                        refreshNotifications()
-                        refreshSignals()
-                        refreshApiHealth()
+                        _hydratedSignalDetails.value = emptyMap()
+                        scheduleDebouncedDataRefresh(
+                            refreshOverview = true,
+                            refreshSignals = true,
+                            refreshNotifications = true,
+                            refreshApiHealth = true
+                        )
                     }
                     "market.cache.changed" -> {
                         refreshMarketData()
@@ -334,8 +382,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshOverview() = viewModelScope.launch(Dispatchers.IO) {
-        _overview.value = repo.getOverview()
+    fun refreshOverview() {
+        overviewRefreshJob?.cancel()
+        overviewRefreshJob = viewModelScope.launch(Dispatchers.IO) {
+            _overview.value = repo.getOverview()
+        }
     }
 
     private fun resolveDateWindow(preset: String, customFrom: String, customTo: String): Pair<String, String> {
@@ -350,46 +401,116 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateSignalFilter(transform: (SignalFilterState) -> SignalFilterState) {
-        _signalFilter.value = transform(_signalFilter.value)
-        refreshSignals()
+        val prev = _signalFilter.value
+        val next = transform(prev)
+        _signalFilter.value = next
+        val onlySearchChanged = prev.copy(searchQuery = "") == next.copy(searchQuery = "") && prev.searchQuery != next.searchQuery
+        if (onlySearchChanged) {
+            searchDebounceJob?.cancel()
+            searchDebounceJob = viewModelScope.launch {
+                delay(200)
+                refreshSignals(resetPage = true)
+            }
+        } else {
+            searchDebounceJob?.cancel()
+            refreshSignals(resetPage = true)
+        }
     }
 
-    fun refreshSignals() = viewModelScope.launch(Dispatchers.IO) {
-        val f = _signalFilter.value
-        val (cats, chans) = repo.getFilters(f.category)
-        _categories.value = cats
-        _channels.value = chans
-        val groups = repo.listChannelGroups()
-        _channelGroups.value = groups
-        val effectiveGroupId = f.groupId?.takeIf { gid -> groups.any { it.id == gid } }
-        val (dFrom, dTo) = resolveDateWindow(f.datePreset, f.dateFrom, f.dateTo)
-        val rawList = repo.getSignals(
-            category = f.category,
-            channel = f.channel,
-            groupId = effectiveGroupId,
-            symbol = "",
-            status = f.status,
-            notificationFilter = f.notificationFilter,
-            dateFrom = dFrom,
-            dateTo = dTo,
-            tpFilter = f.tpFilter,
-            executionMode = f.executionMode
-        )
-        val q = f.searchQuery.trim().lowercase()
-        val list = if (q.isEmpty()) {
-            rawList
-        } else {
-            rawList.filter { sig ->
-                val r = sig.row
-                (r.symbol?.lowercase()?.contains(q) == true) ||
-                    (r.channel?.lowercase()?.contains(q) == true) ||
-                    (r.category?.lowercase()?.contains(q) == true) ||
-                    (r.message?.lowercase()?.contains(q) == true) ||
-                    ("#${r.id}".contains(q))
+    fun refreshSignals(resetPage: Boolean = false) {
+        signalsRefreshJob?.cancel()
+        signalsRefreshJob = viewModelScope.launch(Dispatchers.IO) {
+            _isSignalsSyncing.value = true
+            try {
+                val f = _signalFilter.value
+                val (cats, chans) = repo.getFilters(f.category)
+                _categories.value = cats
+                _channels.value = chans
+                val groups = repo.listChannelGroups()
+                _channelGroups.value = groups
+                val effectiveGroupId = f.groupId?.takeIf { gid -> groups.any { it.id == gid } }
+                val (dFrom, dTo) = resolveDateWindow(f.datePreset, f.dateFrom, f.dateTo)
+                val targetLimit = if (resetPage) 50 else maxOf(50, _signals.value.size.coerceAtMost(500))
+                val page = repo.getSignalsPage(
+                    category = f.category,
+                    channel = f.channel,
+                    groupId = effectiveGroupId,
+                    symbol = "",
+                    status = f.status,
+                    notificationFilter = f.notificationFilter,
+                    dateFrom = dFrom,
+                    dateTo = dTo,
+                    tpFilter = f.tpFilter,
+                    offset = 0,
+                    limit = targetLimit,
+                    executionMode = f.executionMode,
+                    pnlBasis = f.pnlBasis,
+                    entryMode = f.entryMode,
+                    includeSummary = true,
+                    searchQuery = f.searchQuery,
+                    leanListMode = true
+                )
+                _signals.value = page.items
+                _signalsTotalCount.value = page.totalCount
+                _hasMoreSignals.value = page.hasMore
+                page.summary?.let { _filteredPnlSummary.value = it }
+            } catch (ce: CancellationException) {
+                throw ce
+            } finally {
+                _isSignalsSyncing.value = false
             }
         }
-        _signals.value = list
-        _filteredPnlSummary.value = repo.computeFilteredPnlSummary(list, f.pnlBasis, f.entryMode, f.executionMode)
+    }
+
+    fun loadMoreSignals(pageSize: Int = 50) {
+        if (_isLoadingMoreSignals.value || !_hasMoreSignals.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isLoadingMoreSignals.value = true
+            try {
+                val f = _signalFilter.value
+                val groups = _channelGroups.value
+                val effectiveGroupId = f.groupId?.takeIf { gid -> groups.any { it.id == gid } }
+                val (dFrom, dTo) = resolveDateWindow(f.datePreset, f.dateFrom, f.dateTo)
+                val current = _signals.value
+                val page = repo.getSignalsPage(
+                    category = f.category,
+                    channel = f.channel,
+                    groupId = effectiveGroupId,
+                    symbol = "",
+                    status = f.status,
+                    notificationFilter = f.notificationFilter,
+                    dateFrom = dFrom,
+                    dateTo = dTo,
+                    tpFilter = f.tpFilter,
+                    offset = current.size,
+                    limit = pageSize,
+                    executionMode = f.executionMode,
+                    pnlBasis = f.pnlBasis,
+                    entryMode = f.entryMode,
+                    includeSummary = false,
+                    searchQuery = f.searchQuery,
+                    leanListMode = true
+                )
+                val existingIds = current.mapTo(HashSet(current.size)) { it.row.id }
+                val merged = ArrayList<EnrichedSignal>(current.size + page.items.size)
+                merged.addAll(current)
+                for (item in page.items) {
+                    if (existingIds.add(item.row.id)) merged.add(item)
+                }
+                _signals.value = merged
+                _signalsTotalCount.value = page.totalCount
+                _hasMoreSignals.value = page.hasMore
+            } finally {
+                _isLoadingMoreSignals.value = false
+            }
+        }
+    }
+
+    fun hydrateSignalDetail(signalId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val full = repo.getSignalEnriched(signalId) ?: return@launch
+            _hydratedSignalDetails.value = _hydratedSignalDetails.value + (signalId to full)
+        }
     }
 
     fun toggleSelectSignal(id: Long) {
@@ -416,6 +537,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val data = repo.getSignalChart(signalId, refresh = forceVerify)
             if (data != null) {
                 _charts.value = _charts.value + (signalId to data)
+            }
+            val full = repo.getSignalEnriched(signalId)
+            if (full != null) {
+                _hydratedSignalDetails.value = _hydratedSignalDetails.value + (signalId to full)
             }
             val expiries = repo.getAvailableExpiriesForSignal(signalId)
             _signalExpiries.value = _signalExpiries.value + (signalId to expiries)

@@ -15,6 +15,7 @@ import com.example.domain.model.ChannelGroupAnalyticsRow
 import com.example.domain.model.ChannelGroupSummary
 import com.example.domain.model.ContractExpiryOption
 import com.example.domain.model.DefaultSlCategoryRule
+import com.example.domain.model.FilteredPnlSummary
 import com.example.domain.model.SourceNotificationRow
 import com.example.domain.parser.CustomFormatTemplateEngine
 import com.example.domain.parser.DefaultRulesEngine
@@ -342,7 +343,7 @@ class LanDashboardServer(
                     put("categories", JSONArray(ov.categories.map { JSONObject(mapOf("name" to it.first, "value" to it.second)) }))
                     put("channels", JSONArray(ov.channels.map { JSONObject(mapOf("name" to it.first, "value" to it.second)) }))
                     put("recent_notifications", JSONArray(ov.recentNotifications.map { rawNotifToJson(it) }))
-                    put("recent_signals", JSONArray(ov.recentSignals.map { enrichedSignalToJson(it) }))
+                    put("recent_signals", JSONArray(ov.recentSignals.map { enrichedSignalToJson(it, lean = true) }))
                     put("sync", ov.latestSync?.let { syncLogToJson(it) } ?: JSONObject.NULL)
                     put("latest_sync", ov.latestSync?.let { syncLogToJson(it) } ?: JSONObject.NULL)
                     put("integrations", JSONArray(ov.integrations.map { integrationToJson(it) }))
@@ -420,10 +421,75 @@ class LanDashboardServer(
             }
         }
 
+        get("/signals/page") {
+            if (!call.requireAuth()) return@get
+            val qp = call.request.queryParameters
+            val category = qp["category"].orEmpty()
+            val executionMode = repository.normalizeExecutionMode(qp["execution_mode"])
+            val basis = qp["pnl_basis"].orEmpty().ifBlank { "tp1" }
+            val entryMode = repository.normalizeEntryMode(qp["entry_mode"].orEmpty())
+            val offset = (qp["offset"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
+            val limit = (qp["limit"]?.toIntOrNull() ?: 50).coerceIn(1, 5000)
+            val includeSummary = qp["include_summary"]?.let { it != "0" && !it.equals("false", ignoreCase = true) } ?: true
+            val includeFilters = qp["include_filters"]?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
+            val lean = qp["lean"]?.let { it != "0" && !it.equals("false", ignoreCase = true) } ?: true
+            val search = qp["search"].orEmpty()
+
+            val page = repository.getSignalsPage(
+                category = category,
+                channel = qp["channel"].orEmpty(),
+                symbol = qp["symbol"].orEmpty(),
+                status = qp["status"].orEmpty(),
+                notificationFilter = qp["notification_filter"] ?: "all",
+                dateFrom = qp["date_from"].orEmpty(),
+                dateTo = qp["date_to"].orEmpty(),
+                tpFilter = qp["tp_filter"].orEmpty(),
+                groupId = qp["group_id"]?.toLongOrNull(),
+                offset = offset,
+                limit = limit,
+                executionMode = executionMode,
+                pnlBasis = basis,
+                entryMode = entryMode,
+                includeSummary = includeSummary,
+                searchQuery = search,
+                leanListMode = lean
+            )
+            val itemsArr = JSONArray()
+            for (s in page.items) {
+                itemsArr.put(enrichedSignalToJson(s, basis, entryMode, executionMode, lean = lean))
+            }
+            val filtersObj: Any = if (includeFilters) {
+                val (cats, chans) = repository.getFilters(category)
+                val groups = repository.listChannelGroups()
+                JSONObject().apply {
+                    put("categories", JSONArray(cats))
+                    put("channels", JSONArray(chans))
+                    put("groups", JSONArray(groups.map { channelGroupToJson(it) }))
+                }
+            } else {
+                JSONObject.NULL
+            }
+            call.respondJson(
+                JSONObject().apply {
+                    put("items", itemsArr)
+                    put("total_count", page.totalCount)
+                    put("offset", page.offset)
+                    put("limit", page.limit)
+                    put("has_more", page.hasMore)
+                    put("next_offset", page.offset + page.items.size)
+                    put("needs_review_count", page.needsReviewCount)
+                    put("summary", page.summary?.let { summaryToJson(it) } ?: JSONObject.NULL)
+                    put("filters", filtersObj)
+                }
+            )
+        }
+
         get("/signals") {
             if (!call.requireAuth()) return@get
             val qp = call.request.queryParameters
             val executionMode = repository.normalizeExecutionMode(qp["execution_mode"])
+            val lean = qp["lean"]?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
+            val limit = (qp["limit"]?.toIntOrNull() ?: 500).coerceIn(1, 5000)
             val rows = repository.getSignals(
                 category = qp["category"].orEmpty(),
                 channel = qp["channel"].orEmpty(),
@@ -434,11 +500,15 @@ class LanDashboardServer(
                 dateTo = qp["date_to"].orEmpty(),
                 tpFilter = qp["tp_filter"].orEmpty(),
                 groupId = qp["group_id"]?.toLongOrNull(),
-                executionMode = executionMode
+                limit = limit,
+                executionMode = executionMode,
+                leanListMode = lean
             )
             val basis = qp["pnl_basis"].orEmpty().ifBlank { "tp1" }
             val entryMode = repository.normalizeEntryMode(qp["entry_mode"].orEmpty())
-            call.respondJson(JSONArray(rows.map { enrichedSignalToJson(it, basis, entryMode, executionMode) }))
+            val out = JSONArray()
+            for (s in rows) out.put(enrichedSignalToJson(s, basis, entryMode, executionMode, lean = lean))
+            call.respondJson(out)
         }
 
         get("/signals/summary") {
@@ -455,38 +525,13 @@ class LanDashboardServer(
                 dateTo = qp["date_to"].orEmpty(),
                 tpFilter = qp["tp_filter"].orEmpty(),
                 groupId = qp["group_id"]?.toLongOrNull(),
-                executionMode = executionMode
+                executionMode = executionMode,
+                leanListMode = true
             )
             val basis = qp["pnl_basis"].orEmpty().ifBlank { "tp1" }
             val entryMode = repository.normalizeEntryMode(qp["entry_mode"].orEmpty())
             val sum = repository.computeFilteredPnlSummary(rows, basis, entryMode, executionMode)
-            call.respondJson(
-                JSONObject().apply {
-                    put("basis", sum.basis)
-                    put("entry_mode", sum.entryMode)
-                    put("execution_mode", sum.executionMode)
-                    put("total_signals", sum.totalSignals)
-                    put("tp1_hits", sum.tp1Hits)
-                    put("tp2_hits", sum.tp2Hits)
-                    put("tp3_hits", sum.tp3Hits)
-                    put("all_tp_hits", sum.allTpHits)
-                    put("tp_then_sl_hits", sum.tpThenSlHits)
-                    put("sl_only_hits", sum.slOnlyHits)
-                    put("active_monitoring", sum.activeMonitoring)
-                    put("win_rate", sum.winRate)
-                    put("pnl_inr", sum.pnlInr)
-                    put("pnl_usd", sum.pnlUsd)
-                    put("entry1_pnl_inr", sum.entry1PnlInr)
-                    put("entry1_pnl_usd", sum.entry1PnlUsd)
-                    put("entry2_pnl_inr", sum.entry2PnlInr)
-                    put("entry2_pnl_usd", sum.entry2PnlUsd)
-                    put("avg_entry_pnl_inr", sum.avgEntryPnlInr)
-                    put("avg_entry_pnl_usd", sum.avgEntryPnlUsd)
-                    put("breakeven_cycles", sum.breakevenCycles)
-                    put("avg_breakeven_confidence", sum.avgBreakevenConfidence ?: JSONObject.NULL)
-                    put("breakeven_confidence_tier", sum.breakevenConfidenceTier ?: JSONObject.NULL)
-                }
-            )
+            call.respondJson(summaryToJson(sum))
         }
 
         suspend fun handleFilters(call: ApplicationCall) {
@@ -590,9 +635,13 @@ class LanDashboardServer(
             if (!call.requireAuth()) return@get
             val id = call.parameters["id"]?.toLongOrNull()
                 ?: return@get call.respondJsonError(HttpStatusCode.BadRequest, "Invalid signal id.")
+            val qp = call.request.queryParameters
+            val basis = qp["pnl_basis"].orEmpty().ifBlank { "tp1" }
+            val entryMode = repository.normalizeEntryMode(qp["entry_mode"].orEmpty())
+            val executionMode = repository.normalizeExecutionMode(qp["execution_mode"])
             val enriched = repository.getSignalEnriched(id)
                 ?: return@get call.respondJsonError(HttpStatusCode.NotFound, "Signal not found.")
-            call.respondJson(enrichedSignalToJson(enriched))
+            call.respondJson(enrichedSignalToJson(enriched, basis, entryMode, executionMode, lean = false))
         }
 
         suspend fun handleUpdateSignal(call: ApplicationCall) {
@@ -2309,17 +2358,44 @@ class LanDashboardServer(
         put("detail", s.detail ?: "")
     }
 
+    private fun summaryToJson(sum: FilteredPnlSummary): JSONObject = JSONObject().apply {
+        put("basis", sum.basis)
+        put("entry_mode", sum.entryMode)
+        put("execution_mode", sum.executionMode)
+        put("total_signals", sum.totalSignals)
+        put("tp1_hits", sum.tp1Hits)
+        put("tp2_hits", sum.tp2Hits)
+        put("tp3_hits", sum.tp3Hits)
+        put("all_tp_hits", sum.allTpHits)
+        put("tp_then_sl_hits", sum.tpThenSlHits)
+        put("sl_only_hits", sum.slOnlyHits)
+        put("active_monitoring", sum.activeMonitoring)
+        put("win_rate", sum.winRate)
+        put("pnl_inr", sum.pnlInr)
+        put("pnl_usd", sum.pnlUsd)
+        put("entry1_pnl_inr", sum.entry1PnlInr)
+        put("entry1_pnl_usd", sum.entry1PnlUsd)
+        put("entry2_pnl_inr", sum.entry2PnlInr)
+        put("entry2_pnl_usd", sum.entry2PnlUsd)
+        put("avg_entry_pnl_inr", sum.avgEntryPnlInr)
+        put("avg_entry_pnl_usd", sum.avgEntryPnlUsd)
+        put("breakeven_cycles", sum.breakevenCycles)
+        put("avg_breakeven_confidence", sum.avgBreakevenConfidence ?: JSONObject.NULL)
+        put("breakeven_confidence_tier", sum.breakevenConfidenceTier ?: JSONObject.NULL)
+    }
+
     private fun enrichedSignalToJson(
         s: EnrichedSignal,
         pnlBasis: String = "tp1",
         entryMode: String = "combined",
-        executionMode: String = "standard"
+        executionMode: String = "standard",
+        lean: Boolean = false
     ): JSONObject {
         val normExec = repository.normalizeExecutionMode(executionMode)
         val r = s.row
         val outLegs = s.effectiveLegs(normExec)
         val outAvgLeg = s.effectiveAverageLegForMode(normExec)
-        val avgLegObj = outAvgLeg?.let { JSONArray(JsonUtils.legsToJson(listOf(it))).optJSONObject(0) }
+        val avgLegObj = outAvgLeg?.let { JsonUtils.legToJsonObject(it) }
         val outStatus = s.effectiveStatus(normExec)
         val outTradesCount = s.effectiveTradesCount(normExec)
         val (beScore, beTier) = s.breakevenConfidenceForMode(normExec, entryMode)
@@ -2347,7 +2423,7 @@ class LanDashboardServer(
             put("final_result", r.finalResult ?: JSONObject.NULL)
             put("parsing_explanation", r.parsingExplanation ?: "")
             put("price_scale_factor", r.priceScaleFactor ?: JSONObject.NULL)
-            put("raw_levels", r.rawLevelsJson?.let { try { JSONObject(it) } catch (_: Exception) { null } } ?: JSONObject.NULL)
+            put("raw_levels", if (lean) JSONObject.NULL else (r.rawLevelsJson?.let { try { JSONObject(it) } catch (_: Exception) { null } } ?: JSONObject.NULL))
             put("reference_raw_notification_id", r.referenceRawNotificationId ?: JSONObject.NULL)
             put("reference_signal_time", r.referenceSignalTime ?: JSONObject.NULL)
             put("reference_entry_price", r.referenceEntryPrice ?: JSONObject.NULL)
@@ -2373,8 +2449,8 @@ class LanDashboardServer(
             put("entry_hit_at", r.entryHitAt ?: JSONObject.NULL)
             put("target_hit_at", r.targetHitAt ?: JSONObject.NULL)
             put("stop_loss_hit_at", r.stopLossHitAt ?: JSONObject.NULL)
-            put("events", JSONArray(JsonUtils.eventsToJson(s.events)))
-            put("legs", JSONArray(JsonUtils.legsToJson(outLegs)))
+            put("events", if (lean) JSONArray() else JsonUtils.eventsToJsonArray(s.events))
+            put("legs", JsonUtils.legsToJsonArray(outLegs))
             put("average_leg", avgLegObj ?: JSONObject.NULL)
             put("trade_detail", r.tradeDetail ?: JSONObject.NULL)
             put("pnl_amount", outHeadlinePnl)
@@ -2394,7 +2470,7 @@ class LanDashboardServer(
             put("tp3_pnl_amount", s.tp3PnlAmount)
             put("highest_tp_pnl_amount", s.highestTpPnlAmount)
             put("sl_pnl_amount", s.slPnlAmount)
-            put("tp_levels", JSONArray(JsonUtils.tpLevelsToJson(s.tpLevels)))
+            put("tp_levels", JsonUtils.tpLevelsToJsonArray(s.tpLevels))
             put("closest_entry_price", r.closestEntryPrice ?: JSONObject.NULL)
             put("closest_entry_time", r.closestEntryTime ?: JSONObject.NULL)
             put("closest_entry_gap", r.closestEntryGap ?: JSONObject.NULL)
@@ -2422,6 +2498,7 @@ class LanDashboardServer(
             put("is_expiry_day", s.isExpiryDay)
             put("lot_size", s.lotSize ?: JSONObject.NULL)
             put("lot_size_source", s.lotSizeSource ?: JSONObject.NULL)
+            if (lean) put("is_lean", true)
         }
     }
 

@@ -226,6 +226,27 @@ let lastFiltersSignature = '';
 let signalsLoadSeq = 0;
 let lastSignalsData = [];
 let lastSignalsSummary = null;
+const SIGNALS_PAGE_SIZE = 50;
+let signalsTotalCount = 0;
+let signalsHasMore = false;
+let signalsNeedsReviewCount = 0;
+let signalsAbortController = null;
+let signalSearchDebounceTimer = null;
+const signalFullCache = new Map(); // signalId -> hydrated full signal (events + raw_levels)
+const viewVisitedCache = new Set(); // tabs with warm DOM snapshots
+let activeViewSyncToken = 0;
+
+function setViewSyncing(active, label = 'Syncing...') {
+  const pill = $('#view-sync-pill');
+  const txt = $('#view-sync-text');
+  if (!pill) return;
+  if (active) {
+    if (txt) txt.textContent = label;
+    pill.style.display = 'inline-flex';
+  } else {
+    pill.style.display = 'none';
+  }
+}
 let reviewQueueIds = [];
 let reviewQueueIdx = 0;
 let reviewQueueMode = false;
@@ -1537,22 +1558,12 @@ function buildCardRawHtml(r) {
           <pre class="raw-msg-box">${esc(r.message)}</pre>`;
 }
 
-function createSignalCardElement(r) {
-  const isExpanded = expandedSignals.has(r.id);
-  const isChecked = selectedSignals.has(r.id);
-  const needsReview = r.parsing_status === 'needs_review' || r.manual_review_status === 'required' || r.verification_status === 'manual_review';
-  const card = document.createElement('div');
-  card.className = `signal-card ${isExpanded ? 'open' : ''} ${needsReview ? 'card-needs-review' : ''}`;
-  card.dataset.cardId = String(r.id);
-  card.innerHTML = `
-    <div class="signal-card-header" data-toggle-id="${r.id}">
-      ${buildCardHeaderInnerHtml(r, isExpanded, isChecked)}
-    </div>
-    <div class="signal-card-body" style="display:${isExpanded ? 'block' : 'none'}">
+function buildCardBodyHtml(r) {
+  return `
       <div class="card-status-slot">${buildCardStatusHtml(r)}</div>
       <div class="card-legs-slot">${buildLegsHtml(r)}</div>
       <div class="dropdown-grid">
-        <div class="dd-panel"><h4>Trade Execution Timeline</h4><div class="card-timeline-slot">${buildTimelineHtml(r)}</div></div>
+        <div class="dd-panel"><h4>Trade Execution Timeline</h4><div class="card-timeline-slot">${r.is_lean && !(r.events && r.events.length) ? '<p class="muted">Loading trade timeline...</p>' : buildTimelineHtml(r)}</div></div>
         <div class="dd-panel">
           <div class="toolbar" style="margin-bottom:6px">
             <h4 style="margin:0">Candle Chart &amp; Trade Markers</h4>
@@ -1577,11 +1588,83 @@ function createSignalCardElement(r) {
       <div class="dropdown-grid" style="margin-top:12px">
         <div class="dd-panel card-parsed-slot">${buildCardParsedHtml(r)}</div>
         <div class="dd-panel card-raw-slot">${buildCardRawHtml(r)}</div>
-      </div>
+      </div>`;
+}
+
+function mergeHydratedFields(r) {
+  if (!r || !r.is_lean) return r;
+  const cached = signalFullCache.get(r.id);
+  if (cached && cached.updated_at === r.updated_at) {
+    return { ...r, events: cached.events || [], raw_levels: cached.raw_levels ?? null, is_lean: false };
+  }
+  return r;
+}
+
+async function hydrateLeanSignal(signalId, card) {
+  const cur = lastSignalsData.find(x => x.id === signalId);
+  if (!cur || !cur.is_lean) return;
+  const cached = signalFullCache.get(signalId);
+  if (cached && cached.updated_at === cur.updated_at) {
+    const merged = mergeHydratedFields(cur);
+    const idx = lastSignalsData.findIndex(x => x.id === signalId);
+    if (idx >= 0) lastSignalsData[idx] = merged;
+    if (card) patchSignalCardInPlace(card, merged);
+    return;
+  }
+  try {
+    const qp = new URLSearchParams();
+    if (sf.pnl_basis) qp.set('pnl_basis', sf.pnl_basis);
+    if (sf.entry_mode) qp.set('entry_mode', sf.entry_mode);
+    if (sf.execution_mode) qp.set('execution_mode', sf.execution_mode);
+    const full = await api(`/api/v1/signals/${signalId}?${qp.toString()}`);
+    if (!full || !full.id) return;
+    signalFullCache.set(signalId, full);
+    const idx = lastSignalsData.findIndex(x => x.id === signalId);
+    if (idx >= 0) lastSignalsData[idx] = full;
+    if (card && expandedSignals.has(signalId)) {
+      patchSignalCardInPlace(card, full);
+      cardSignatures.set(signalId, computeCardSignature(full, sf.pnl_basis));
+    }
+  } catch (_) {
+    const tlSlot = card?.querySelector('.card-timeline-slot');
+    if (tlSlot && tlSlot.textContent.includes('Loading trade timeline')) {
+      tlSlot.innerHTML = buildTimelineHtml(cur);
+    }
+  }
+}
+
+function createSignalCardElement(rawSig) {
+  const r = mergeHydratedFields(rawSig);
+  const isExpanded = expandedSignals.has(r.id);
+  const isChecked = selectedSignals.has(r.id);
+  const needsReview = r.parsing_status === 'needs_review' || r.manual_review_status === 'required' || r.verification_status === 'manual_review';
+  const card = document.createElement('div');
+  card.className = `signal-card ${isExpanded ? 'open' : ''} ${needsReview ? 'card-needs-review' : ''}`;
+  card.dataset.cardId = String(r.id);
+  card.innerHTML = `
+    <div class="signal-card-header" data-toggle-id="${r.id}">
+      ${buildCardHeaderInnerHtml(r, isExpanded, isChecked)}
+    </div>
+    <div class="signal-card-body" data-hydrated="${isExpanded ? '1' : '0'}" style="display:${isExpanded ? 'block' : 'none'}">
+      ${isExpanded ? buildCardBodyHtml(r) : ''}
     </div>`;
 
   bindSignalCardEvents(card, r.id);
+  if (isExpanded) {
+    bindCardBodyEvents(card, r.id);
+    if (r.is_lean) hydrateLeanSignal(r.id, card);
+  }
   return card;
+}
+
+function ensureCardBodyRendered(card, r) {
+  const body = card.querySelector('.signal-card-body');
+  if (!body || body.dataset.hydrated === '1') return;
+  const sig = mergeHydratedFields(r || lastSignalsData.find(x => x.id === Number(card.dataset.cardId)));
+  if (!sig) return;
+  body.innerHTML = buildCardBodyHtml(sig);
+  body.dataset.hydrated = '1';
+  bindCardBodyEvents(card, sig.id);
 }
 
 function bindCardHeaderEvents(headerEl, id) {
@@ -1612,14 +1695,20 @@ function bindSignalCardEvents(card, id) {
         if (chev) chev.textContent = '▼';
         destroyChartInstance(id);
       } else {
+        const sigObj = lastSignalsData.find(x => x.id === id) || null;
+        ensureCardBodyRendered(card, sigObj);
         expandedSignals.add(id);
         card.classList.add('open');
         body.style.display = 'block';
         if (chev) chev.textContent = '▲';
+        if (sigObj?.is_lean) hydrateLeanSignal(id, card);
         loadCardChart(id, { forceRefresh: false, silent: false, preserveViewport: true });
       }
     };
   }
+}
+
+function bindCardBodyEvents(card, id) {
   const revBtn = card.querySelector('[data-review-card]');
   if (revBtn) revBtn.onclick = e => { e.stopPropagation(); reviewParse(id, null); };
 
@@ -1628,6 +1717,7 @@ function bindSignalCardEvents(card, id) {
     refreshBtn.onclick = e => {
       e.stopPropagation();
       busy(refreshBtn, 'Fetching...', async () => {
+        signalFullCache.delete(id);
         await loadCardChart(id, { forceRefresh: true, silent: false, preserveViewport: true });
         await loadSignals({ skipChartRefresh: true });
       });
@@ -1678,6 +1768,7 @@ function bindSignalCardEvents(card, id) {
           renderSignalExpiryPicker(id, payload);
         }
         if (res?.signal) {
+          signalFullCache.set(id, res.signal);
           const idx = lastSignalsData.findIndex(x => x.id === id);
           if (idx >= 0) lastSignalsData[idx] = res.signal;
           patchSignalCardInPlace(card, res.signal);
@@ -1701,6 +1792,7 @@ function bindSignalCardEvents(card, id) {
         expandedSignals.delete(id);
         destroyChartInstance(id);
         chartCache.delete(id);
+        signalFullCache.delete(id);
         signalExpiriesCache.delete(id);
         await loadSignals();
       });
@@ -1708,10 +1800,11 @@ function bindSignalCardEvents(card, id) {
   }
 }
 
-function patchSignalCardInPlace(card, r) {
+function patchSignalCardInPlace(card, rawSig) {
+  const r = mergeHydratedFields(rawSig);
   const isExpanded = expandedSignals.has(r.id);
   const isChecked = selectedSignals.has(r.id);
-  const needsReview = r.parsing_status !== 'parsed';
+  const needsReview = r.parsing_status === 'needs_review' || r.manual_review_status === 'required' || r.verification_status === 'manual_review';
   card.classList.toggle('open', isExpanded);
   card.classList.toggle('card-needs-review', needsReview);
 
@@ -1721,22 +1814,30 @@ function patchSignalCardInPlace(card, r) {
     bindCardHeaderEvents(hdr, r.id);
   }
   const body = card.querySelector('.signal-card-body');
-  if (body) body.style.display = isExpanded ? 'block' : 'none';
+  if (body) {
+    if (isExpanded && body.dataset.hydrated !== '1') {
+      ensureCardBodyRendered(card, r);
+    }
+    body.style.display = isExpanded ? 'block' : 'none';
+    if (body.dataset.hydrated === '1') {
+      const statusSlot = card.querySelector('.card-status-slot');
+      if (statusSlot) statusSlot.innerHTML = buildCardStatusHtml(r);
 
-  const statusSlot = card.querySelector('.card-status-slot');
-  if (statusSlot) statusSlot.innerHTML = buildCardStatusHtml(r);
+      const legsSlot = card.querySelector('.card-legs-slot');
+      if (legsSlot) legsSlot.innerHTML = buildLegsHtml(r);
 
-  const legsSlot = card.querySelector('.card-legs-slot');
-  if (legsSlot) legsSlot.innerHTML = buildLegsHtml(r);
+      const tlSlot = card.querySelector('.card-timeline-slot');
+      if (tlSlot) tlSlot.innerHTML = (r.is_lean && !(r.events && r.events.length))
+        ? '<p class="muted">Loading trade timeline...</p>'
+        : buildTimelineHtml(r);
 
-  const tlSlot = card.querySelector('.card-timeline-slot');
-  if (tlSlot) tlSlot.innerHTML = buildTimelineHtml(r);
+      const parsedSlot = card.querySelector('.card-parsed-slot');
+      if (parsedSlot) parsedSlot.innerHTML = buildCardParsedHtml(r);
 
-  const parsedSlot = card.querySelector('.card-parsed-slot');
-  if (parsedSlot) parsedSlot.innerHTML = buildCardParsedHtml(r);
-
-  const rawSlot = card.querySelector('.card-raw-slot');
-  if (rawSlot) rawSlot.innerHTML = buildCardRawHtml(r);
+      const rawSlot = card.querySelector('.card-raw-slot');
+      if (rawSlot) rawSlot.innerHTML = buildCardRawHtml(r);
+    }
+  }
 
   // Note: #chart-wrap-{id} and #chart-hover-{id} are intentionally untouched!
 }
@@ -1912,6 +2013,10 @@ function renderSignalTable(data, options = {}) {
           const isExp = expandedSignals.has(r.id);
           cardEl.classList.toggle('open', isExp);
           const body = cardEl.querySelector('.signal-card-body');
+          if (isExp && body && body.dataset.hydrated !== '1') {
+            ensureCardBodyRendered(cardEl, r);
+            if (r.is_lean) hydrateLeanSignal(r.id, cardEl);
+          }
           if (body && body.style.display !== (isExp ? 'block' : 'none')) {
             body.style.display = isExp ? 'block' : 'none';
           }
@@ -1933,6 +2038,11 @@ function renderSignalTable(data, options = {}) {
   // Silently update expanded charts ONLY when needed (never tearing down mounted canvases)
   expandedSignals.forEach(id => {
     if (!visibleIds.has(id)) return;
+    const cardEl = container.querySelector(`.signal-card[data-card-id="${id}"]`);
+    const sigObj = data.find(x => x.id === id) || null;
+    if (cardEl && sigObj?.is_lean) {
+      hydrateLeanSignal(id, cardEl);
+    }
     const chartRelChanged = chartRelevantChangedIds.has(id);
     if (shouldSilentlyRefreshExpandedChart(id, chartRelChanged, options)) {
       loadCardChart(id, { forceRefresh: false, silent: true, preserveViewport: true });
@@ -1940,7 +2050,6 @@ function renderSignalTable(data, options = {}) {
       // Update fullscreen header badges in place without a network call if already mounted
       const ctrl = chartInstances.get(id);
       const cached = chartCache.get(id);
-      const sigObj = data.find(x => x.id === id) || null;
       if (ctrl && ctrl.mounted && cached) {
         ctrl.updateData(cached, sigObj, { preserveViewport: true });
       }
@@ -1949,7 +2058,7 @@ function renderSignalTable(data, options = {}) {
 }
 
 async function openSignalInManagement(signalId) {
-  sf = { group_id: '', category: '', channel: '', status: '', tp_filter: '', pnl_basis: 'tp1', entry_mode: 'avg', date_from: '', date_to: '', notification_filter: 'all' };
+  sf = { group_id: '', category: '', channel: '', status: '', tp_filter: '', pnl_basis: 'tp1', entry_mode: 'avg', execution_mode: 'standard', date_from: '', date_to: '', notification_filter: 'all' };
   signalSearchQuery = '';
   if ($('#signal-search')) $('#signal-search').value = '';
   expandedSignals.add(Number(signalId));
@@ -2864,11 +2973,41 @@ function renderActiveFilterChips() {
   });
 }
 
-async function loadSignals(options = {}) {
-  const seq = ++signalsLoadSeq;
-  let f = await api('/api/v1/signals/filters' + (sf.category ? '?category=' + encodeURIComponent(sf.category) : ''));
-  if (seq !== signalsLoadSeq) return;
+function renderSignalsPaginationBar() {
+  const bar = $('#signals-pagination-bar');
+  const statusEl = $('#signals-page-status');
+  const loadMoreBtn = $('#signals-load-more-btn');
+  const loadAllBtn = $('#signals-load-all-btn');
+  if (!bar) return;
 
+  const shown = lastSignalsData.length;
+  const total = Math.max(signalsTotalCount, shown);
+  if (total === 0) {
+    bar.style.display = 'none';
+    return;
+  }
+  bar.style.display = 'flex';
+  if (statusEl) {
+    statusEl.textContent = signalsHasMore
+      ? `Showing ${shown.toLocaleString()} of ${total.toLocaleString()} signals`
+      : `Showing all ${total.toLocaleString()} signal${total === 1 ? '' : 's'}`;
+  }
+  const remaining = Math.max(0, total - shown);
+  if (loadMoreBtn) {
+    loadMoreBtn.style.display = signalsHasMore ? 'inline-flex' : 'none';
+    const nextStep = Math.min(SIGNALS_PAGE_SIZE, remaining);
+    loadMoreBtn.textContent = `Load ${nextStep} More`;
+    loadMoreBtn.onclick = () => busy(loadMoreBtn, 'Loading...', () => loadSignals({ append: true, skipChartRefresh: true }));
+  }
+  if (loadAllBtn) {
+    loadAllBtn.style.display = (signalsHasMore && remaining > SIGNALS_PAGE_SIZE) ? 'inline-flex' : 'none';
+    loadAllBtn.textContent = `Load All (${total.toLocaleString()})`;
+    loadAllBtn.onclick = () => busy(loadAllBtn, 'Loading all...', () => loadSignals({ append: true, loadAll: true, skipChartRefresh: true }));
+  }
+}
+
+function applySignalFiltersMeta(f) {
+  if (!f) return;
   signalGroupsCache = Array.isArray(f.groups) ? f.groups : [];
   const groupsSig = signalGroupsCache.map(g => `${g.id}:${g.name}:${g.member_count ?? g.channel_count ?? 0}`).join(',');
   const filtersSig = `${sf.category}|${sf.group_id}|${(f.categories || []).join(',')}|${(f.channels || []).join(',')}|${groupsSig}`;
@@ -2876,7 +3015,7 @@ async function loadSignals(options = {}) {
     lastFiltersSignature = filtersSig;
     const catButtons = [
       `<button class="category-filter ${sf.category === '' ? 'active' : ''}" data-cat="">All Categories</button>`,
-      ...f.categories.map(c => `<button class="category-filter ${c === sf.category ? 'active' : ''}" data-cat="${esc(c)}">${esc(c)}</button>`)
+      ...(f.categories || []).map(c => `<button class="category-filter ${c === sf.category ? 'active' : ''}" data-cat="${esc(c)}">${esc(c)}</button>`)
     ];
     $('#category-filters').innerHTML = catButtons.join('');
     const gfHost = $('#group-filters');
@@ -2906,7 +3045,7 @@ async function loadSignals(options = {}) {
         signalGroupsCache.map(g => `<option value="${esc(g.id)}">${esc(g.name)} (${esc(g.member_count ?? (g.channels || []).length ?? 0)} ch)</option>`).join('');
     }
     let s = $('#channel-filter');
-    s.innerHTML = '<option value="">All channels</option>' + f.channels.map(c => `<option>${esc(c)}</option>`).join('');
+    s.innerHTML = '<option value="">All channels</option>' + (f.channels || []).map(c => `<option>${esc(c)}</option>`).join('');
     document.querySelectorAll('[data-cat]').forEach(b => b.onclick = () => { sf.category = b.dataset.cat; sf.channel = ''; loadSignals(); });
   }
   if ($('#group-filter')) $('#group-filter').value = String(sf.group_id || '');
@@ -2920,21 +3059,79 @@ async function loadSignals(options = {}) {
   if ($('#signal-date-to')) $('#signal-date-to').value = sf.date_to;
   $('#notification-type-filter').value = sf.notification_filter;
   renderActiveFilterChips();
+}
+
+async function loadSignals(options = {}) {
+  const isAppend = Boolean(options.append);
+  const seq = isAppend ? signalsLoadSeq : ++signalsLoadSeq;
+
+  if (!isAppend) {
+    if (signalsAbortController) {
+      try { signalsAbortController.abort(); } catch (_) {}
+    }
+    signalsAbortController = new AbortController();
+  }
+  const controller = signalsAbortController;
+  if (currentView === 'signals') {
+    setViewSyncing(true, isAppend ? 'Loading more...' : 'Syncing signals...');
+  }
 
   let q = new URLSearchParams(sf);
   [...q].forEach(([k, v]) => !v && q.delete(k));
-  const qs = q.size ? '?' + q : '';
-  let [data, summary] = await Promise.all([
-    api('/api/v1/signals' + qs),
-    api('/api/v1/signals/summary' + qs)
-  ]);
-  if (seq !== signalsLoadSeq) return;
+  const searchTrim = signalSearchQuery.trim();
+  if (searchTrim) q.set('search', searchTrim);
 
-  lastSignalsData = data;
-  lastSignalsSummary = summary;
+  const offset = isAppend ? lastSignalsData.length : 0;
+  const fetchLimit = options.loadAll
+    ? 5000
+    : (isAppend
+      ? SIGNALS_PAGE_SIZE
+      : (options.fromWs && lastSignalsData.length > SIGNALS_PAGE_SIZE ? Math.min(lastSignalsData.length, 500) : SIGNALS_PAGE_SIZE));
+  q.set('offset', String(offset));
+  q.set('limit', String(fetchLimit));
+  q.set('include_summary', isAppend ? '0' : '1');
+  q.set('include_filters', isAppend ? '0' : '1');
+  q.set('lean', '1');
 
-  // Update Needs-Review queue badge
-  const reviewCount = data.filter(r => r.parsing_status === 'needs_review' || r.manual_review_status === 'required' || r.verification_status === 'manual_review').length;
+  let pageResp;
+  try {
+    pageResp = await api('/api/v1/signals/page?' + q.toString(), { signal: controller?.signal });
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    if (currentView === 'signals') setViewSyncing(false);
+    throw err;
+  }
+  if (!isAppend && seq !== signalsLoadSeq) return;
+
+  const pageItems = Array.isArray(pageResp?.items) ? pageResp.items.map(mergeHydratedFields) : [];
+  if (pageResp?.filters) {
+    applySignalFiltersMeta(pageResp.filters);
+  } else {
+    renderActiveFilterChips();
+  }
+
+  if (isAppend) {
+    const existingIds = new Set(lastSignalsData.map(x => x.id));
+    for (const item of pageItems) {
+      if (!existingIds.has(item.id)) {
+        lastSignalsData.push(item);
+        existingIds.add(item.id);
+      }
+    }
+  } else {
+    lastSignalsData = pageItems;
+  }
+  signalsTotalCount = Number(pageResp?.total_count ?? lastSignalsData.length);
+  signalsHasMore = Boolean(pageResp?.has_more);
+  signalsNeedsReviewCount = Number(pageResp?.needs_review_count ?? 0);
+
+  if (pageResp?.summary) {
+    lastSignalsSummary = pageResp.summary;
+  }
+  const summary = lastSignalsSummary;
+
+  // Update Needs-Review queue badge across the full matching filter set
+  const reviewCount = signalsNeedsReviewCount;
   const revBtn = $('#open-review-queue-btn');
   const revCntEl = $('#review-queue-count');
   if (revBtn && revCntEl) {
@@ -3016,6 +3213,9 @@ async function loadSignals(options = {}) {
 
   const visibleData = getFilteredVisibleSignals();
   renderSignalTable(visibleData, options);
+  renderSignalsPaginationBar();
+  viewVisitedCache.add('signals');
+  if (currentView === 'signals') setViewSyncing(false);
 
   let selectCurrent = () => { getFilteredVisibleSignals().forEach(x => selectedSignals.add(x.id)); syncSelectionCheckboxes(); };
   $('#select-all').onclick = selectCurrent;
@@ -4111,6 +4311,10 @@ function show(view) {
   if (view !== 'signals') {
     const fsChart = document.querySelector('.chart-box.chart-fullscreen');
     if (fsChart && typeof fsChart._exitFullscreen === 'function') fsChart._exitFullscreen();
+    if (signalsAbortController) {
+      try { signalsAbortController.abort(); } catch (_) {}
+      signalsAbortController = null;
+    }
   }
   currentView = view;
   document.querySelectorAll('nav button,.view').forEach(x => x.classList.remove('active'));
@@ -4120,18 +4324,41 @@ function show(view) {
   updateBatchBar();
   if (!authSessionToken) return;
   loadApiHealth().catch(() => {});
-  ({
-    overview, inbox: loadInboxView, notifications: notificationLog, integrations, signals: () => loadSignals(),
+
+  const syncToken = ++activeViewSyncToken;
+  const loaderMap = {
+    overview,
+    inbox: loadInboxView,
+    notifications: notificationLog,
+    integrations,
+    signals: () => loadSignals(),
     multistrike: loadMultiStrikeView,
     analyzer: loadFormatTrainerView,
     market: async () => { await loadApiHealth(); await coverage(); updateProviderUI(); },
-    analytics: loadAnalytics, logs: loadLogs,
+    analytics: loadAnalytics,
+    logs: loadLogs,
     settings: async () => {
       let x = await api('/api/v1/settings');
       Object.entries(x).forEach(([k, v]) => $('#settings-form')[k] && ($('#settings-form')[k].value = v));
       await loadDefaultSlSettings();
     }
-  }[view] || (() => {}))();
+  };
+  const fn = loaderMap[view];
+  if (!fn) {
+    setViewSyncing(false);
+    return;
+  }
+  const hasWarmSnapshot = viewVisitedCache.has(view);
+  setViewSyncing(true, hasWarmSnapshot ? 'Refreshing...' : 'Loading...');
+  Promise.resolve()
+    .then(() => fn())
+    .then(() => { viewVisitedCache.add(view); })
+    .catch(err => {
+      if (err && err.name !== 'AbortError') console.error(`Failed loading view ${view}:`, err);
+    })
+    .finally(() => {
+      if (syncToken === activeViewSyncToken) setViewSyncing(false);
+    });
 }
 
 // Event bindings
@@ -4203,6 +4430,10 @@ if ($('#signal-search')) {
     signalSearchQuery = e.target.value || '';
     renderActiveFilterChips();
     renderSignalTable(getFilteredVisibleSignals(), { skipChartRefresh: true });
+    clearTimeout(signalSearchDebounceTimer);
+    signalSearchDebounceTimer = setTimeout(() => {
+      loadSignals({ skipChartRefresh: true }).catch(() => {});
+    }, 250);
   };
 }
 if ($('#group-filter')) $('#group-filter').onchange = e => { sf.group_id = e.target.value; loadSignals(); };

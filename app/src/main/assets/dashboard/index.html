@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Signal Analyzer — LAN Dashboard</title>
-  <link rel="stylesheet" href="/style.css?v=2.6">
+  <link rel="stylesheet" href="/style.css?v=2.7">
 </head>
 <body>
 <aside>
@@ -23,7 +23,7 @@
     <button data-view="logs">System Logs</button>
     <button data-view="notifications">Notification Log</button>
   </nav>
-  <p class="foot">Android Local-First • LAN v2.6</p>
+  <p class="foot">Android Local-First • LAN v2.7</p>
 </aside>
 
 <main>
@@ -33,6 +33,7 @@
       <p id="sub">Notifications, parsed signals, and verification served directly from your Android device.</p>
     </div>
     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span id="view-sync-pill" class="view-sync-pill" style="display:none"><span class="sync-dot"></span><span id="view-sync-text">Syncing...</span></span>
       <span id="health">Waiting for LAN pairing</span>
       <button type="button" id="lock-session-btn" class="ch-btn" style="display:none">Lock Session</button>
     </div>
@@ -484,6 +485,13 @@
       <div id="signals-pnl-summary" class="pnl-summary-strip sticky-pnl"></div>
       <output id="process-result"></output>
       <div id="signals-list" class="signals-accordion"></div>
+      <div id="signals-pagination-bar" class="signals-pagination-bar" style="display:none">
+        <span id="signals-page-status" class="muted">Showing 0 of 0 signals</span>
+        <div class="signals-page-actions">
+          <button type="button" id="signals-load-more-btn" class="primary">Load 50 More</button>
+          <button type="button" id="signals-load-all-btn">Load All</button>
+        </div>
+      </div>
     </article>
 
     <div id="batch-action-bar" class="batch-floating-bar hidden">
@@ -1064,6 +1072,6 @@
   </div>
 </div>
 
-<script src="/app.js?v=2.6"></script>
+<script src="/app.js?v=2.7"></script>
 </body>
 </html>

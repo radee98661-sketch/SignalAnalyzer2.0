@@ -36,6 +36,7 @@ import java.time.LocalDate
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
 data class EntrySceneStats(
@@ -84,7 +85,8 @@ data class EnrichedSignal(
     val isExpiredContract: Boolean = false,
     val isExpiryDay: Boolean = false,
     val lotSize: Double? = null,
-    val lotSizeSource: String? = null
+    val lotSizeSource: String? = null,
+    val sentAtInstant: Instant? = null
 ) {
     val closestEntryPct: Double?
         get() {
@@ -482,6 +484,16 @@ data class OverviewData(
     val todayIstLabel: String = ""
 )
 
+data class PagedSignalsResult(
+    val items: List<EnrichedSignal>,
+    val totalCount: Int,
+    val offset: Int,
+    val limit: Int,
+    val hasMore: Boolean,
+    val needsReviewCount: Int,
+    val summary: FilteredPnlSummary? = null
+)
+
 data class InboxChannelItem(
     val channel: String,
     val category: String,
@@ -627,6 +639,65 @@ class SignalRepository(
     private val istZone = ZoneOffset.ofHoursMinutes(5, 30)
     private val angelDateFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(istZone)
 
+    private data class CachedSettingsBundle(
+        val version: Long,
+        val settings: Map<String, String>,
+        val rules: Map<String, DefaultSlCategoryRule>,
+        val initialWait: Int,
+        val repeatMins: Int,
+        val fastPhaseMins: Int,
+        val extendedIntervalMins: Int,
+        val entryExpiryHours: Long,
+        val monitorDays: Long,
+        val teaserWindowMins: Long
+    )
+
+    private data class CachedEntry<T>(
+        val version: Long,
+        val savedAtMs: Long,
+        val value: T
+    )
+
+    @Volatile
+    private var settingsCache: CachedSettingsBundle? = null
+    @Volatile
+    private var channelsByCategoryCache: CachedEntry<Pair<List<String>, Map<String, List<String>>>>? = null
+    private val overviewCache = ConcurrentHashMap<String, CachedEntry<OverviewData>>()
+    private val analyticsCache = ConcurrentHashMap<String, CachedEntry<List<FilteredChannelAnalyticsRow>>>()
+    private val signalsSetCache = ConcurrentHashMap<String, CachedEntry<List<EnrichedSignal>>>()
+
+    fun invalidateCaches(bumpVersion: Boolean = false) {
+        if (bumpVersion) eventBus.bumpMutationVersion()
+        settingsCache = null
+        channelsByCategoryCache = null
+        overviewCache.clear()
+        analyticsCache.clear()
+        signalsSetCache.clear()
+    }
+
+    private suspend fun getCachedSettingsBundle(): CachedSettingsBundle {
+        val ver = eventBus.mutationVersion
+        val existing = settingsCache
+        if (existing != null && existing.version == ver) return existing
+        val map = db.coreDao().getAllSettings().associate { it.key to it.value }
+        val bundle = CachedSettingsBundle(
+            version = ver,
+            settings = map,
+            rules = DefaultRulesEngine.rulesFromJson(map["default_sl_rules"]),
+            initialWait = map["verification_initial_wait_minutes"]?.toIntOrNull() ?: 15,
+            repeatMins = map["verification_repeat_minutes"]?.toIntOrNull() ?: 15,
+            fastPhaseMins = map["verification_fast_phase_minutes"]?.toIntOrNull() ?: 60,
+            extendedIntervalMins = map["verification_extended_interval_minutes"]?.toIntOrNull() ?: 60,
+            entryExpiryHours = map["verification_entry_expiry_hours"]?.toLongOrNull()
+                ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS,
+            monitorDays = SignalLifecyclePolicy.resolveTradeMonitorDays(map),
+            teaserWindowMins = (map["teaser_link_window_minutes"]?.toLongOrNull()
+                ?: SignalIngestionService.DEFAULT_TEASER_LINK_WINDOW_MINUTES).coerceAtLeast(1L)
+        )
+        settingsCache = bundle
+        return bundle
+    }
+
     suspend fun saveFormatTemplateAndReparse(
         id: Long? = null,
         name: String,
@@ -712,8 +783,7 @@ class SignalRepository(
         )
     }
 
-    suspend fun getSettings(): Map<String, String> =
-        db.coreDao().getAllSettings().associate { it.key to it.value }
+    suspend fun getSettings(): Map<String, String> = getCachedSettingsBundle().settings
 
     suspend fun saveSettings(values: Map<String, String>) {
         val now = TimeUtils.utcNowIso()
@@ -740,6 +810,7 @@ class SignalRepository(
         for ((k, v) in normalized) {
             core.upsertSetting(ApplicationSettingEntity(k, v, now))
         }
+        invalidateCaches()
         eventBus.emit(AppEvent("server.status", null, "settings_updated", null, now))
     }
 
@@ -791,6 +862,7 @@ class SignalRepository(
                 message = "Updated Default SL, TP1-TP3, and Lot/Dollar sizing rules (recalculated $recalculated verified trades)"
             )
         )
+        invalidateCaches()
         eventBus.emit(AppEvent("signal.changed", null, "rules_updated", "recalculated=$recalculated", now))
         return recalculated
     }
@@ -844,6 +916,14 @@ class SignalRepository(
         val todayStartIso = todayStartUtc.toString()
         val todayEndIso = todayEndUtc.toString()
         val selectedCat = if (category.isBlank()) "" else canonicalCategory(category)
+        val ver = eventBus.mutationVersion
+        val cacheKey = "$selectedCat|$todayIst"
+        val nowWallMs = System.currentTimeMillis()
+        overviewCache[cacheKey]?.let { cached ->
+            if (cached.version == ver && (nowWallMs - cached.savedAtMs) < 15_000L) {
+                return cached.value
+            }
+        }
 
         val catMap = linkedMapOf<String, Int>()
         for (name in CATEGORY_ALIASES.keys) catMap[name] = 0
@@ -852,17 +932,15 @@ class SignalRepository(
             catMap[canon] = (catMap[canon] ?: 0) + item.value
         }
 
-        val settings = getSettings()
-        val initWait = settings["verification_initial_wait_minutes"]?.toIntOrNull() ?: 15
-        val repeatMins = settings["verification_repeat_minutes"]?.toIntOrNull() ?: 15
-        val fastPhaseMins = settings["verification_fast_phase_minutes"]?.toIntOrNull() ?: 60
-        val extendedIntervalMins = settings["verification_extended_interval_minutes"]?.toIntOrNull() ?: 60
-        val entryExpiryHours = settings["verification_entry_expiry_hours"]?.toLongOrNull()
-            ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
-        val monitorDays = SignalLifecyclePolicy.resolveTradeMonitorDays(settings)
-        val teaserWindowMins = (settings["teaser_link_window_minutes"]?.toLongOrNull() ?: SignalIngestionService.DEFAULT_TEASER_LINK_WINDOW_MINUTES)
-            .coerceAtLeast(1L)
-        val rules = DefaultRulesEngine.rulesFromJson(settings["default_sl_rules"])
+        val cfg = getCachedSettingsBundle()
+        val initWait = cfg.initialWait
+        val repeatMins = cfg.repeatMins
+        val fastPhaseMins = cfg.fastPhaseMins
+        val extendedIntervalMins = cfg.extendedIntervalMins
+        val entryExpiryHours = cfg.entryExpiryHours
+        val monitorDays = cfg.monitorDays
+        val teaserWindowMins = cfg.teaserWindowMins
+        val rules = cfg.rules
 
         suspend fun loadTodayRecentSignals(categoryAliases: List<String>?): List<EnrichedSignal> {
             val whereParts = mutableListOf(
@@ -892,18 +970,16 @@ class SignalRepository(
                     "WHERE ${whereParts.joinToString(" AND ")} " +
                     "ORDER BY COALESCE(r.notification_time, r.received_at) DESC, s.id DESC LIMIT 250"
             return core.querySignalsJoined(SimpleSQLiteQuery(sql, qArgs.toTypedArray()))
-                .filter { row ->
-                    val sentAt = TimeUtils.notificationInstant(row.notificationTime, row.receivedAt)
-                    SignalLifecyclePolicy.isOnIstDate(sentAt, todayIst)
-                }
+                .map { it to TimeUtils.notificationInstant(it.notificationTime, it.receivedAt) }
+                .filter { (_, sentAt) -> SignalLifecyclePolicy.isOnIstDate(sentAt, todayIst) }
                 .sortedWith(
-                    compareByDescending<SignalJoinedRow> { TimeUtils.notificationInstant(it.notificationTime, it.receivedAt) }
-                        .thenByDescending { it.id }
+                    compareByDescending<Pair<SignalJoinedRow, Instant>> { it.second }
+                        .thenByDescending { it.first.id }
                 )
                 .take(30)
-                .map {
+                .map { (row, sentAt) ->
                     enrichSignal(
-                        row = it,
+                        row = row,
                         initialWait = initWait,
                         repeatMins = repeatMins,
                         fastPhaseMins = fastPhaseMins,
@@ -911,7 +987,10 @@ class SignalRepository(
                         rules = rules,
                         entryExpiryHours = entryExpiryHours,
                         monitorDays = monitorDays,
-                        teaserWindowMins = teaserWindowMins
+                        teaserWindowMins = teaserWindowMins,
+                        leanListMode = true,
+                        nowUtc = now,
+                        precomputedSentAt = sentAt
                     )
                 }
         }
@@ -946,7 +1025,7 @@ class SignalRepository(
             val pnlInr = core.sumPnlByCurrency("INR")
             val pnlUsd = core.sumPnlByCurrency("USD")
 
-            return OverviewData(
+            val result = OverviewData(
                 notifications = total,
                 parsed = parsed,
                 today = today,
@@ -967,6 +1046,9 @@ class SignalRepository(
                 integrations = core.getAllIntegrations(),
                 todayIstLabel = todayIstLabel
             )
+            if (overviewCache.size > 12) overviewCache.clear()
+            overviewCache[cacheKey] = CachedEntry(ver, System.currentTimeMillis(), result)
+            return result
         }
 
         val aliases = categoryAliasesFor(selectedCat)
@@ -1076,7 +1158,7 @@ class SignalRepository(
         )
         val recentSignals = loadTodayRecentSignals(aliases)
 
-        return OverviewData(
+        val result = OverviewData(
             notifications = total,
             parsed = parsed,
             today = today,
@@ -1097,6 +1179,9 @@ class SignalRepository(
             integrations = core.getAllIntegrations(),
             todayIstLabel = todayIstLabel
         )
+        if (overviewCache.size > 12) overviewCache.clear()
+        overviewCache[cacheKey] = CachedEntry(ver, System.currentTimeMillis(), result)
+        return result
     }
 
     suspend fun getSignals(
@@ -1110,20 +1195,39 @@ class SignalRepository(
         tpFilter: String = "",
         groupId: Long? = null,
         limit: Int = 500,
-        executionMode: String = "standard"
+        executionMode: String = "standard",
+        leanListMode: Boolean = false
     ): List<EnrichedSignal> {
         val normExec = normalizeExecutionMode(executionMode)
-        val settings = getSettings()
-        val initialWait = settings["verification_initial_wait_minutes"]?.toIntOrNull() ?: 15
-        val repeatMins = settings["verification_repeat_minutes"]?.toIntOrNull() ?: 15
-        val fastPhaseMins = settings["verification_fast_phase_minutes"]?.toIntOrNull() ?: 60
-        val extendedIntervalMins = settings["verification_extended_interval_minutes"]?.toIntOrNull() ?: 60
-        val entryExpiryHours = settings["verification_entry_expiry_hours"]?.toLongOrNull()
-            ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
-        val monitorDays = SignalLifecyclePolicy.resolveTradeMonitorDays(settings)
-        val teaserWindowMins = (settings["teaser_link_window_minutes"]?.toLongOrNull() ?: SignalIngestionService.DEFAULT_TEASER_LINK_WINDOW_MINUTES)
-            .coerceAtLeast(1L)
-        val rules = DefaultRulesEngine.rulesFromJson(settings["default_sl_rules"])
+        val safeLimit = limit.coerceIn(1, 10000)
+        val ver = eventBus.mutationVersion
+        val cacheKey = buildString {
+            append(category.trim().lowercase(Locale.US)).append('|')
+            append(channel.trim().lowercase(Locale.US)).append('|')
+            append(symbol.trim().uppercase(Locale.US)).append('|')
+            append(status.trim().lowercase(Locale.US)).append('|')
+            append(notificationFilter.trim().lowercase(Locale.US)).append('|')
+            append(dateFrom.trim()).append('|')
+            append(dateTo.trim()).append('|')
+            append(tpFilter.trim().lowercase(Locale.US)).append('|')
+            append(groupId ?: 0L).append('|')
+            append(safeLimit).append('|')
+            append(normExec).append('|')
+            append(leanListMode)
+        }
+        signalsSetCache[cacheKey]?.let { cached ->
+            if (cached.version == ver) return cached.value
+        }
+
+        val cfg = getCachedSettingsBundle()
+        val initialWait = cfg.initialWait
+        val repeatMins = cfg.repeatMins
+        val fastPhaseMins = cfg.fastPhaseMins
+        val extendedIntervalMins = cfg.extendedIntervalMins
+        val entryExpiryHours = cfg.entryExpiryHours
+        val monitorDays = cfg.monitorDays
+        val teaserWindowMins = cfg.teaserWindowMins
+        val rules = cfg.rules
 
         val where = mutableListOf<String>()
         val args = mutableListOf<Any>()
@@ -1192,7 +1296,6 @@ class SignalRepository(
             }
         }
 
-        val safeLimit = limit.coerceIn(1, 10000)
         val sql = buildString {
             append(
                 "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, " +
@@ -1214,23 +1317,23 @@ class SignalRepository(
             append(" ORDER BY COALESCE(r.notification_time, r.received_at) DESC, s.id DESC LIMIT $safeLimit")
         }
 
-        val rawRows = db.coreDao().querySignalsJoined(SimpleSQLiteQuery(sql, args.toTypedArray()))
-            .filter { row ->
+        val nowUtc = Instant.now()
+        val rawRowsWithSentAt = db.coreDao().querySignalsJoined(SimpleSQLiteQuery(sql, args.toTypedArray()))
+            .map { row -> row to TimeUtils.notificationInstant(row.notificationTime, row.receivedAt) }
+            .filter { (_, sentAt) ->
                 if (parsedFromIst == null && parsedToIst == null) return@filter true
-                val sentDateIst = TimeUtils.notificationInstant(row.notificationTime, row.receivedAt)
-                    .atZone(SignalLifecyclePolicy.IST_ZONE)
-                    .toLocalDate()
+                val sentDateIst = sentAt.atZone(SignalLifecyclePolicy.IST_ZONE).toLocalDate()
                 val afterFrom = parsedFromIst == null || !sentDateIst.isBefore(parsedFromIst)
                 val beforeTo = parsedToIst == null || !sentDateIst.isAfter(parsedToIst)
                 afterFrom && beforeTo
             }
             .sortedWith(
-                compareByDescending<SignalJoinedRow> { TimeUtils.notificationInstant(it.notificationTime, it.receivedAt) }
-                    .thenByDescending { it.id }
+                compareByDescending<Pair<SignalJoinedRow, Instant>> { it.second }
+                    .thenByDescending { it.first.id }
             )
-        val enriched = rawRows.map {
+        val enriched = rawRowsWithSentAt.map { (row, sentAt) ->
             enrichSignal(
-                row = it,
+                row = row,
                 initialWait = initialWait,
                 repeatMins = repeatMins,
                 fastPhaseMins = fastPhaseMins,
@@ -1238,7 +1341,10 @@ class SignalRepository(
                 rules = rules,
                 entryExpiryHours = entryExpiryHours,
                 monitorDays = monitorDays,
-                teaserWindowMins = teaserWindowMins
+                teaserWindowMins = teaserWindowMins,
+                leanListMode = leanListMode,
+                nowUtc = nowUtc,
+                precomputedSentAt = sentAt
             )
         }
         val statusFiltered = if (!deferStatusToSimulation) {
@@ -1253,7 +1359,7 @@ class SignalRepository(
                 }
             }
         }
-        return when (tpFilter.trim().lowercase(Locale.US)) {
+        val finalResult = when (tpFilter.trim().lowercase(Locale.US)) {
             "tp1_plus" -> statusFiltered.filter { it.sceneForEntryMode("combined", "tp1", normExec).maxTpHit >= 1 }
             "tp2_plus" -> statusFiltered.filter { it.sceneForEntryMode("combined", "tp1", normExec).maxTpHit >= 2 }
             "tp3_plus" -> statusFiltered.filter { it.sceneForEntryMode("combined", "tp1", normExec).maxTpHit >= 3 }
@@ -1270,6 +1376,89 @@ class SignalRepository(
             "active" -> statusFiltered.filter { it.monitoringPhase in setOf("idle_15m", "fast_15m", "hourly_1h") }
             else -> statusFiltered
         }
+        if (signalsSetCache.size >= 16) signalsSetCache.clear()
+        signalsSetCache[cacheKey] = CachedEntry(ver, System.currentTimeMillis(), finalResult)
+        return finalResult
+    }
+
+    suspend fun getSignalsPage(
+        category: String = "",
+        channel: String = "",
+        symbol: String = "",
+        status: String = "",
+        notificationFilter: String = "all",
+        dateFrom: String = "",
+        dateTo: String = "",
+        tpFilter: String = "",
+        groupId: Long? = null,
+        offset: Int = 0,
+        limit: Int = 50,
+        executionMode: String = "standard",
+        pnlBasis: String = "tp1",
+        entryMode: String = "combined",
+        includeSummary: Boolean = true,
+        searchQuery: String = "",
+        leanListMode: Boolean = true
+    ): PagedSignalsResult {
+        val baseList = getSignals(
+            category = category,
+            channel = channel,
+            symbol = symbol,
+            status = status,
+            notificationFilter = notificationFilter,
+            dateFrom = dateFrom,
+            dateTo = dateTo,
+            tpFilter = tpFilter,
+            groupId = groupId,
+            limit = 5000,
+            executionMode = executionMode,
+            leanListMode = leanListMode
+        )
+        val q = searchQuery.trim().lowercase(Locale.US)
+        val matched = if (q.isEmpty()) {
+            baseList
+        } else {
+            baseList.filter { s ->
+                val r = s.row
+                (r.symbol?.lowercase(Locale.US)?.contains(q) == true) ||
+                    (r.channel?.lowercase(Locale.US)?.contains(q) == true) ||
+                    (r.category?.lowercase(Locale.US)?.contains(q) == true) ||
+                    (r.title?.lowercase(Locale.US)?.contains(q) == true) ||
+                    (r.message?.lowercase(Locale.US)?.contains(q) == true) ||
+                    r.verificationStatus.lowercase(Locale.US).contains(q) ||
+                    r.parsingStatus.lowercase(Locale.US).contains(q) ||
+                    r.id.toString().contains(q)
+            }
+        }
+        val safeOffset = offset.coerceAtLeast(0)
+        val safeLimit = limit.coerceIn(1, 5000)
+        val pageItems = if (safeOffset >= matched.size) {
+            emptyList()
+        } else {
+            matched.subList(safeOffset, minOf(safeOffset + safeLimit, matched.size))
+        }
+        val needsReviewCount = matched.count {
+            it.row.parsingStatus == "needs_review" ||
+                it.row.manualReviewStatus == "required" ||
+                it.row.verificationStatus == "manual_review"
+        }
+        val summary = if (includeSummary) {
+            computeFilteredPnlSummary(
+                signals = matched,
+                basis = pnlBasis,
+                entryMode = entryMode,
+                executionMode = executionMode
+            )
+        } else null
+        return PagedSignalsResult(
+            items = pageItems,
+            totalCount = matched.size,
+            offset = safeOffset,
+            limit = safeLimit,
+            hasMore = (safeOffset + pageItems.size) < matched.size,
+            needsReviewCount = needsReviewCount,
+            summary = summary
+        )
     }
 
     private data class ModeRollup(
@@ -1335,7 +1524,7 @@ class SignalRepository(
         for (s in items) {
             val scene = s.sceneForEntryMode(entryMode, normBasis, normExec)
             if (!scene.applicable) continue
-            val sentAt = TimeUtils.notificationInstant(s.row.notificationTime, s.row.receivedAt)
+            val sentAt = s.sentAtInstant ?: TimeUtils.notificationInstant(s.row.notificationTime, s.row.receivedAt)
             val isToday = SignalLifecyclePolicy.isOnIstDate(sentAt, todayIst)
             if (scene.entered) tradesTriggered++
             if (normExec != "standard") {
@@ -1482,6 +1671,11 @@ class SignalRepository(
         val normMode = normalizeEntryMode(entryMode)
         val normExec = normalizeExecutionMode(executionMode)
         val todayIst = SignalLifecyclePolicy.todayIst()
+        val ver = eventBus.mutationVersion
+        val cacheKey = "${category.trim().lowercase(Locale.US)}|${channel.trim().lowercase(Locale.US)}|${dateFrom.trim()}|${dateTo.trim()}|$normBasis|${groupId ?: 0L}|${verificationStatus.trim().lowercase(Locale.US)}|$normMode|$normExec|$todayIst"
+        analyticsCache[cacheKey]?.let { cached ->
+            if (cached.version == ver) return cached.value
+        }
         val all = getSignals(
             category = category,
             channel = channel,
@@ -1491,7 +1685,8 @@ class SignalRepository(
             dateTo = dateTo,
             groupId = groupId,
             limit = 5000,
-            executionMode = normExec
+            executionMode = normExec,
+            leanListMode = true
         )
         val groupNamesByChannel = mutableMapOf<String, MutableList<String>>()
         for (grp in listChannelGroups()) {
@@ -1502,12 +1697,12 @@ class SignalRepository(
                 }
             }
         }
-        return all.groupBy { it.row.channel?.ifBlank { "Unknown" } ?: "Unknown" }
+        val result = all.groupBy { it.row.channel?.ifBlank { "Unknown" } ?: "Unknown" }
             .map { (ch, items) ->
                 var todayTotal = 0
                 var parsed = 0
                 for (s in items) {
-                    val sentAt = TimeUtils.notificationInstant(s.row.notificationTime, s.row.receivedAt)
+                    val sentAt = s.sentAtInstant ?: TimeUtils.notificationInstant(s.row.notificationTime, s.row.receivedAt)
                     if (SignalLifecyclePolicy.isOnIstDate(sentAt, todayIst)) todayTotal++
                     if (s.row.parsingStatus in setOf("parsed", "manually_corrected")) parsed++
                 }
@@ -1561,6 +1756,9 @@ class SignalRepository(
                 )
             }
             .sortedWith(compareByDescending<FilteredChannelAnalyticsRow> { it.total }.thenBy { it.channel })
+        if (analyticsCache.size >= 16) analyticsCache.clear()
+        analyticsCache[cacheKey] = CachedEntry(ver, System.currentTimeMillis(), result)
+        return result
     }
 
     // ==================== Channel Groups CRUD & Grouped P&L ====================
@@ -1632,6 +1830,10 @@ class SignalRepository(
      * channels table so every channel belonging to any category is always returned without omission.
      */
     suspend fun getChannelsByCategoryMap(): Pair<List<String>, Map<String, List<String>>> {
+        val ver = eventBus.mutationVersion
+        channelsByCategoryCache?.let { cached ->
+            if (cached.version == ver) return cached.value
+        }
         val items = getAvailableChannelItems()
         val enabledCats = db.coreDao().getEnabledCategoryNames()
         val allChannels = items.map { it.channel }
@@ -1647,7 +1849,9 @@ class SignalRepository(
                 .filter { item -> item.categories.any { it.equals(canon, ignoreCase = true) } }
                 .map { it.channel }
         }
-        return allChannels to byCategory
+        val result = allChannels to byCategory
+        channelsByCategoryCache = CachedEntry(ver, System.currentTimeMillis(), result)
+        return result
     }
 
     suspend fun listChannelGroups(): List<ChannelGroupSummary> {
@@ -2152,13 +2356,19 @@ class SignalRepository(
 
     suspend fun getSignalEnriched(signalId: Long): EnrichedSignal? {
         val row = db.coreDao().getSignalJoinedById(signalId) ?: return null
-        val settings = getSettings()
-        val initWait = settings["verification_initial_wait_minutes"]?.toIntOrNull() ?: 15
-        val repeatMins = settings["verification_repeat_minutes"]?.toIntOrNull() ?: 15
-        val fastPhaseMins = settings["verification_fast_phase_minutes"]?.toIntOrNull() ?: 60
-        val extendedIntervalMins = settings["verification_extended_interval_minutes"]?.toIntOrNull() ?: 60
-        val rules = DefaultRulesEngine.rulesFromJson(settings["default_sl_rules"])
-        return enrichSignal(row, initWait, repeatMins, fastPhaseMins, extendedIntervalMins, rules)
+        val cfg = getCachedSettingsBundle()
+        return enrichSignal(
+            row = row,
+            initialWait = cfg.initialWait,
+            repeatMins = cfg.repeatMins,
+            fastPhaseMins = cfg.fastPhaseMins,
+            extendedIntervalMins = cfg.extendedIntervalMins,
+            rules = cfg.rules,
+            entryExpiryHours = cfg.entryExpiryHours,
+            monitorDays = cfg.monitorDays,
+            teaserWindowMins = cfg.teaserWindowMins,
+            leanListMode = false
+        )
     }
 
     suspend fun getFilters(category: String = ""): Pair<List<String>, List<String>> {
@@ -4411,10 +4621,12 @@ class SignalRepository(
         rules: Map<String, DefaultSlCategoryRule> = emptyMap(),
         entryExpiryHours: Long = SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS,
         monitorDays: Long = SignalLifecyclePolicy.DEFAULT_TRADE_MONITOR_DAYS,
-        teaserWindowMins: Long = SignalIngestionService.DEFAULT_TEASER_LINK_WINDOW_MINUTES
+        teaserWindowMins: Long = SignalIngestionService.DEFAULT_TEASER_LINK_WINDOW_MINUTES,
+        leanListMode: Boolean = false,
+        nowUtc: Instant = Instant.now(),
+        precomputedSentAt: Instant? = null
     ): EnrichedSignal {
-        val nowUtc = Instant.now()
-        val sigDt = TimeUtils.notificationInstant(row.notificationTime, row.receivedAt)
+        val sigDt = precomputedSentAt ?: TimeUtils.notificationInstant(row.notificationTime, row.receivedAt)
         val ageMins = maxOf(0.0, Duration.between(sigDt, nowUtc).seconds / 60.0)
         val sStatus = row.schedulerStatus
         val isWaitingTeaser = row.parsingStatus == "waiting_setup"
@@ -4434,9 +4646,8 @@ class SignalRepository(
         val expl = row.parsingExplanation.orEmpty()
         val targets = JsonUtils.jsonToDoubleList(row.targets)
         val additionalEntries = JsonUtils.jsonToDoubleList(row.additionalEntries)
-        val events = JsonUtils.jsonToEvents(row.eventsJson)
-        val legs = JsonUtils.jsonToLegs(row.legsJson)
-        val averageLeg = JsonUtils.jsonToAverageLeg(row.legsJson)
+        val events = if (leanListMode) emptyList() else JsonUtils.jsonToEvents(row.eventsJson)
+        val (legs, averageLeg) = JsonUtils.parseLegsAndAverage(row.legsJson)
 
         val firstDt = row.firstScheduledAt?.let { TimeUtils.parseUtcInstant(it) }
             ?: sigDt.plus(Duration.ofMinutes(initialWait.toLong()))
@@ -4593,7 +4804,8 @@ class SignalRepository(
             isExpiredContract = dteInfo.isExpired,
             isExpiryDay = dteInfo.isExpiryDay,
             lotSize = effLotSize,
-            lotSizeSource = effLotSource
+            lotSizeSource = effLotSource,
+            sentAtInstant = sigDt
         )
     }
 

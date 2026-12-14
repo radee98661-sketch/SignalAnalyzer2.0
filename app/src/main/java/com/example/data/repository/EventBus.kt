@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicLong
 
 class EventBus {
     private val _events = MutableSharedFlow<AppEvent>(extraBufferCapacity = 512)
@@ -17,7 +18,16 @@ class EventBus {
     private val _batchProgress = MutableStateFlow(BatchProgressState())
     val batchProgress: StateFlow<BatchProgressState> = _batchProgress.asStateFlow()
 
+    private val _mutationVersion = AtomicLong(0L)
+    val mutationVersion: Long
+        get() = _mutationVersion.get()
+
+    fun bumpMutationVersion(): Long = _mutationVersion.incrementAndGet()
+
     fun emit(event: AppEvent) {
+        if (event.type != "batch.progress") {
+            _mutationVersion.incrementAndGet()
+        }
         _events.tryEmit(event)
     }
 

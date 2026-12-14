@@ -79,7 +79,7 @@ object JsonUtils {
         }
     }
 
-    fun eventsToJson(events: List<TradeEvent>): String {
+    fun eventsToJsonArray(events: List<TradeEvent>): JSONArray {
         val arr = JSONArray()
         for (e in events) {
             arr.put(
@@ -92,8 +92,10 @@ object JsonUtils {
                 }
             )
         }
-        return arr.toString()
+        return arr
     }
+
+    fun eventsToJson(events: List<TradeEvent>): String = eventsToJsonArray(events).toString()
 
     fun jsonToEvents(raw: String?): List<TradeEvent> {
         if (raw.isNullOrBlank()) return emptyList()
@@ -118,7 +120,7 @@ object JsonUtils {
         }
     }
 
-    fun tpLevelsToJson(levels: List<com.example.domain.model.TargetLevelPnl>): String {
+    fun tpLevelsToJsonArray(levels: List<com.example.domain.model.TargetLevelPnl>): JSONArray {
         val arr = JSONArray()
         for (lv in levels) {
             arr.put(
@@ -132,8 +134,11 @@ object JsonUtils {
                 }
             )
         }
-        return arr.toString()
+        return arr
     }
+
+    fun tpLevelsToJson(levels: List<com.example.domain.model.TargetLevelPnl>): String =
+        tpLevelsToJsonArray(levels).toString()
 
     fun jsonToTpLevels(raw: String?): List<com.example.domain.model.TargetLevelPnl> {
         if (raw.isNullOrBlank()) return emptyList()
@@ -159,54 +164,56 @@ object JsonUtils {
         }
     }
 
-    fun legsToJson(legs: List<LegResult>, averageLeg: LegResult? = null): String {
-        val all = buildList {
-            addAll(legs)
-            if (averageLeg != null && legs.none { it.legType == "avg" || it.leg == 0 }) {
-                add(averageLeg.copy(leg = 0, legType = "avg"))
-            }
-        }
-        val arr = JSONArray()
-        for (lg in all) {
-            arr.put(
-                JSONObject().apply {
-                    put("leg", lg.leg)
-                    put("leg_type", lg.legType)
-                    put("entry_price", lg.entryPrice)
-                    put("entered", lg.entered)
-                    put("entry_hit_at", lg.entryHitAt ?: JSONObject.NULL)
-                    put("outcome", lg.outcome)
-                    put("exit_price", lg.exitPrice ?: JSONObject.NULL)
-                    put("exit_time", lg.exitTime ?: JSONObject.NULL)
-                    put("points_pnl", lg.pointsPnl)
-                    put("targets_hit", JSONArray(lg.targetsHit))
-                    put("money_pnl", lg.moneyPnl)
-                    put("currency", lg.currency)
-                    if (lg.positionLabel != null) put("position_label", lg.positionLabel)
-                    put("closed_by_sl_after_tp", lg.closedBySlAfterTp)
-                    put("sl_hit_after_tp_at", lg.slHitAfterTpAt ?: JSONObject.NULL)
-                    put("tp1_pnl", lg.tp1Pnl ?: JSONObject.NULL)
-                    put("tp2_pnl", lg.tp2Pnl ?: JSONObject.NULL)
-                    put("tp3_pnl", lg.tp3Pnl ?: JSONObject.NULL)
-                    put("highest_tp_pnl", lg.highestTpPnl)
-                    put("sl_pnl", lg.slPnl)
-                    put("analysis_only", lg.analysisOnly)
-                    put("breakeven_cycles", lg.breakevenCycles)
-                    put("breakeven_confidence_score", lg.breakevenConfidenceScore ?: JSONObject.NULL)
-                    put("breakeven_confidence_tier", lg.breakevenConfidenceTier ?: JSONObject.NULL)
-                    put("breakeven_dwell_bars", lg.breakevenDwellBars)
-                    put("breakeven_peak_buffer_pts", lg.breakevenPeakBufferPts)
-                    put("breakeven_pullback_bars", lg.breakevenPullbackBars)
-                    put("breakeven_armed_at", lg.breakevenArmedAt ?: JSONObject.NULL)
-                    put("breakeven_exit_at", lg.breakevenExitAt ?: JSONObject.NULL)
-                    put("reentry_at", lg.reentryAt ?: JSONObject.NULL)
-                    if (lg.beSim != null) put("be_sim", projectionToJson(lg.beSim))
-                    if (lg.beStrictSim != null) put("be_strict_sim", projectionToJson(lg.beStrictSim))
-                }
-            )
-        }
-        return arr.toString()
+    fun legToJsonObject(lg: LegResult): JSONObject = JSONObject().apply {
+        put("leg", lg.leg)
+        put("leg_type", lg.legType)
+        put("entry_price", lg.entryPrice)
+        put("entered", lg.entered)
+        put("entry_hit_at", lg.entryHitAt ?: JSONObject.NULL)
+        put("outcome", lg.outcome)
+        put("exit_price", lg.exitPrice ?: JSONObject.NULL)
+        put("exit_time", lg.exitTime ?: JSONObject.NULL)
+        put("points_pnl", lg.pointsPnl)
+        put("targets_hit", JSONArray(lg.targetsHit))
+        put("money_pnl", lg.moneyPnl)
+        put("currency", lg.currency)
+        if (lg.positionLabel != null) put("position_label", lg.positionLabel)
+        put("closed_by_sl_after_tp", lg.closedBySlAfterTp)
+        put("sl_hit_after_tp_at", lg.slHitAfterTpAt ?: JSONObject.NULL)
+        put("tp1_pnl", lg.tp1Pnl ?: JSONObject.NULL)
+        put("tp2_pnl", lg.tp2Pnl ?: JSONObject.NULL)
+        put("tp3_pnl", lg.tp3Pnl ?: JSONObject.NULL)
+        put("highest_tp_pnl", lg.highestTpPnl)
+        put("sl_pnl", lg.slPnl)
+        put("analysis_only", lg.analysisOnly)
+        put("breakeven_cycles", lg.breakevenCycles)
+        put("breakeven_confidence_score", lg.breakevenConfidenceScore ?: JSONObject.NULL)
+        put("breakeven_confidence_tier", lg.breakevenConfidenceTier ?: JSONObject.NULL)
+        put("breakeven_dwell_bars", lg.breakevenDwellBars)
+        put("breakeven_peak_buffer_pts", lg.breakevenPeakBufferPts)
+        put("breakeven_pullback_bars", lg.breakevenPullbackBars)
+        put("breakeven_armed_at", lg.breakevenArmedAt ?: JSONObject.NULL)
+        put("breakeven_exit_at", lg.breakevenExitAt ?: JSONObject.NULL)
+        put("reentry_at", lg.reentryAt ?: JSONObject.NULL)
+        if (lg.beSim != null) put("be_sim", projectionToJson(lg.beSim))
+        if (lg.beStrictSim != null) put("be_strict_sim", projectionToJson(lg.beStrictSim))
     }
+
+    fun legsToJsonArray(legs: List<LegResult>, averageLeg: LegResult? = null): JSONArray {
+        val arr = JSONArray()
+        var hasAvg = false
+        for (lg in legs) {
+            if (lg.legType == "avg" || lg.leg == 0) hasAvg = true
+            arr.put(legToJsonObject(lg))
+        }
+        if (averageLeg != null && !hasAvg) {
+            arr.put(legToJsonObject(averageLeg.copy(leg = 0, legType = "avg")))
+        }
+        return arr
+    }
+
+    fun legsToJson(legs: List<LegResult>, averageLeg: LegResult? = null): String =
+        legsToJsonArray(legs, averageLeg).toString()
 
     private fun projectionToJson(p: BreakevenModeProjection): JSONObject = JSONObject().apply {
         put("outcome", p.outcome)
@@ -312,36 +319,30 @@ object JsonUtils {
         )
     }
 
-    fun jsonToLegs(raw: String?): List<LegResult> {
-        if (raw.isNullOrBlank()) return emptyList()
+    fun parseLegsAndAverage(raw: String?): Pair<List<LegResult>, LegResult?> {
+        if (raw.isNullOrBlank()) return emptyList<LegResult>() to null
         return try {
             val arr = JSONArray(raw)
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val parsed = jsonObjToLegResult(o, i + 1)
-                    if (parsed.legType != "avg" && parsed.leg > 0) add(parsed)
-                }
-            }
-        } catch (_: Exception) {
-            emptyList()
-        }
-    }
-
-    fun jsonToAverageLeg(raw: String?): LegResult? {
-        if (raw.isNullOrBlank()) return null
-        return try {
-            val arr = JSONArray(raw)
+            val legs = ArrayList<LegResult>(arr.length())
+            var avg: LegResult? = null
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 val parsed = jsonObjToLegResult(o, i + 1)
-                if (parsed.legType == "avg" || parsed.leg == 0) return parsed
+                if (parsed.legType == "avg" || parsed.leg == 0) {
+                    if (avg == null) avg = parsed
+                } else {
+                    legs.add(parsed)
+                }
             }
-            null
+            legs to avg
         } catch (_: Exception) {
-            null
+            emptyList<LegResult>() to null
         }
     }
+
+    fun jsonToLegs(raw: String?): List<LegResult> = parseLegsAndAverage(raw).first
+
+    fun jsonToAverageLeg(raw: String?): LegResult? = parseLegsAndAverage(raw).second
 
     fun parsedSignalToJsonObject(p: ParsedSignal): JSONObject = JSONObject().apply {
         put("category", p.category)

@@ -40,10 +40,27 @@ private const val FALLBACK_TIMEOUT_MS = 35_000L
 private const val GROQ_PLACEHOLDER = "GROQ_API_KEY_DEFAULT_VALUE"
 private const val GROQ_DEFAULT_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
 private const val GEMINI_DIRECT_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
-private const val DEFAULT_GEMINI_DIRECT_MODEL = "gemini-2.5-flash"
-private const val FALLBACK_GEMINI_DIRECT_MODEL = "gemini-2.5-flash-lite"
-private const val DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
-private const val FALLBACK_GROQ_MODEL = "llama-3.1-8b-instant"
+private const val DEFAULT_GEMINI_DIRECT_MODEL = "gemini-3.5-flash-lite"
+private const val FALLBACK_GEMINI_DIRECT_MODEL = "gemini-4-hydrogen"
+private const val DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+private const val FALLBACK_GROQ_MODEL = "openai/gpt-oss-20b"
+private val GROQ_EXTRA_FALLBACK_MODELS = listOf(
+    "qwen/qwen3.8-27b",
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant"
+)
+private val DEPRECATED_GEMINI_DIRECT_DEFAULTS = setOf(
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-1.5-flash"
+)
+private val DEPRECATED_GROQ_DEFAULTS = setOf(
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+    "llama3-70b-8192",
+    "llama3-8b-8192"
+)
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -214,14 +231,16 @@ class SignalFormatAiService(
             else -> "none"
         }
         val localConfigured = creds.localLlmBaseUrl.trim().isNotEmpty()
+        val effectiveGeminiModel = normalizeGeminiDirectModel(creds.geminiDirectModel)
+        val effectiveGroqModel = normalizeGroqModel(creds.groqModel)
         return AiProviderAvailability(
             geminiAvailable = true,
             groqConfigured = deviceGroq || buildGroq,
             defaultProvider = defaultProvider.ifBlank { "auto" },
             geminiDeviceKeyConfigured = isValidApiKey(creds.geminiDeviceApiKey),
-            geminiDirectModel = creds.geminiDirectModel.ifBlank { DEFAULT_GEMINI_DIRECT_MODEL },
+            geminiDirectModel = effectiveGeminiModel,
             groqSource = groqSource,
-            groqModel = creds.groqModel.ifBlank { DEFAULT_GROQ_MODEL },
+            groqModel = effectiveGroqModel,
             localLlmEnabled = creds.localLlmEnabled && localConfigured,
             localLlmConfigured = localConfigured,
             localLlmBaseUrl = creds.localLlmBaseUrl.trim(),
@@ -337,10 +356,17 @@ class SignalFormatAiService(
             throw e
         } catch (e: Exception) {
             val elapsed = System.currentTimeMillis() - started
+            val attemptedModel = when (norm) {
+                "gemini_direct", "gemini_ai" -> normalizeGeminiDirectModel(creds.geminiDirectModel)
+                "firebase_gemini" -> "gemini-4-hydrogen"
+                "groq", "groq_ai" -> normalizeGroqModel(creds.groqModel)
+                "local_llm" -> creds.localLlmModel.ifBlank { "llama3.2" }
+                else -> ""
+            }
             AiProviderTestResult(
                 ok = false,
                 provider = norm,
-                model = "",
+                model = attemptedModel,
                 latencyMs = elapsed,
                 detail = e.message ?: "Connection failed"
             )
@@ -471,6 +497,34 @@ class SignalFormatAiService(
     // 2. Direct Gemini REST API (Encrypted On-Device User Key — No App Check)
     // -------------------------------------------------------------------------
 
+    private fun normalizeGeminiDirectModel(raw: String): String {
+        val cleaned = raw.trim().removePrefix("models/")
+        if (cleaned.isEmpty() || cleaned.lowercase(Locale.US) in DEPRECATED_GEMINI_DIRECT_DEFAULTS) {
+            return DEFAULT_GEMINI_DIRECT_MODEL
+        }
+        return cleaned
+    }
+
+    private fun normalizeGroqModel(raw: String): String {
+        val cleaned = raw.trim()
+        if (cleaned.isEmpty() || cleaned.lowercase(Locale.US) in DEPRECATED_GROQ_DEFAULTS) {
+            return DEFAULT_GROQ_MODEL
+        }
+        return cleaned
+    }
+
+    private fun isModelUnavailableError(code: Int, message: String): Boolean {
+        if (code == 404) return true
+        val lower = message.lowercase(Locale.US)
+        return "no longer available" in lower ||
+            "does not exist" in lower ||
+            "do not have access" in lower ||
+            "decommissioned" in lower ||
+            "deprecated" in lower ||
+            "not found" in lower ||
+            "not supported for generatecontent" in lower
+    }
+
     private suspend fun callGeminiDirectRestWithFailover(
         prompt: String,
         creds: RuntimeAiCredentials
@@ -481,11 +535,19 @@ class SignalFormatAiService(
                 "No local-device Gemini API key saved. Add your Gemini API key in Tools → Integrations → AI Providers."
             )
         }
-        val primary = creds.geminiDirectModel.trim().ifBlank { DEFAULT_GEMINI_DIRECT_MODEL }
-        val models = linkedSetOf(primary, FALLBACK_GEMINI_DIRECT_MODEL).toList()
+        val primary = normalizeGeminiDirectModel(creds.geminiDirectModel)
+        val candidates = linkedSetOf(
+            primary,
+            DEFAULT_GEMINI_DIRECT_MODEL,
+            FALLBACK_GEMINI_DIRECT_MODEL
+        ).toMutableList()
         var lastError: Exception? = null
+        var sawModelUnavailable = false
 
-        for ((idx, modelName) in models.withIndex()) {
+        var idx = 0
+        var discoveredAdded = false
+        while (idx < candidates.size) {
+            val modelName = candidates[idx]
             try {
                 val timeoutMs = if (idx == 0) PRIMARY_TIMEOUT_MS else FALLBACK_TIMEOUT_MS
                 val json = withTimeout(timeoutMs) {
@@ -500,15 +562,70 @@ class SignalFormatAiService(
                 throw e
             } catch (e: ProviderHttpException) {
                 lastError = e
-                val retryable = e.code in setOf(404, 429, 500, 502, 503, 504)
-                if (!retryable || idx == models.lastIndex) throw e
-                Log.w(TAG, "Direct Gemini model $modelName returned HTTP ${e.code}; trying fallback", e)
+                val modelMissing = isModelUnavailableError(e.code, e.message.orEmpty())
+                if (modelMissing) sawModelUnavailable = true
+                val retryable = modelMissing || e.code in setOf(429, 500, 502, 503, 504)
+                if (!retryable) throw e
+                Log.w(TAG, "Direct Gemini model $modelName returned HTTP ${e.code} (${e.message}); trying fallback")
             } catch (e: Exception) {
                 lastError = e
-                if (idx == models.lastIndex) throw e
+                if (idx == candidates.lastIndex && discoveredAdded) throw e
+            }
+
+            idx++
+            if (idx == candidates.size && sawModelUnavailable && !discoveredAdded) {
+                discoveredAdded = true
+                val discovered = runCatching { discoverAvailableGeminiModels(apiKey) }.getOrDefault(emptyList())
+                for (m in discovered) {
+                    if (m !in candidates) candidates += m
+                }
             }
         }
         throw lastError ?: IllegalStateException("Direct Gemini API request failed.")
+    }
+
+    private suspend fun discoverAvailableGeminiModels(apiKey: String): List<String> = withContext(Dispatchers.IO) {
+        val base = geminiDirectBaseUrl.trimEnd('/')
+        val req = Request.Builder()
+            .url("$base/models")
+            .addHeader("x-goog-api-key", apiKey)
+            .get()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@withContext emptyList()
+            val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("models") ?: return@withContext emptyList()
+            val found = mutableListOf<String>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val name = item.optString("name", "").removePrefix("models/").trim()
+                val methods = item.optJSONArray("supportedGenerationMethods")
+                var supportsGenerate = false
+                if (methods != null) {
+                    for (j in 0 until methods.length()) {
+                        if (methods.optString(j) == "generateContent") {
+                            supportsGenerate = true
+                            break
+                        }
+                    }
+                }
+                val lower = name.lowercase(Locale.US)
+                if (supportsGenerate && lower.startsWith("gemini-") &&
+                    "embedding" !in lower && "imagen" !in lower && "tts" !in lower && "audio" !in lower && "live" !in lower
+                ) {
+                    found += name
+                }
+            }
+            found.sortedByDescending { m ->
+                when {
+                    m.contains("3.5-flash-lite") -> 100
+                    m.contains("4-hydrogen") -> 95
+                    m.contains("3.5-flash") -> 90
+                    m.contains("flash-lite") -> 80
+                    m.contains("flash") -> 70
+                    else -> 50
+                }
+            }.take(3)
+        }
     }
 
     private suspend fun callGeminiDirectSingleModel(
@@ -604,20 +721,48 @@ class SignalFormatAiService(
             )
         }
 
-        val primaryModel = creds.groqModel.trim().ifBlank { DEFAULT_GROQ_MODEL }
-        val models = linkedSetOf(primaryModel, FALLBACK_GROQ_MODEL).toList()
+        val primaryModel = normalizeGroqModel(creds.groqModel)
+        val candidates = linkedSetOf<String>().apply {
+            add(primaryModel)
+            add(DEFAULT_GROQ_MODEL)
+            add(FALLBACK_GROQ_MODEL)
+            addAll(GROQ_EXTRA_FALLBACK_MODELS)
+        }.toMutableList()
+
         var lastError: Exception? = null
-        for ((idx, modelName) in models.withIndex()) {
+        var sawModelUnavailable = false
+        var idx = 0
+        var discoveredAdded = false
+
+        while (idx < candidates.size) {
+            val modelName = candidates[idx]
             try {
                 val timeoutMs = if (idx == 0) PRIMARY_TIMEOUT_MS else FALLBACK_TIMEOUT_MS
                 val json = withTimeout(timeoutMs) {
-                    callOpenAiCompatibleSingleModel(
-                        endpoint = groqEndpoint,
-                        apiKey = apiKey,
-                        modelName = modelName,
-                        userPrompt = prompt,
-                        useJsonResponseFormat = true
-                    )
+                    try {
+                        callOpenAiCompatibleSingleModel(
+                            endpoint = groqEndpoint,
+                            apiKey = apiKey,
+                            modelName = modelName,
+                            userPrompt = prompt,
+                            useJsonResponseFormat = true
+                        )
+                    } catch (e: ProviderHttpException) {
+                        val msgLower = e.message.orEmpty().lowercase(Locale.US)
+                        if ((e.code == 400 || e.code == 422) &&
+                            ("response_format" in msgLower || "json" in msgLower || "reasoning_effort" in msgLower || "max_completion_tokens" in msgLower)
+                        ) {
+                            callOpenAiCompatibleSingleModel(
+                                endpoint = groqEndpoint,
+                                apiKey = apiKey,
+                                modelName = modelName,
+                                userPrompt = prompt,
+                                useJsonResponseFormat = false
+                            )
+                        } else {
+                            throw e
+                        }
+                    }
                 }
                 return Triple(json, "groq_ai", modelName)
             } catch (e: TimeoutCancellationException) {
@@ -628,17 +773,62 @@ class SignalFormatAiService(
                 throw e
             } catch (e: ProviderHttpException) {
                 lastError = e
-                val transient = e.code in setOf(429, 500, 502, 503, 504)
-                if (!transient || idx == models.lastIndex) {
+                val modelMissing = isModelUnavailableError(e.code, e.message.orEmpty())
+                if (modelMissing) sawModelUnavailable = true
+                val transient = modelMissing || e.code in setOf(429, 500, 502, 503, 504)
+                if (!transient) {
                     throw e
                 }
-                Log.w(TAG, "Groq model $modelName returned HTTP ${e.code}; trying fallback", e)
+                Log.w(TAG, "Groq model $modelName returned HTTP ${e.code} (${e.message}); trying fallback")
             } catch (e: Exception) {
                 lastError = e
-                if (idx == models.lastIndex) throw e
+                if (idx == candidates.lastIndex && discoveredAdded) throw e
+            }
+
+            idx++
+            if (idx == candidates.size && sawModelUnavailable && !discoveredAdded) {
+                discoveredAdded = true
+                val discovered = runCatching { discoverAvailableGroqModels(apiKey) }.getOrDefault(emptyList())
+                for (m in discovered) {
+                    if (m !in candidates) candidates += m
+                }
             }
         }
         throw lastError ?: IllegalStateException("Groq analysis failed.")
+    }
+
+    private suspend fun discoverAvailableGroqModels(apiKey: String): List<String> = withContext(Dispatchers.IO) {
+        val modelsUrl = groqEndpoint
+            .replace("/chat/completions", "/models", ignoreCase = true)
+        val req = Request.Builder()
+            .url(modelsUrl)
+            .addHeader("Authorization", "Bearer $apiKey")
+            .get()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@withContext emptyList()
+            val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("data") ?: return@withContext emptyList()
+            val skipKeywords = listOf("whisper", "orpheus", "prompt-guard", "safeguard", "guard", "tts", "embed", "audio", "playai")
+            val found = mutableListOf<String>()
+            for (i in 0 until arr.length()) {
+                val id = arr.optJSONObject(i)?.optString("id", "").orEmpty().trim()
+                val lower = id.lowercase(Locale.US)
+                if (id.isNotEmpty() && skipKeywords.none { it in lower }) {
+                    found += id
+                }
+            }
+            found.sortedByDescending { id ->
+                val lower = id.lowercase(Locale.US)
+                when {
+                    "gpt-oss-120b" in lower -> 100
+                    "gpt-oss-20b" in lower -> 95
+                    "qwen" in lower -> 90
+                    "llama-3.3" in lower -> 85
+                    "llama-3" in lower -> 80
+                    else -> 50
+                }
+            }.take(3)
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -693,10 +883,19 @@ class SignalFormatAiService(
         userPrompt: String,
         useJsonResponseFormat: Boolean
     ): JSONObject = withContext(Dispatchers.IO) {
+        val lowerModel = modelName.lowercase(Locale.US)
+        val isReasoningModel = "gpt-oss" in lowerModel || "qwen3" in lowerModel || "deepseek-r1" in lowerModel
         val payload = JSONObject().apply {
             put("model", modelName)
             put("temperature", 0.1)
-            put("max_tokens", 1536)
+            if (isReasoningModel && useJsonResponseFormat) {
+                put("max_completion_tokens", 2048)
+                if ("gpt-oss" in lowerModel) {
+                    put("reasoning_effort", "low")
+                }
+            } else {
+                put("max_tokens", 1536)
+            }
             if (useJsonResponseFormat) {
                 put("response_format", JSONObject().put("type", "json_object"))
             }
@@ -838,12 +1037,14 @@ class SignalFormatAiService(
     }
 
     private fun extractJsonObjectFromModelText(raw: String): JSONObject {
-        val trimmed = raw.trim()
-        runCatching { return JSONObject(trimmed) }
-        val start = trimmed.indexOf('{')
-        val end = trimmed.lastIndexOf('}')
+        val withoutThink = raw
+            .replace(Regex("(?is)<think>.*?</think>"), "")
+            .trim()
+        runCatching { return JSONObject(withoutThink) }
+        val start = withoutThink.indexOf('{')
+        val end = withoutThink.lastIndexOf('}')
         if (start >= 0 && end > start) {
-            return JSONObject(trimmed.substring(start, end + 1))
+            return JSONObject(withoutThink.substring(start, end + 1))
         }
         throw IllegalStateException("AI response did not contain a valid JSON object.")
     }

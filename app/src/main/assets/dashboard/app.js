@@ -4608,8 +4608,10 @@ function ftRenderTemplates(items) {
       if ($('#ft-studio-title')) $('#ft-studio-title').textContent = `Edit Format Template #${tpl.id}`;
       if ($('#ft-name')) $('#ft-name').value = tpl.name || '';
       if ($('#ft-scope')) $('#ft-scope').value = tpl.scope || 'channel';
-      if ($('#ft-channel')) $('#ft-channel').value = tpl.channel_name || '';
-      if ($('#parse-category') && tpl.category) $('#parse-category').value = tpl.category;
+      if ($('#parse-category')) $('#parse-category').value = tpl.category || '';
+      ftRenderChannelsAndSamplesForCategory(false);
+      if (tpl.channel_name) ftSetChannelValue(tpl.channel_name);
+      else if ($('#ft-channel')) $('#ft-channel').value = '';
       if ($('#parse-message')) $('#parse-message').value = tpl.sample_message || '';
       try {
         const spec = JSON.parse(tpl.template_json || '{}');
@@ -4778,7 +4780,113 @@ if ($('#ai-offline-test')) {
   $('#ai-offline-test').onclick = () => runAiProviderTest('on_device', $('#ai-offline-test'));
 }
 if ($('#ai-firebase-test')) {
-  $('#ai-firebase-test').onclick = () => runAiProviderTest('gemini_ai', $('#ai-firebase-test'));
+  $('#ai-firebase-test').onclick = () => runAiProviderTest('firebase_gemini', $('#ai-firebase-test'));
+}
+
+let ftAllChannelsCache = [];
+let ftChannelsByCategoryCache = {};
+
+function ftSetChannelValue(chName) {
+  const sel = $('#ft-channel');
+  if (!sel) return;
+  const clean = (chName || '').trim();
+  if (!clean) {
+    sel.value = '';
+    return;
+  }
+  const hasOpt = Array.from(sel.options).some(o => o.value === clean);
+  if (!hasOpt) {
+    const opt = document.createElement('option');
+    opt.value = clean;
+    opt.textContent = clean;
+    sel.appendChild(opt);
+  }
+  sel.value = clean;
+}
+
+function ftLookupChannelsForCategory(cat) {
+  const clean = (cat || '').trim();
+  if (!clean) return ftAllChannelsCache;
+  if (Array.isArray(ftChannelsByCategoryCache[clean])) return ftChannelsByCategoryCache[clean];
+  const lower = clean.toLowerCase();
+  const matchedKey = Object.keys(ftChannelsByCategoryCache).find(k => k.toLowerCase() === lower);
+  if (matchedKey && Array.isArray(ftChannelsByCategoryCache[matchedKey])) {
+    return ftChannelsByCategoryCache[matchedKey];
+  }
+  return [];
+}
+
+function ftRenderCategoryChannelChips(cat, list, selectedCh) {
+  const wrap = $('#ft-category-channels-wrap');
+  const lbl = $('#ft-category-channels-label');
+  const bar = $('#ft-category-channels-bar');
+  if (!wrap || !bar) return;
+  if (!list.length && !cat) {
+    wrap.style.display = 'none';
+    return;
+  }
+  wrap.style.display = 'block';
+  if (lbl) {
+    lbl.textContent = cat
+      ? `All ${cat} Channels (${list.length}) — click any channel to select`
+      : `All Channels (${list.length}) — pick a Category above to filter`;
+  }
+  if (!list.length) {
+    bar.innerHTML = `<span class="muted" style="font-size:12px">No channels found in ${esc(cat)} yet.</span>`;
+    return;
+  }
+  const allActive = !selectedCh;
+  bar.innerHTML = `<button type="button" class="ch-btn ${allActive ? 'primary' : ''}" data-ft-chip-ch="">All ${esc(cat || 'Channels')} (${list.length})</button>` +
+    list.map(c => `<button type="button" class="ch-btn ${selectedCh === c ? 'primary' : ''}" data-ft-chip-ch="${esc(c)}">${esc(c)}</button>`).join('');
+  bar.querySelectorAll('[data-ft-chip-ch]').forEach(btn => {
+    btn.onclick = () => {
+      const target = btn.dataset.ftChipCh || '';
+      if (target) ftSetChannelValue(target);
+      else if ($('#ft-channel')) $('#ft-channel').value = '';
+      ftRenderCategoryChannelChips(cat, list, target);
+      ftRenderReviewSamplesDropdown();
+    };
+  });
+}
+
+function ftRenderChannelsAndSamplesForCategory(preserveSelection = true) {
+  const cat = ($('#parse-category')?.value || '').trim();
+  const sel = $('#ft-channel');
+  const prevChannel = preserveSelection && sel ? sel.value : '';
+
+  const list = ftLookupChannelsForCategory(cat);
+
+  if (sel) {
+    const label = cat ? `-- All ${cat} Channels (${list.length}) --` : `-- All Channels (${list.length}) --`;
+    sel.innerHTML = `<option value="">${esc(label)}</option>` +
+      list.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+    if (prevChannel && list.includes(prevChannel)) {
+      sel.value = prevChannel;
+    } else {
+      sel.value = '';
+    }
+  }
+
+  ftRenderCategoryChannelChips(cat, list, sel ? sel.value : '');
+  ftRenderReviewSamplesDropdown();
+}
+
+function ftRenderReviewSamplesDropdown() {
+  const sampleSel = $('#ft-review-sample');
+  if (!sampleSel) return;
+  const cat = ($('#parse-category')?.value || '').trim().toLowerCase();
+  const ch = ($('#ft-channel')?.value || '').trim().toLowerCase();
+  const filtered = ftReviewSamplesCache.filter(s => {
+    if (cat && String(s.category || '').trim().toLowerCase() !== cat) return false;
+    if (ch && String(s.channel || '').trim().toLowerCase() !== ch) return false;
+    return true;
+  });
+  const scopeTag = ch ? ($('#ft-channel')?.value || '') : (cat ? ($('#parse-category')?.value || '') : '');
+  const header = scopeTag
+    ? `-- Pick a failing ${scopeTag} message (${filtered.length}) --`
+    : `-- Pick a failing message (${filtered.length}) --`;
+  sampleSel.innerHTML = `<option value="">${esc(header)}</option>` +
+    filtered.map(s => `<option value="${s.id}">#${s.id} [${esc(s.channel || s.category || 'Unknown')}] ${esc((s.message || '').replace(/\s+/g, ' ').slice(0, 68))}</option>`).join('');
 }
 
 async function loadFormatTrainerView() {
@@ -4786,6 +4894,20 @@ async function loadFormatTrainerView() {
     const res = await api('/api/v1/parser-templates');
     ftTemplatesCache = res.items || [];
     ftReviewSamplesCache = res.needs_review_samples || [];
+    ftAllChannelsCache = Array.isArray(res.channels) ? res.channels : [];
+    ftChannelsByCategoryCache = (res.channels_by_category && typeof res.channels_by_category === 'object') ? res.channels_by_category : {};
+    const catSel = $('#parse-category');
+    if (catSel && Array.isArray(res.categories) && res.categories.length) {
+      const existingVals = new Set(Array.from(catSel.options).map(o => o.value.toLowerCase()));
+      res.categories.forEach(c => {
+        if (c && !existingVals.has(String(c).toLowerCase())) {
+          const opt = document.createElement('option');
+          opt.value = c;
+          opt.textContent = c;
+          catSel.appendChild(opt);
+        }
+      });
+    }
     const avail = res.ai_availability || {};
     const statusPill = $('#ft-ai-status-pill');
     if (statusPill) {
@@ -4797,21 +4919,24 @@ async function loadFormatTrainerView() {
     if ($('#ft-ai-provider') && avail.default_provider) {
       $('#ft-ai-provider').value = avail.default_provider;
     }
-    const chList = $('#ft-channel-list');
-    if (chList && Array.isArray(res.channels)) {
-      chList.innerHTML = res.channels.map(c => `<option value="${esc(c)}"></option>`).join('');
-    }
-    const sampleSel = $('#ft-review-sample');
-    if (sampleSel) {
-      sampleSel.innerHTML = '<option value="">-- Pick a failing message (' + ftReviewSamplesCache.length + ') --</option>' +
-        ftReviewSamplesCache.map(s => `<option value="${s.id}">#${s.id} [${esc(s.channel || s.category || 'Unknown')}] ${esc((s.message || '').replace(/\s+/g, ' ').slice(0, 68))}</option>`).join('');
-    }
+    ftRenderChannelsAndSamplesForCategory(true);
     ftRenderTemplates(ftTemplatesCache);
   } catch (err) {
     if ($('#ft-templates-list')) $('#ft-templates-list').innerHTML = `<p class="red">Failed to load templates: ${esc(err.message)}</p>`;
   }
 }
 
+if ($('#parse-category')) {
+  $('#parse-category').onchange = () => ftRenderChannelsAndSamplesForCategory(true);
+}
+if ($('#ft-channel')) {
+  $('#ft-channel').onchange = () => {
+    const cat = ($('#parse-category')?.value || '').trim();
+    const list = ftLookupChannelsForCategory(cat);
+    ftRenderCategoryChannelChips(cat, list, $('#ft-channel').value || '');
+    ftRenderReviewSamplesDropdown();
+  };
+}
 if ($('#ft-reset-btn')) $('#ft-reset-btn').onclick = ftResetForm;
 if ($('#ft-refresh-templates')) $('#ft-refresh-templates').onclick = () => loadFormatTrainerView();
 if ($('#ft-ai-provider')) {
@@ -4828,8 +4953,11 @@ if ($('#ft-review-sample')) {
     const item = ftReviewSamplesCache.find(x => String(x.id) === String(id));
     if (!item) return;
     if ($('#parse-message')) $('#parse-message').value = item.message || '';
-    if ($('#ft-channel')) $('#ft-channel').value = item.channel || '';
-    if ($('#parse-category') && item.category) $('#parse-category').value = item.category;
+    if ($('#parse-category') && item.category) {
+      $('#parse-category').value = item.category;
+      ftRenderChannelsAndSamplesForCategory(false);
+    }
+    if (item.channel) ftSetChannelValue(item.channel);
     ftApplyExpectedFields({
       symbol: item.symbol,
       direction: item.direction || 'BUY',

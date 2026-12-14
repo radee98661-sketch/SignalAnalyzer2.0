@@ -125,6 +125,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _channels = MutableStateFlow<List<String>>(emptyList())
     val channels: StateFlow<List<String>> = _channels.asStateFlow()
 
+    private val _channelsByCategory = MutableStateFlow<Map<String, List<String>>>(emptyMap())
+    val channelsByCategory: StateFlow<Map<String, List<String>>> = _channelsByCategory.asStateFlow()
+
     private val _selectedSignalIds = MutableStateFlow<Set<Long>>(emptySet())
     val selectedSignalIds: StateFlow<Set<Long>> = _selectedSignalIds.asStateFlow()
 
@@ -639,7 +642,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshFormatTemplates() = viewModelScope.launch(Dispatchers.IO) {
         _formatTemplates.value = repo.formatTemplates.listTemplates()
         _aiAvailability.value = repo.formatTemplates.getAiAvailability()
-        _needsReviewSamples.value = repo.formatTemplates.getRecentNeedsReviewSamples(25)
+        _needsReviewSamples.value = repo.formatTemplates.getRecentNeedsReviewSamples(50)
+        val (_, byCat) = repo.getChannelsByCategoryMap()
+        _channelsByCategory.value = byCat
     }
 
     fun setDefaultAiProvider(mode: String) = viewModelScope.launch(Dispatchers.IO) {

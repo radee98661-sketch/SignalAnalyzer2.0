@@ -615,9 +615,9 @@ class SignalRepository(
         val localCfg = runCatching { JSONObject(db.coreDao().getIntegration("local_llm")?.configJson ?: "{}") }.getOrElse { JSONObject() }
         return com.example.ai.RuntimeAiCredentials(
             geminiDeviceApiKey = geminiSecrets["api_key"].orEmpty(),
-            geminiDirectModel = geminiCfg.optString("model", "gemini-2.5-flash").ifBlank { "gemini-2.5-flash" },
+            geminiDirectModel = geminiCfg.optString("model", "gemini-3.5-flash-lite").ifBlank { "gemini-3.5-flash-lite" },
             groqDeviceApiKey = groqSecrets["api_key"].orEmpty(),
-            groqModel = groqCfg.optString("model", "llama-3.3-70b-versatile").ifBlank { "llama-3.3-70b-versatile" },
+            groqModel = groqCfg.optString("model", "openai/gpt-oss-120b").ifBlank { "openai/gpt-oss-120b" },
             localLlmEnabled = localCfg.optBoolean("enabled", false),
             localLlmBaseUrl = localCfg.optString("base_url", "").trim(),
             localLlmModel = localCfg.optString("model", "llama3.2").ifBlank { "llama3.2" },
@@ -1627,6 +1627,29 @@ class SignalRepository(
             .sortedBy { it.channel.lowercase(Locale.US) }
     }
 
+    /**
+     * Returns (allChannels, channelsByCategory) uniting both raw_notifications and the registered
+     * channels table so every channel belonging to any category is always returned without omission.
+     */
+    suspend fun getChannelsByCategoryMap(): Pair<List<String>, Map<String, List<String>>> {
+        val items = getAvailableChannelItems()
+        val enabledCats = db.coreDao().getEnabledCategoryNames()
+        val allChannels = items.map { it.channel }
+        val categoryKeys = linkedSetOf<String>().apply {
+            addAll(listOf("Index Options", "Stock Options", "MCX", "Forex", "Crypto"))
+            addAll(enabledCats.map { canonicalCategory(it) })
+            items.forEach { addAll(it.categories) }
+        }
+        val byCategory = linkedMapOf<String, List<String>>()
+        for (cat in categoryKeys) {
+            val canon = canonicalCategory(cat)
+            byCategory[cat] = items
+                .filter { item -> item.categories.any { it.equals(canon, ignoreCase = true) } }
+                .map { it.channel }
+        }
+        return allChannels to byCategory
+    }
+
     suspend fun listChannelGroups(): List<ChannelGroupSummary> {
         val groupDao = db.channelGroupDao()
         val summaries = groupDao.getGroupSummaries()
@@ -2141,10 +2164,14 @@ class SignalRepository(
     suspend fun getFilters(category: String = ""): Pair<List<String>, List<String>> {
         val core = db.coreDao()
         val cats = core.getEnabledCategoryNames()
+        val (allChans, byCat) = getChannelsByCategoryMap()
         val chans = if (category.isNotBlank()) {
-            core.getDistinctChannelsByCategoryAliases(categoryAliasesFor(category))
+            val canon = canonicalCategory(category)
+            byCat.entries.firstOrNull { it.key.equals(canon, ignoreCase = true) || it.key.equals(category, ignoreCase = true) }
+                ?.value
+                ?: core.getDistinctChannelsByCategoryAliases(categoryAliasesFor(category))
         } else {
-            core.getDistinctChannels()
+            allChans
         }
         return cats to chans
     }

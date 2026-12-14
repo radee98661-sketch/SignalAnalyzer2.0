@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Signal Analyzer — LAN Dashboard</title>
-  <link rel="stylesheet" href="/style.css?v=2.4">
+  <link rel="stylesheet" href="/style.css?v=2.6">
 </head>
 <body>
 <aside>
@@ -23,7 +23,7 @@
     <button data-view="logs">System Logs</button>
     <button data-view="notifications">Notification Log</button>
   </nav>
-  <p class="foot">Android Local-First • LAN v2.4</p>
+  <p class="foot">Android Local-First • LAN v2.6</p>
 </aside>
 
 <main>
@@ -315,7 +315,7 @@
           <input id="ai-gemini-key" type="password" placeholder="Optional personal AI Studio key (encrypted in Keystore)">
         </label>
         <label>Direct Model
-          <input id="ai-gemini-model" value="gemini-2.5-flash" placeholder="gemini-2.5-flash">
+          <input id="ai-gemini-model" value="gemini-3.5-flash-lite" placeholder="gemini-3.5-flash-lite">
         </label>
       </div>
       <div class="actions" style="margin-bottom:14px">
@@ -330,7 +330,7 @@
           <input id="ai-groq-key" type="password" placeholder="gsk_... (encrypted in Keystore)">
         </label>
         <label>Groq Model
-          <input id="ai-groq-model" value="llama-3.3-70b-versatile" placeholder="llama-3.3-70b-versatile">
+          <input id="ai-groq-model" value="openai/gpt-oss-120b" placeholder="openai/gpt-oss-120b">
         </label>
       </div>
       <div class="actions" style="margin-bottom:14px">
@@ -579,8 +579,9 @@
           </select>
         </label>
         <label>Channel
-          <input id="ft-channel" list="ft-channel-list" placeholder="Exact channel name (for channel scope)">
-          <datalist id="ft-channel-list"></datalist>
+          <select id="ft-channel">
+            <option value="">-- All Channels --</option>
+          </select>
         </label>
         <label>Template Scope
           <select id="ft-scope">
@@ -605,6 +606,11 @@
             <option value="">-- Pick a failing message --</option>
           </select>
         </label>
+      </div>
+
+      <div id="ft-category-channels-wrap" style="margin:0 0 12px;display:none">
+        <div id="ft-category-channels-label" class="muted" style="font-size:11.5px;margin-bottom:6px"></div>
+        <div id="ft-category-channels-bar" style="display:flex;flex-wrap:wrap;gap:6px;max-height:140px;overflow-y:auto;padding:2px 0"></div>
       </div>
 
       <textarea id="parse-message" rows="5" placeholder="Paste any new or failing signal format here, e.g.:&#10;BUY GOLD 3750 3745&#10;TARGET 70 100 150 POINT&#10;STOPLOSS 3680"></textarea>
@@ -1058,6 +1064,6 @@
   </div>
 </div>
 
-<script src="/app.js?v=2.4"></script>
+<script src="/app.js?v=2.6"></script>
 </body>
 </html>

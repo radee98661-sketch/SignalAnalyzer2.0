@@ -48,9 +48,9 @@ fun LocalAiProvidersCard(viewModel: MainViewModel) {
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
 
     var geminiKey by remember { mutableStateOf("") }
-    var geminiModel by remember { mutableStateOf("gemini-2.5-flash") }
+    var geminiModel by remember { mutableStateOf("gemini-3.5-flash-lite") }
     var groqKey by remember { mutableStateOf("") }
-    var groqModel by remember { mutableStateOf("llama-3.3-70b-versatile") }
+    var groqModel by remember { mutableStateOf("openai/gpt-oss-120b") }
     var localUrl by remember { mutableStateOf("") }
     var localModel by remember { mutableStateOf("llama3.2") }
     var localKey by remember { mutableStateOf("") }
@@ -104,7 +104,7 @@ fun LocalAiProvidersCard(viewModel: MainViewModel) {
         OutlinedTextField(
             value = geminiModel,
             onValueChange = { geminiModel = it },
-            label = { Text("Direct Gemini Model (default: gemini-2.5-flash)") },
+            label = { Text("Direct Gemini Model (default: gemini-3.5-flash-lite)") },
             modifier = Modifier.fillMaxWidth().testTag("ai_gemini_model_input"),
             singleLine = true
         )
@@ -143,7 +143,7 @@ fun LocalAiProvidersCard(viewModel: MainViewModel) {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("2. Groq API (Ultra-Fast Llama 3.3)", style = MaterialTheme.typography.titleSmall)
+            Text("2. Groq API (GPT-OSS / Qwen / Llama)", style = MaterialTheme.typography.titleSmall)
             val groqLabel = when (avail.groqSource) {
                 "device_keystore" -> "Device Key"
                 "build_config" -> "Build Secret"
@@ -166,7 +166,7 @@ fun LocalAiProvidersCard(viewModel: MainViewModel) {
         OutlinedTextField(
             value = groqModel,
             onValueChange = { groqModel = it },
-            label = { Text("Groq Primary Model (default: llama-3.3-70b-versatile)") },
+            label = { Text("Groq Primary Model (default: openai/gpt-oss-120b)") },
             modifier = Modifier.fillMaxWidth().testTag("ai_groq_model_input"),
             singleLine = true
         )

@@ -380,11 +380,11 @@ class FormatTemplateLearningAndGroqTest {
             )
         }
 
-        // First call (llama-3.3-70b-versatile) returns 429 rate-limited -> must fail over to llama-3.1-8b-instant
+        // First call (openai/gpt-oss-120b) returns 429 rate-limited -> must fail over to openai/gpt-oss-20b
         server.enqueue(
             MockResponse()
                 .setResponseCode(429)
-                .setBody("""{"error":{"message":"Rate limit reached for llama-3.3-70b-versatile"}}""")
+                .setBody("""{"error":{"message":"Rate limit reached for openai/gpt-oss-120b"}}""")
         )
         server.enqueue(
             MockResponse()
@@ -403,11 +403,11 @@ class FormatTemplateLearningAndGroqTest {
         val req1 = server.takeRequest()
         val req2 = server.takeRequest()
         assertEquals("Bearer gsk_test_real_key_12345", req1.getHeader("Authorization"))
-        assertTrue(req1.body.readUtf8().contains("llama-3.3-70b-versatile"))
-        assertTrue(req2.body.readUtf8().contains("llama-3.1-8b-instant"))
+        assertEquals("openai/gpt-oss-120b", JSONObject(req1.body.readUtf8()).getString("model"))
+        assertEquals("openai/gpt-oss-20b", JSONObject(req2.body.readUtf8()).getString("model"))
 
         assertEquals("groq_ai", result.providerUsed)
-        assertEquals("llama-3.1-8b-instant", result.modelUsed)
+        assertEquals("openai/gpt-oss-20b", result.modelUsed)
         assertEquals("USOIL", result.expectedFields.symbol)
         assertEquals("BUY", result.expectedFields.direction)
         assertEquals(81.7, result.expectedFields.entryPrice!!, 0.001)
@@ -656,7 +656,7 @@ class FormatTemplateLearningAndGroqTest {
             )
         }
 
-        // First call (gemini-2.5-flash) hits 429 -> must fail over to gemini-2.5-flash-lite
+        // Stale saved gemini-2.5-flash must auto-upgrade to gemini-3.5-flash-lite, and on HTTP 429 fail over to gemini-4-hydrogen
         server.enqueue(MockResponse().setResponseCode(429).setBody("""{"error":{"message":"Quota exceeded"}}"""))
         server.enqueue(MockResponse().setResponseCode(200).setBody(geminiEnvelope.toString()))
 
@@ -679,10 +679,10 @@ class FormatTemplateLearningAndGroqTest {
         val req1 = server.takeRequest()
         val req2 = server.takeRequest()
         assertEquals("AIzaSy_local_device_test_key", req1.getHeader("x-goog-api-key"))
-        assertTrue(req1.path!!.contains("gemini-2.5-flash:generateContent"))
-        assertTrue(req2.path!!.contains("gemini-2.5-flash-lite:generateContent"))
+        assertTrue("Expected auto-upgraded primary gemini-3.5-flash-lite, got ${req1.path}", req1.path!!.contains("gemini-3.5-flash-lite:generateContent"))
+        assertTrue("Expected fallback gemini-4-hydrogen, got ${req2.path}", req2.path!!.contains("gemini-4-hydrogen:generateContent"))
         assertEquals("gemini_direct", result.providerUsed)
-        assertEquals("gemini-2.5-flash-lite", result.modelUsed)
+        assertEquals("gemini-4-hydrogen", result.modelUsed)
         assertEquals("GOLD", result.expectedFields.symbol)
         assertTrue(result.draft.verification.verified)
     }
@@ -788,19 +788,19 @@ class FormatTemplateLearningAndGroqTest {
         val savedAvail = repo.formatTemplates.saveLocalAiProviderConfig(
             provider = "groq_ai",
             apiKey = "gsk_saved_on_device_keystore_999",
-            model = "llama-3.1-8b-instant"
+            model = "openai/gpt-oss-20b"
         )
         assertTrue(savedAvail.groqConfigured)
         assertEquals("device_keystore", savedAvail.groqSource)
-        assertEquals("llama-3.1-8b-instant", savedAvail.groqModel)
+        assertEquals("openai/gpt-oss-20b", savedAvail.groqModel)
 
         val gemAvail = repo.formatTemplates.saveLocalAiProviderConfig(
             provider = "gemini_ai",
             apiKey = "AIzaSy_saved_in_keystore_777",
-            model = "gemini-2.5-flash"
+            model = "gemini-3.5-flash-lite"
         )
         assertTrue(gemAvail.geminiDeviceKeyConfigured)
-        assertEquals("gemini-2.5-flash", gemAvail.geminiDirectModel)
+        assertEquals("gemini-3.5-flash-lite", gemAvail.geminiDirectModel)
 
         val clearedGem = repo.formatTemplates.saveLocalAiProviderConfig(
             provider = "gemini_ai",
@@ -810,8 +810,9 @@ class FormatTemplateLearningAndGroqTest {
 
         // Verify resilient "auto" fallback: when all cloud & LAN endpoints fail/unavailable (e.g. offline sideloaded phone),
         // auto mode still returns a verified result via on_device_smart instead of crashing!
-        server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":"unavailable"}"""))
-        server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":"unavailable"}"""))
+        repeat(6) {
+            server.enqueue(MockResponse().setResponseCode(503).setBody("""{"error":"unavailable"}"""))
+        }
         val resilientAuto = SignalFormatAiService(
             groqEndpoint = server.url("/openai/v1/chat/completions").toString(),
             groqKeyProvider = { "gsk_offline_phone_test" },
@@ -837,5 +838,72 @@ class FormatTemplateLearningAndGroqTest {
         assertEquals("BUY", autoResult.expectedFields.direction)
         assertEquals(280.0, autoResult.expectedFields.entryPrice!!, 0.001)
         assertTrue(autoResult.draft.verification.verified)
+    }
+
+    @Test
+    fun `Groq dynamically discovers live models when static candidates return HTTP 404 and category channel filter isolates channels`() = runBlocking {
+        // 1) All 5 static Groq candidates return 404 -> must call GET /openai/v1/models and use discovered model
+        repeat(5) {
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(404)
+                    .setBody("""{"error":{"message":"The model does not exist or you do not have access to it."}}""")
+            )
+        }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"data":[{"id":"whisper-large-v3"},{"id":"qwen/qwen4-next-32b"}]}""")
+        )
+        val innerJson = JSONObject().apply {
+            put("symbol", "XAUUSD")
+            put("direction", "BUY")
+            put("entry_mode", "limit")
+            put("entry_1", 3685.0)
+            put("additional_entries", JSONArray())
+            put("stop_loss", 3675.0)
+            put("targets", JSONArray(listOf(3692.0, 3696.0)))
+            put("offset_mode", "absolute")
+            put("sl_offset_mode", "absolute")
+            put("suggested_template_name", "Forex XAUUSD")
+            put("explanation", "Discovered live Groq model.")
+        }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    JSONObject().put(
+                        "choices",
+                        JSONArray().put(
+                            JSONObject().put("message", JSONObject().put("content", innerJson.toString()))
+                        )
+                    ).toString()
+                )
+        )
+
+        val ai = SignalFormatAiService(
+            groqEndpoint = server.url("/openai/v1/chat/completions").toString(),
+            groqKeyProvider = { "gsk_dynamic_discovery_key" }
+        )
+        val res = ai.analyzeSignalFormat(
+            rawMessage = "BUY XAUUSD 3685\nSL 3675\nTP 3692 3696",
+            category = "Forex",
+            channel = "Agility Forex",
+            providerMode = "groq"
+        )
+        assertEquals("groq_ai", res.providerUsed)
+        assertEquals("qwen/qwen4-next-32b", res.modelUsed)
+        assertEquals("XAUUSD", res.expectedFields.symbol)
+
+        // 2) Verify category channel filtering returns ONLY channels for the chosen category
+        val now = TimeUtils.utcNowIso()
+        ingestion.ingest(SourceNotificationRow(receivedAt = now, notificationTime = now, channel = "Agility Forex", category = "Forex", message = "BUY XAUUSD 3685 SL 3675 TP 3692"))
+        ingestion.ingest(SourceNotificationRow(receivedAt = now, notificationTime = now, channel = "COMMODITY ALPHA", category = "MCX", message = "BUY GOLD 72500 SL 72100 TP 72900"))
+        ingestion.ingest(SourceNotificationRow(receivedAt = now, notificationTime = now, channel = "CRYPTO MONK", category = "Crypto", message = "BUY BTCUSDT 95000 SL 94000 TP 97000"))
+
+        val forexChannels = repo.getFilters("Forex").second
+        assertEquals(listOf("Agility Forex"), forexChannels)
+        val mcxChannels = repo.getFilters("MCX").second
+        assertEquals(listOf("COMMODITY ALPHA"), mcxChannels)
     }
 }

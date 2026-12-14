@@ -6,6 +6,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -74,6 +76,7 @@ import com.example.ui.theme.TextSecondary
 import com.example.ui.viewmodel.FormatAiUiState
 import com.example.ui.viewmodel.MainViewModel
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun FormatTrainerTab(viewModel: MainViewModel) {
     val preview by viewModel.parsePreview.collectAsStateWithLifecycle()
@@ -84,6 +87,7 @@ fun FormatTrainerTab(viewModel: MainViewModel) {
     val draft by viewModel.formatDraft.collectAsStateWithLifecycle()
     val reviewSamples by viewModel.needsReviewSamples.collectAsStateWithLifecycle()
     val knownChannels by viewModel.channels.collectAsStateWithLifecycle()
+    val channelsByCategory by viewModel.channelsByCategory.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
 
     var editingTemplateId by remember { mutableStateOf<Long?>(null) }
@@ -177,16 +181,35 @@ fun FormatTrainerTab(viewModel: MainViewModel) {
                     modifier = Modifier.fillMaxWidth().testTag("trainer_channel_input"),
                     singleLine = true
                 )
-                if (knownChannels.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                val categoryChannels = channelsByCategory.entries
+                    .firstOrNull { it.key.equals(category, ignoreCase = true) }
+                    ?.value
+                    .orEmpty()
+                Text(
+                    text = if (categoryChannels.isEmpty()) {
+                        "No channels found in $category yet"
+                    } else {
+                        "All $category Channels (${categoryChannels.size})"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary
+                )
+                if (categoryChannels.isNotEmpty()) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        knownChannels.take(8).forEach { ch ->
+                        FilterChip(
+                            selected = channel.isBlank(),
+                            onClick = { channel = "" },
+                            label = { Text("All ($category)") }
+                        )
+                        categoryChannels.forEach { ch ->
                             FilterChip(
                                 selected = channel.equals(ch, ignoreCase = true),
                                 onClick = { channel = ch },
-                                label = { Text(ch.take(22)) }
+                                label = { Text(ch) }
                             )
                         }
                     }

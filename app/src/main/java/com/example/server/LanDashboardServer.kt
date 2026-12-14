@@ -1033,13 +1033,21 @@ class LanDashboardServer(
             if (!call.requireAuth()) return@get
             val templates = repository.formatTemplates.listTemplates()
             val avail = repository.formatTemplates.getAiAvailability()
-            val reviewSamples = repository.formatTemplates.getRecentNeedsReviewSamples(25)
-            val channels = repository.db.coreDao().getDistinctChannels()
+            val reviewSamples = repository.formatTemplates.getRecentNeedsReviewSamples(50)
+            val enabledCats = repository.db.coreDao().getEnabledCategoryNames()
+            val (channels, byCatMap) = repository.getChannelsByCategoryMap()
+            val channelsByCategory = JSONObject().apply {
+                for ((cat, list) in byCatMap) {
+                    put(cat, JSONArray(list))
+                }
+            }
             call.respondJson(
                 JSONObject().apply {
                     put("items", JSONArray(templates.map { formatTemplateToJson(it) }))
                     put("ai_availability", aiAvailabilityToJson(avail))
+                    put("categories", JSONArray(enabledCats))
                     put("channels", JSONArray(channels))
+                    put("channels_by_category", channelsByCategory)
                     put(
                         "needs_review_samples",
                         JSONArray(

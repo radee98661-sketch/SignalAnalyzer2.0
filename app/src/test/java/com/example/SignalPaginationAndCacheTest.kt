@@ -324,4 +324,32 @@ class SignalPaginationAndCacheTest {
         assertTrue(p2Json.isNull("summary"))
         assertTrue(p2Json.isNull("filters"))
     }
+
+    @Test
+    fun `category filter uses true SQL pagination with exact SQL summary parity`(): Unit = runBlocking {
+        seedSignals(120) // 60 Forex, 60 Crypto
+
+        val forexP1 = repository.getSignalsPage(category = "Forex", offset = 0, limit = 50, includeSummary = true, leanListMode = true)
+        assertEquals(50, forexP1.items.size)
+        assertEquals(60, forexP1.totalCount)
+        assertTrue(forexP1.hasMore)
+        assertTrue(forexP1.items.all { it.row.category == "Forex" })
+
+        val forexP2 = repository.getSignalsPage(category = "Forex", offset = 50, limit = 50, includeSummary = false, leanListMode = true)
+        assertEquals(10, forexP2.items.size)
+        assertEquals(60, forexP2.totalCount)
+        assertFalse(forexP2.hasMore)
+        assertEquals(60, (forexP1.items + forexP2.items).map { it.row.id }.toSet().size)
+
+        // Verify SQL aggregate summary matches Kotlin rollup exactly
+        val fullForex = repository.getSignals(category = "Forex", limit = 5000, leanListMode = true)
+        val kotlinSummary = repository.computeFilteredPnlSummary(fullForex, basis = "tp1", entryMode = "combined", executionMode = "standard")
+        val sqlSummary = forexP1.summary!!
+        assertEquals(kotlinSummary.totalSignals, sqlSummary.totalSignals)
+        assertEquals(kotlinSummary.tp1Hits, sqlSummary.tp1Hits)
+        assertEquals(kotlinSummary.slOnlyHits, sqlSummary.slOnlyHits)
+        assertEquals(kotlinSummary.winRate, sqlSummary.winRate, 0.01)
+        assertEquals(kotlinSummary.pnlUsd, sqlSummary.pnlUsd, 0.01)
+        assertEquals(kotlinSummary.pnlInr, sqlSummary.pnlInr, 0.01)
+    }
 }

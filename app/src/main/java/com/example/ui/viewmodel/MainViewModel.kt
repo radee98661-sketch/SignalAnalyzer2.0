@@ -140,6 +140,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _signalFilter = MutableStateFlow(SignalFilterState())
     val signalFilter: StateFlow<SignalFilterState> = _signalFilter.asStateFlow()
 
+    private data class SignalsPageSnapshot(
+        val items: List<EnrichedSignal>,
+        val totalCount: Int,
+        val hasMore: Boolean,
+        val summary: FilteredPnlSummary?
+    )
+    private val signalsPageSnapshotCache = java.util.concurrent.ConcurrentHashMap<SignalFilterState, SignalsPageSnapshot>()
+
     private val _categories = MutableStateFlow<List<String>>(emptyList())
     val categories: StateFlow<List<String>> = _categories.asStateFlow()
 
@@ -315,6 +323,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     "signal.changed", "schedule.changed" -> {
                         if (!batchProgress.value.active) {
                             _hydratedSignalDetails.value = emptyMap()
+                            signalsPageSnapshotCache.clear()
                             scheduleDebouncedDataRefresh(
                                 refreshOverview = true,
                                 refreshSignals = true,
@@ -323,6 +332,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     "channel_group.changed" -> {
+                        signalsPageSnapshotCache.clear()
                         scheduleDebouncedDataRefresh(
                             refreshOverview = false,
                             refreshSignals = true,
@@ -334,6 +344,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     "sync.completed" -> {
                         _hydratedSignalDetails.value = emptyMap()
+                        signalsPageSnapshotCache.clear()
                         scheduleDebouncedDataRefresh(
                             refreshOverview = true,
                             refreshSignals = true,
@@ -419,6 +430,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshSignals(resetPage: Boolean = false) {
         signalsRefreshJob?.cancel()
+        val fSnapshot = _signalFilter.value
+        if (resetPage) {
+            signalsPageSnapshotCache[fSnapshot]?.let { cached ->
+                _signals.value = cached.items
+                _signalsTotalCount.value = cached.totalCount
+                _hasMoreSignals.value = cached.hasMore
+                cached.summary?.let { _filteredPnlSummary.value = it }
+            }
+        }
         signalsRefreshJob = viewModelScope.launch(Dispatchers.IO) {
             _isSignalsSyncing.value = true
             try {
@@ -454,6 +474,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _signalsTotalCount.value = page.totalCount
                 _hasMoreSignals.value = page.hasMore
                 page.summary?.let { _filteredPnlSummary.value = it }
+                if (signalsPageSnapshotCache.size >= 20) signalsPageSnapshotCache.clear()
+                signalsPageSnapshotCache[f] = SignalsPageSnapshot(
+                    items = page.items,
+                    totalCount = page.totalCount,
+                    hasMore = page.hasMore,
+                    summary = page.summary
+                )
             } catch (ce: CancellationException) {
                 throw ce
             } finally {

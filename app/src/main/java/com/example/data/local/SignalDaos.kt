@@ -15,6 +15,21 @@ data class NamedCount(
     val value: Int
 )
 
+data class SqlSignalsSummaryRow(
+    @ColumnInfo(name = "total_count") val totalCount: Int,
+    @ColumnInfo(name = "needs_review_count") val needsReviewCount: Int,
+    @ColumnInfo(name = "targets") val targets: Int,
+    @ColumnInfo(name = "stops") val stops: Int,
+    @ColumnInfo(name = "tp1_hits") val tp1Hits: Int,
+    @ColumnInfo(name = "tp2_hits") val tp2Hits: Int,
+    @ColumnInfo(name = "tp3_hits") val tp3Hits: Int,
+    @ColumnInfo(name = "all_tp_hits") val allTpHits: Int,
+    @ColumnInfo(name = "tp_then_sl_hits") val tpThenSlHits: Int,
+    @ColumnInfo(name = "active_monitoring") val activeMonitoring: Int,
+    @ColumnInfo(name = "pnl_inr") val pnlInr: Double,
+    @ColumnInfo(name = "pnl_usd") val pnlUsd: Double
+)
+
 data class InboxChannelSummaryRow(
     val channel: String?,
     val category: String?,
@@ -626,6 +641,9 @@ interface CoreDao {
 
     @RawQuery
     suspend fun queryInboxChannelSummaries(query: SupportSQLiteQuery): List<InboxChannelSummaryRow>
+
+    @RawQuery
+    suspend fun querySignalsSummaryAggregate(query: SupportSQLiteQuery): SqlSignalsSummaryRow?
 
     @Query(
         "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, COALESCE(NULLIF(TRIM(s.signal_category), ''), r.category) AS category, r.title, r.message, " +

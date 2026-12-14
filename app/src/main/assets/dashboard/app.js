@@ -126,6 +126,7 @@ function connectWebSocket() {
           pendingWsBatch.types.clear();
           pendingWsBatch.signalIds.clear();
           pendingWsBatch.cacheKeys.clear();
+          signalsPageCache.clear();
           loadApiHealth().catch(() => {});
           if (!$('#review-drawer-backdrop')?.classList.contains('open')) {
             refreshActiveView(batch);
@@ -233,8 +234,18 @@ let signalsNeedsReviewCount = 0;
 let signalsAbortController = null;
 let signalSearchDebounceTimer = null;
 const signalFullCache = new Map(); // signalId -> hydrated full signal (events + raw_levels)
+const signalsPageCache = new Map(); // filterKey -> { items, totalCount, hasMore, needsReviewCount, summary, filters }
 const viewVisitedCache = new Set(); // tabs with warm DOM snapshots
 let activeViewSyncToken = 0;
+
+function getSignalsFilterCacheKey() {
+  return JSON.stringify([
+    sf.category || '', sf.group_id || '', sf.channel || '', sf.status || '',
+    sf.tp_filter || '', sf.pnl_basis || 'tp1', sf.entry_mode || 'combined',
+    sf.execution_mode || 'standard', sf.date_from || '', sf.date_to || '',
+    sf.notification_filter || 'primary', signalSearchQuery.trim().toLowerCase()
+  ]);
+}
 
 function setViewSyncing(active, label = 'Syncing...') {
   const pill = $('#view-sync-pill');
@@ -3031,6 +3042,9 @@ function applySignalFiltersMeta(f) {
           b.onclick = () => {
             const val = b.dataset.sigGroup || '';
             sf.group_id = (val && String(sf.group_id) === String(val)) ? '' : val;
+            gfHost.querySelectorAll('[data-sig-group]').forEach(btn => {
+              btn.classList.toggle('active', String(btn.dataset.sigGroup || '') === String(sf.group_id || ''));
+            });
             loadSignals();
           };
         });
@@ -3046,7 +3060,14 @@ function applySignalFiltersMeta(f) {
     }
     let s = $('#channel-filter');
     s.innerHTML = '<option value="">All channels</option>' + (f.channels || []).map(c => `<option>${esc(c)}</option>`).join('');
-    document.querySelectorAll('[data-cat]').forEach(b => b.onclick = () => { sf.category = b.dataset.cat; sf.channel = ''; loadSignals(); });
+    document.querySelectorAll('[data-cat]').forEach(b => b.onclick = () => {
+      sf.category = b.dataset.cat;
+      sf.channel = '';
+      document.querySelectorAll('[data-cat]').forEach(btn => {
+        btn.classList.toggle('active', (btn.dataset.cat || '') === (sf.category || ''));
+      });
+      loadSignals();
+    });
   }
   if ($('#group-filter')) $('#group-filter').value = String(sf.group_id || '');
   $('#channel-filter').value = sf.channel;
@@ -3072,8 +3093,22 @@ async function loadSignals(options = {}) {
     signalsAbortController = new AbortController();
   }
   const controller = signalsAbortController;
+  const filterCacheKey = getSignalsFilterCacheKey();
+  if (!isAppend && !options.fromWs && !options.loadAll && signalsPageCache.has(filterCacheKey)) {
+    const cached = signalsPageCache.get(filterCacheKey);
+    lastSignalsData = cached.items.slice();
+    signalsTotalCount = cached.totalCount;
+    signalsHasMore = cached.hasMore;
+    signalsNeedsReviewCount = cached.needsReviewCount;
+    if (cached.summary) lastSignalsSummary = cached.summary;
+    if (cached.filters) applySignalFiltersMeta(cached.filters);
+    renderSignalTable(getFilteredVisibleSignals(), { ...options, skipChartRefresh: true });
+    renderSignalsPaginationBar();
+  }
+
   if (currentView === 'signals') {
-    setViewSyncing(true, isAppend ? 'Loading more...' : 'Syncing signals...');
+    const scopeLabel = sf.category ? `Syncing ${sf.category}...` : 'Syncing signals...';
+    setViewSyncing(true, isAppend ? 'Loading more...' : scopeLabel);
   }
 
   let q = new URLSearchParams(sf);
@@ -3129,6 +3164,20 @@ async function loadSignals(options = {}) {
     lastSignalsSummary = pageResp.summary;
   }
   const summary = lastSignalsSummary;
+  if (!options.loadAll) {
+    if (signalsPageCache.size >= 20) {
+      const oldestKey = signalsPageCache.keys().next().value;
+      if (oldestKey !== undefined) signalsPageCache.delete(oldestKey);
+    }
+    signalsPageCache.set(filterCacheKey, {
+      items: lastSignalsData.slice(),
+      totalCount: signalsTotalCount,
+      hasMore: signalsHasMore,
+      needsReviewCount: signalsNeedsReviewCount,
+      summary: lastSignalsSummary,
+      filters: pageResp?.filters || null
+    });
+  }
 
   // Update Needs-Review queue badge across the full matching filter set
   const reviewCount = signalsNeedsReviewCount;
@@ -3142,7 +3191,8 @@ async function loadSignals(options = {}) {
   const sumHost = $('#signals-pnl-summary');
   if (sumHost && summary) {
     const execMode = summary.execution_mode || sf.execution_mode || 'standard';
-    const sumSig = `${summary.basis}|${summary.entry_mode}|${execMode}|${summary.total_signals}|${summary.win_rate}|${summary.tp1_hits}|${summary.tp2_hits}|${summary.tp3_hits}|${summary.tp_then_sl_hits}|${summary.sl_only_hits}|${summary.active_monitoring}|${summary.breakeven_cycles || 0}|${summary.avg_breakeven_confidence ?? ''}|${summary.pnl_inr}|${summary.pnl_usd}|${summary.avg_entry_pnl_inr}|${summary.avg_entry_pnl_usd}`;
+    const loadedCount = lastSignalsData.length;
+    const sumSig = `${summary.basis}|${summary.entry_mode}|${execMode}|${loadedCount}|${summary.total_signals}|${summary.win_rate}|${summary.tp1_hits}|${summary.tp2_hits}|${summary.tp3_hits}|${summary.tp_then_sl_hits}|${summary.sl_only_hits}|${summary.active_monitoring}|${summary.breakeven_cycles || 0}|${summary.avg_breakeven_confidence ?? ''}|${summary.pnl_inr}|${summary.pnl_usd}|${summary.avg_entry_pnl_inr}|${summary.avg_entry_pnl_usd}`;
     if (sumSig !== lastSummarySignature) {
       lastSummarySignature = sumSig;
       const basisLbl = { tp1: 'TP1', tp2: 'TP2', tp3: 'TP3', highest_tp: 'Best TP' }[summary.basis] || 'TP1';
@@ -3162,9 +3212,12 @@ async function loadSignals(options = {}) {
         Number(summary.entry2_pnl_inr || 0) !== 0 ? fmtPnl(summary.entry2_pnl_inr, 'INR') : null,
         Number(summary.entry2_pnl_usd || 0) !== 0 ? fmtPnl(summary.entry2_pnl_usd, 'USD') : null
       ].filter(Boolean).join(' / ');
+      const sigCountHtml = signalsHasMore
+        ? `<span><b>${esc(loadedCount)}</b> / <b>${esc(summary.total_signals)}</b> sigs</span>`
+        : `<span><b>${esc(summary.total_signals)}</b> sigs</span>`;
       sumHost.innerHTML = `
         <div class="pnl-summary-metrics">
-          <span><b>${esc(summary.total_signals)}</b> sigs</span>
+          ${sigCountHtml}
           <span>Win <b class="${Number(summary.win_rate) >= 50 ? 'green-txt' : ''}">${esc(summary.win_rate)}%</b></span>
           <button type="button" id="cycle-entry-mode-btn" class="basis-cycle-pill">Entry: ${esc(entryLbl)} &#x21BB;</button>
           <button type="button" id="cycle-pnl-basis-btn" class="basis-cycle-pill">Basis: ${esc(basisLbl)} &#x21BB;</button>

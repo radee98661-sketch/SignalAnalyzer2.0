@@ -662,17 +662,22 @@ class SignalRepository(
     private var settingsCache: CachedSettingsBundle? = null
     @Volatile
     private var channelsByCategoryCache: CachedEntry<Pair<List<String>, Map<String, List<String>>>>? = null
+    @Volatile
+    private var channelGroupsCache: CachedEntry<List<ChannelGroupSummary>>? = null
     private val overviewCache = ConcurrentHashMap<String, CachedEntry<OverviewData>>()
     private val analyticsCache = ConcurrentHashMap<String, CachedEntry<List<FilteredChannelAnalyticsRow>>>()
     private val signalsSetCache = ConcurrentHashMap<String, CachedEntry<List<EnrichedSignal>>>()
+    private val sqlSummaryCache = ConcurrentHashMap<String, CachedEntry<Pair<Int, FilteredPnlSummary>>>()
 
     fun invalidateCaches(bumpVersion: Boolean = false) {
         if (bumpVersion) eventBus.bumpMutationVersion()
         settingsCache = null
         channelsByCategoryCache = null
+        channelGroupsCache = null
         overviewCache.clear()
         analyticsCache.clear()
         signalsSetCache.clear()
+        sqlSummaryCache.clear()
     }
 
     private suspend fun getCachedSettingsBundle(): CachedSettingsBundle {
@@ -1296,6 +1301,8 @@ class SignalRepository(
             }
         }
 
+        val selectEventsCol = if (leanListMode) "'' AS events_json" else "tr.events_json"
+        val selectTpLevelsCol = if (leanListMode) "'[]' AS tp_levels_json" else "tr.tp_levels_json"
         val sql = buildString {
             append(
                 "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, " +
@@ -1303,11 +1310,11 @@ class SignalRepository(
                     "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
                     "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
                     "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
-                    "tr.entry_hit_at, tr.target_hit_at, tr.stop_loss_hit_at, tr.events_json, tr.detail AS trade_detail, " +
+                    "tr.entry_hit_at, tr.target_hit_at, tr.stop_loss_hit_at, $selectEventsCol, tr.detail AS trade_detail, " +
                     "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
                     "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
                     "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, " +
-                    "tr.sl_pnl_amount, tr.tp_levels_json, " +
+                    "tr.sl_pnl_amount, $selectTpLevelsCol, " +
                     "tr.closest_entry_price, tr.closest_entry_time, tr.closest_entry_gap, tr.missed_tp_level, tr.missed_outcome_time " +
                     "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
                     "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
@@ -1381,6 +1388,128 @@ class SignalRepository(
         return finalResult
     }
 
+    private fun buildStandardSqlWhere(
+        category: String,
+        channel: String,
+        symbol: String,
+        status: String,
+        notificationFilter: String,
+        groupId: Long?,
+        searchQuery: String
+    ): Pair<List<String>, List<Any>> {
+        val where = mutableListOf<String>()
+        val args = mutableListOf<Any>()
+
+        if (category.isNotBlank()) {
+            val aliases = categoryAliasesFor(category)
+            where += "LOWER(COALESCE(NULLIF(TRIM(s.signal_category),''), r.category, '')) IN (${aliases.joinToString(",") { "?" }})"
+            args.addAll(aliases)
+        }
+        if (channel.isNotBlank()) {
+            where += "LOWER(TRIM(COALESCE(r.channel,''))) = LOWER(TRIM(?))"
+            args += channel
+        }
+        if (groupId != null && groupId > 0L) {
+            where += "EXISTS (SELECT 1 FROM channel_group_members cgm WHERE cgm.group_id = ? AND LOWER(TRIM(cgm.channel_name)) = LOWER(TRIM(COALESCE(r.channel,''))))"
+            args += groupId
+        }
+        if (symbol.isNotBlank()) {
+            where += "s.symbol = ?"
+            args += symbol
+        }
+        when (notificationFilter.lowercase(Locale.US)) {
+            "primary" -> where += "r.is_duplicate = 0 AND (r.duplicate_reason IS NULL OR (r.duplicate_reason NOT LIKE 'signal_update:%' AND r.duplicate_reason NOT LIKE 'teaser_reference:%')) AND s.parsing_status <> 'teaser_linked'"
+            "duplicates" -> where += "r.is_duplicate = 1"
+            "updates" -> where += "r.is_duplicate = 0 AND r.duplicate_reason LIKE 'signal_update:%'"
+            "references" -> where += "r.is_duplicate = 0 AND (r.duplicate_reason LIKE 'teaser_reference:%' OR s.parsing_status = 'teaser_linked')"
+        }
+        val st = status.trim().lowercase(Locale.US)
+        when (st) {
+            "waiting_setup" -> where += "s.parsing_status = 'waiting_setup'"
+            "needs_review" -> where += "(s.parsing_status = 'needs_review' OR s.manual_review_status = 'required' OR s.verification_status = 'manual_review')"
+            "manual_needed" -> where += "(s.parsing_status = 'needs_review' OR s.manual_review_status = 'required' OR s.verification_status = 'manual_review' OR (vs.status = 'manual_required' AND s.verification_status NOT IN ('target_hit','stop_loss_hit','ambiguous','entry_not_hit','missed_entry_tp','missed_entry_sl','breakeven_closed','missed_reentry')))"
+            "scheduled" -> where += "(vs.status IN ('scheduled','processing') OR vs.next_scheduled_at IS NOT NULL)"
+            "pending" -> where += "s.verification_status = 'pending' AND s.parsing_status NOT IN ('waiting_setup', 'teaser_linked')"
+            "verified" -> where += "s.verification_status IN ('entry_hit','target_hit','stop_loss_hit','entry_not_hit','missed_entry_tp','missed_entry_sl','ambiguous','breakeven_closed','missed_reentry')"
+            "decided" -> where += "s.verification_status IN ('target_hit','stop_loss_hit')"
+            "missed_entry_hit" -> where += "s.verification_status IN ('missed_entry_tp','missed_entry_sl')"
+            "awaiting_market_data", "historical_data_missing", "entry_hit", "target_hit", "stop_loss_hit", "entry_not_hit", "missed_entry_tp", "missed_entry_sl", "ambiguous", "manual_review", "breakeven_closed", "missed_reentry", "breakeven_waiting" -> {
+                where += "s.verification_status = ?"
+                args += st
+            }
+        }
+        val q = searchQuery.trim().lowercase(Locale.US)
+        if (q.isNotEmpty()) {
+            val like = "%$q%"
+            where += "(LOWER(COALESCE(s.symbol,'')) LIKE ? OR LOWER(COALESCE(r.channel,'')) LIKE ? OR LOWER(COALESCE(s.signal_category,'')) LIKE ? OR LOWER(COALESCE(r.category,'')) LIKE ? OR LOWER(COALESCE(r.title,'')) LIKE ? OR LOWER(COALESCE(r.message,'')) LIKE ? OR LOWER(COALESCE(s.verification_status,'')) LIKE ? OR LOWER(COALESCE(s.parsing_status,'')) LIKE ? OR CAST(s.id AS TEXT) LIKE ?)"
+            repeat(9) { args += like }
+        }
+        return where to args
+    }
+
+    private suspend fun getSqlSummaryAndCounts(
+        where: List<String>,
+        args: List<Any>,
+        pnlBasis: String,
+        cacheKey: String,
+        mutationVersion: Long
+    ): Pair<Int, FilteredPnlSummary> {
+        sqlSummaryCache[cacheKey]?.let { cached ->
+            if (cached.version == mutationVersion) return cached.value
+        }
+        val normBasis = pnlBasis.trim().lowercase(Locale.US).ifBlank { "tp1" }
+        val pnlExpr = when (normBasis) {
+            "tp2" -> "CASE WHEN s.verification_status = 'manual_review' THEN 0.0 WHEN COALESCE(tr.max_tp_hit, 0) >= 2 THEN COALESCE(tr.tp2_pnl_amount, 0.0) WHEN COALESCE(tr.max_tp_hit, 0) = 1 THEN COALESCE(tr.tp1_pnl_amount, 0.0) WHEN s.verification_status = 'stop_loss_hit' THEN COALESCE(tr.sl_pnl_amount, 0.0) ELSE 0.0 END"
+            "tp3" -> "CASE WHEN s.verification_status = 'manual_review' THEN 0.0 WHEN COALESCE(tr.max_tp_hit, 0) >= 3 THEN COALESCE(tr.tp3_pnl_amount, 0.0) WHEN COALESCE(tr.max_tp_hit, 0) = 2 THEN COALESCE(tr.tp2_pnl_amount, 0.0) WHEN COALESCE(tr.max_tp_hit, 0) = 1 THEN COALESCE(tr.tp1_pnl_amount, 0.0) WHEN s.verification_status = 'stop_loss_hit' THEN COALESCE(tr.sl_pnl_amount, 0.0) ELSE 0.0 END"
+            "highest_tp" -> "CASE WHEN s.verification_status = 'manual_review' THEN 0.0 WHEN s.verification_status = 'target_hit' THEN COALESCE(tr.highest_tp_pnl_amount, 0.0) WHEN s.verification_status = 'stop_loss_hit' THEN COALESCE(tr.sl_pnl_amount, 0.0) ELSE 0.0 END"
+            else -> "CASE WHEN s.verification_status = 'manual_review' THEN 0.0 WHEN s.verification_status = 'target_hit' THEN CASE WHEN COALESCE(tr.max_tp_hit, 0) >= 1 AND COALESCE(tr.tp1_pnl_amount, 0.0) <> 0.0 THEN COALESCE(tr.tp1_pnl_amount, 0.0) ELSE COALESCE(tr.pnl_amount, 0.0) END WHEN s.verification_status = 'stop_loss_hit' THEN CASE WHEN COALESCE(tr.sl_pnl_amount, 0.0) <> 0.0 THEN COALESCE(tr.sl_pnl_amount, 0.0) ELSE COALESCE(tr.pnl_amount, 0.0) END ELSE 0.0 END"
+        }
+        val sql = buildString {
+            append(
+                "SELECT COUNT(*) AS total_count, " +
+                    "COALESCE(SUM(CASE WHEN s.parsing_status = 'needs_review' OR s.manual_review_status = 'required' OR s.verification_status = 'manual_review' THEN 1 ELSE 0 END), 0) AS needs_review_count, " +
+                    "COALESCE(SUM(CASE WHEN s.verification_status = 'target_hit' THEN 1 ELSE 0 END), 0) AS targets, " +
+                    "COALESCE(SUM(CASE WHEN s.verification_status = 'stop_loss_hit' THEN 1 ELSE 0 END), 0) AS stops, " +
+                    "COALESCE(SUM(CASE WHEN s.verification_status <> 'manual_review' AND COALESCE(tr.max_tp_hit, 0) >= 1 THEN 1 ELSE 0 END), 0) AS tp1_hits, " +
+                    "COALESCE(SUM(CASE WHEN s.verification_status <> 'manual_review' AND COALESCE(tr.max_tp_hit, 0) >= 2 THEN 1 ELSE 0 END), 0) AS tp2_hits, " +
+                    "COALESCE(SUM(CASE WHEN s.verification_status <> 'manual_review' AND COALESCE(tr.max_tp_hit, 0) >= 3 THEN 1 ELSE 0 END), 0) AS tp3_hits, " +
+                    "COALESCE(SUM(CASE WHEN s.verification_status <> 'manual_review' AND COALESCE(tr.all_targets_hit, 0) = 1 THEN 1 ELSE 0 END), 0) AS all_tp_hits, " +
+                    "COALESCE(SUM(CASE WHEN s.verification_status <> 'manual_review' AND COALESCE(tr.closed_by_sl_after_tp, 0) = 1 THEN 1 ELSE 0 END), 0) AS tp_then_sl_hits, " +
+                    "COALESCE(SUM(CASE WHEN s.parsing_status IN ('parsed','manually_corrected') AND s.verification_status IN ('pending','awaiting_market_data','entry_hit','breakeven_waiting') AND COALESCE(vs.status, '') IN ('scheduled','processing') THEN 1 ELSE 0 END), 0) AS active_monitoring, " +
+                    "ROUND(COALESCE(SUM(CASE WHEN UPPER(COALESCE(tr.pnl_currency, '')) <> 'USD' THEN ($pnlExpr) ELSE 0.0 END), 0.0), 2) AS pnl_inr, " +
+                    "ROUND(COALESCE(SUM(CASE WHEN UPPER(COALESCE(tr.pnl_currency, '')) = 'USD' THEN ($pnlExpr) ELSE 0.0 END), 0.0), 2) AS pnl_usd " +
+                    "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
+                    "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
+                    "LEFT JOIN trade_results tr ON tr.signal_id = s.id"
+            )
+            if (where.isNotEmpty()) append(" WHERE ").append(where.joinToString(" AND "))
+        }
+        val agg = db.coreDao().querySignalsSummaryAggregate(SimpleSQLiteQuery(sql, args.toTypedArray()))
+            ?: SqlSignalsSummaryRow(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0)
+        val decided = agg.targets + agg.stops
+        val winRate = if (decided > 0) DefaultRulesEngine.roundValue(100.0 * agg.targets / decided, 1) else 0.0
+        val summary = FilteredPnlSummary(
+            basis = normBasis,
+            entryMode = "combined",
+            executionMode = "standard",
+            totalSignals = agg.totalCount,
+            tp1Hits = agg.tp1Hits,
+            tp2Hits = agg.tp2Hits,
+            tp3Hits = agg.tp3Hits,
+            allTpHits = agg.allTpHits,
+            tpThenSlHits = agg.tpThenSlHits,
+            slOnlyHits = agg.stops,
+            activeMonitoring = agg.activeMonitoring,
+            winRate = winRate,
+            pnlInr = DefaultRulesEngine.roundValue(agg.pnlInr, 2),
+            pnlUsd = DefaultRulesEngine.roundValue(agg.pnlUsd, 2)
+        )
+        val pair = agg.needsReviewCount to summary
+        if (sqlSummaryCache.size >= 32) sqlSummaryCache.clear()
+        sqlSummaryCache[cacheKey] = CachedEntry(mutationVersion, System.currentTimeMillis(), pair)
+        return pair
+    }
+
     suspend fun getSignalsPage(
         category: String = "",
         channel: String = "",
@@ -1400,6 +1529,103 @@ class SignalRepository(
         searchQuery: String = "",
         leanListMode: Boolean = true
     ): PagedSignalsResult {
+        val safeOffset = offset.coerceAtLeast(0)
+        val safeLimit = limit.coerceIn(1, 5000)
+        val normExec = normalizeExecutionMode(executionMode)
+        val normEntry = normalizeEntryMode(entryMode)
+        val normBasis = pnlBasis.trim().lowercase(Locale.US).ifBlank { "tp1" }
+
+        // True SQL-level LIMIT/OFFSET fast path for all standard category/group/channel/status/search browsing:
+        // Fetches and enriches ONLY the requested page (e.g. 50 rows) instead of scanning & enriching 5,000 rows!
+        val canUseSqlFastPath = normExec == "standard" &&
+            normEntry == "combined" &&
+            tpFilter.isBlank() &&
+            dateFrom.isBlank() &&
+            dateTo.isBlank()
+
+        if (canUseSqlFastPath) {
+            val ver = eventBus.mutationVersion
+            val (where, args) = buildStandardSqlWhere(
+                category = category,
+                channel = channel,
+                symbol = symbol,
+                status = status,
+                notificationFilter = notificationFilter,
+                groupId = groupId,
+                searchQuery = searchQuery
+            )
+            val cfg = getCachedSettingsBundle()
+            val selectEventsCol = if (leanListMode) "'' AS events_json" else "tr.events_json"
+            val selectTpLevelsCol = if (leanListMode) "'[]' AS tp_levels_json" else "tr.tp_levels_json"
+            val pageSql = buildString {
+                append(
+                    "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, " +
+                        "COALESCE(NULLIF(TRIM(s.signal_category),''), r.category) AS category, r.title, r.message, " +
+                        "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
+                        "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
+                        "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
+                        "tr.entry_hit_at, tr.target_hit_at, tr.stop_loss_hit_at, $selectEventsCol, tr.detail AS trade_detail, " +
+                        "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
+                        "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
+                        "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, " +
+                        "tr.sl_pnl_amount, $selectTpLevelsCol, " +
+                        "tr.closest_entry_price, tr.closest_entry_time, tr.closest_entry_gap, tr.missed_tp_level, tr.missed_outcome_time " +
+                        "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
+                        "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
+                        "LEFT JOIN trade_results tr ON tr.signal_id = s.id"
+                )
+                if (where.isNotEmpty()) append(" WHERE ").append(where.joinToString(" AND "))
+                append(" ORDER BY COALESCE(r.notification_time, r.received_at) DESC, s.id DESC LIMIT $safeLimit OFFSET $safeOffset")
+            }
+
+            val nowUtc = Instant.now()
+            val pageRows = db.coreDao().querySignalsJoined(SimpleSQLiteQuery(pageSql, args.toTypedArray()))
+            val pageItems = pageRows.map { row ->
+                val sentAt = TimeUtils.notificationInstant(row.notificationTime, row.receivedAt)
+                enrichSignal(
+                    row = row,
+                    initialWait = cfg.initialWait,
+                    repeatMins = cfg.repeatMins,
+                    fastPhaseMins = cfg.fastPhaseMins,
+                    extendedIntervalMins = cfg.extendedIntervalMins,
+                    rules = cfg.rules,
+                    entryExpiryHours = cfg.entryExpiryHours,
+                    monitorDays = cfg.monitorDays,
+                    teaserWindowMins = cfg.teaserWindowMins,
+                    leanListMode = leanListMode,
+                    nowUtc = nowUtc,
+                    precomputedSentAt = sentAt
+                )
+            }
+            val summaryCacheKey = buildString {
+                append(category.trim().lowercase(Locale.US)).append('|')
+                append(channel.trim().lowercase(Locale.US)).append('|')
+                append(symbol.trim().uppercase(Locale.US)).append('|')
+                append(status.trim().lowercase(Locale.US)).append('|')
+                append(notificationFilter.trim().lowercase(Locale.US)).append('|')
+                append(groupId ?: 0L).append('|')
+                append(searchQuery.trim().lowercase(Locale.US)).append('|')
+                append(normBasis)
+            }
+            val (needsReviewCount, sqlSummary) = getSqlSummaryAndCounts(
+                where = where,
+                args = args,
+                pnlBasis = normBasis,
+                cacheKey = summaryCacheKey,
+                mutationVersion = ver
+            )
+            val totalCount = sqlSummary.totalSignals
+            return PagedSignalsResult(
+                items = pageItems,
+                totalCount = totalCount,
+                offset = safeOffset,
+                limit = safeLimit,
+                hasMore = (safeOffset + pageItems.size) < totalCount,
+                needsReviewCount = needsReviewCount,
+                summary = if (includeSummary) sqlSummary else null
+            )
+        }
+
         val baseList = getSignals(
             category = category,
             channel = channel,
@@ -1411,7 +1637,7 @@ class SignalRepository(
             tpFilter = tpFilter,
             groupId = groupId,
             limit = 5000,
-            executionMode = executionMode,
+            executionMode = normExec,
             leanListMode = leanListMode
         )
         val q = searchQuery.trim().lowercase(Locale.US)
@@ -1430,8 +1656,6 @@ class SignalRepository(
                     r.id.toString().contains(q)
             }
         }
-        val safeOffset = offset.coerceAtLeast(0)
-        val safeLimit = limit.coerceIn(1, 5000)
         val pageItems = if (safeOffset >= matched.size) {
             emptyList()
         } else {
@@ -1445,9 +1669,9 @@ class SignalRepository(
         val summary = if (includeSummary) {
             computeFilteredPnlSummary(
                 signals = matched,
-                basis = pnlBasis,
-                entryMode = entryMode,
-                executionMode = executionMode
+                basis = normBasis,
+                entryMode = normEntry,
+                executionMode = normExec
             )
         } else null
         return PagedSignalsResult(
@@ -1855,10 +2079,14 @@ class SignalRepository(
     }
 
     suspend fun listChannelGroups(): List<ChannelGroupSummary> {
+        val ver = eventBus.mutationVersion
+        channelGroupsCache?.let { cached ->
+            if (cached.version == ver) return cached.value
+        }
         val groupDao = db.channelGroupDao()
         val summaries = groupDao.getGroupSummaries()
         val membersByGroup = groupDao.getAllMemberships().groupBy { it.groupId }
-        return summaries.map { row ->
+        val result = summaries.map { row ->
             val members = membersByGroup[row.id].orEmpty().map { it.channelName }
             ChannelGroupSummary(
                 id = row.id,
@@ -1870,6 +2098,8 @@ class SignalRepository(
                 updatedAt = row.updatedAt
             )
         }
+        channelGroupsCache = CachedEntry(ver, System.currentTimeMillis(), result)
+        return result
     }
 
     suspend fun getChannelGroup(groupId: Long): ChannelGroupSummary? {

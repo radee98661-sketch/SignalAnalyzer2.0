@@ -194,6 +194,11 @@ class LanDashboardServer(
             return
         }
         call.addSecurityHeaders(isApi = false)
+        if (name == "index.html") {
+            call.response.header(HttpHeaders.CacheControl, "no-cache, no-store, must-revalidate")
+        } else {
+            call.response.header(HttpHeaders.CacheControl, "no-cache")
+        }
         val bytes = assetLoader(name)
         if (bytes == null) {
             call.respondText("Asset not found: $name", status = HttpStatusCode.NotFound)

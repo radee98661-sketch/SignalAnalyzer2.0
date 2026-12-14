@@ -17,6 +17,7 @@ import com.example.data.repository.VerificationService
 import com.example.domain.model.AppEvent
 import com.example.domain.model.Candle
 import com.example.domain.model.LegResult
+import com.example.domain.model.TargetLevelPnl
 import com.example.domain.model.TradeEvent
 import com.example.server.LanAuthManager
 import com.example.server.LanDashboardServer
@@ -180,7 +181,12 @@ class SignalPaginationAndCacheTest {
                 tp3PnlAmount = 0.0,
                 highestTpPnlAmount = if (isReview) 0.0 else 100.0,
                 slPnlAmount = 0.0,
-                tpLevelsJson = "[]",
+                tpLevelsJson = JsonUtils.tpLevelsToJson(
+                    listOf(
+                        TargetLevelPnl(index = 1, targetPrice = 110.0, pointsPnl = 10.0, moneyPnl = 100.0, hit = !isReview, hitAt = if (isReview) null else ts),
+                        TargetLevelPnl(index = 2, targetPrice = 120.0, pointsPnl = 20.0, moneyPnl = 200.0, hit = false, hitAt = null)
+                    )
+                ),
                 updatedAt = ts
             )
             ids += sigId
@@ -290,6 +296,11 @@ class SignalPaginationAndCacheTest {
         val firstItem = p1Json.getJSONArray("items").getJSONObject(0)
         assertTrue(firstItem.optBoolean("is_lean", false))
         assertEquals(0, firstItem.getJSONArray("events").length())
+        val firstTpLevels = firstItem.getJSONArray("tp_levels")
+        assertEquals(2, firstTpLevels.length())
+        assertEquals("TP1", firstTpLevels.getJSONObject(0).getString("label"))
+        assertEquals(1, firstTpLevels.getJSONObject(0).getInt("level"))
+        assertEquals(100.0, firstTpLevels.getJSONObject(0).getDouble("money_pnl"), 0.01)
         val firstId = firstItem.getLong("id")
 
         // Hydrate full detail on GET /api/v1/signals/{id}

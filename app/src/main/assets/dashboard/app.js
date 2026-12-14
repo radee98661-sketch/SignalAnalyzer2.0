@@ -452,10 +452,12 @@ function phaseBadge(phase) {
 function levelPnlStripHtml(r, basis = 'tp1') {
   const cur = r.pnl_currency || 'INR';
   const levels = Array.isArray(r.tp_levels) && r.tp_levels.length ? r.tp_levels.slice(0, 3) : [];
-  const chips = levels.map(lv => {
-    const isBasis = (basis === `tp${lv.level}`) || (basis === 'highest_tp' && lv.level === r.max_tp_hit && lv.hit);
+  const chips = levels.map((lv, idx) => {
+    const lvlNum = lv.level ?? lv.index ?? (idx + 1);
+    const lvlLabel = lv.label || `TP${lvlNum}`;
+    const isBasis = (basis === `tp${lvlNum}`) || (basis === 'highest_tp' && lvlNum === r.max_tp_hit && lv.hit);
     const cls = `${lv.hit ? 'lvl-hit' : ''} ${isBasis ? 'lvl-basis' : ''}`.trim();
-    return `<span class="lvl-chip ${cls}">${esc(lv.label)}${lv.hit ? ' ✓' : ''}: ${esc(fmtPnl(lv.money_pnl, cur))}</span>`;
+    return `<span class="lvl-chip ${cls}">${esc(lvlLabel)}${lv.hit ? ' ✓' : ''}: ${esc(fmtPnl(lv.money_pnl, cur))}</span>`;
   });
   if (r.stop_loss != null || Number(r.sl_pnl_amount || 0) !== 0) {
     const slHit = r.verification_status === 'stop_loss_hit';

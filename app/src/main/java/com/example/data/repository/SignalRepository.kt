@@ -1302,7 +1302,6 @@ class SignalRepository(
         }
 
         val selectEventsCol = if (leanListMode) "'' AS events_json" else "tr.events_json"
-        val selectTpLevelsCol = if (leanListMode) "'[]' AS tp_levels_json" else "tr.tp_levels_json"
         val sql = buildString {
             append(
                 "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, " +
@@ -1314,7 +1313,7 @@ class SignalRepository(
                     "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
                     "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
                     "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, " +
-                    "tr.sl_pnl_amount, $selectTpLevelsCol, " +
+                    "tr.sl_pnl_amount, tr.tp_levels_json, " +
                     "tr.closest_entry_price, tr.closest_entry_time, tr.closest_entry_gap, tr.missed_tp_level, tr.missed_outcome_time " +
                     "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
                     "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
@@ -1556,7 +1555,6 @@ class SignalRepository(
             )
             val cfg = getCachedSettingsBundle()
             val selectEventsCol = if (leanListMode) "'' AS events_json" else "tr.events_json"
-            val selectTpLevelsCol = if (leanListMode) "'[]' AS tp_levels_json" else "tr.tp_levels_json"
             val pageSql = buildString {
                 append(
                     "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, " +
@@ -1568,7 +1566,7 @@ class SignalRepository(
                         "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
                         "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
                         "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, " +
-                        "tr.sl_pnl_amount, $selectTpLevelsCol, " +
+                        "tr.sl_pnl_amount, tr.tp_levels_json, " +
                         "tr.closest_entry_price, tr.closest_entry_time, tr.closest_entry_gap, tr.missed_tp_level, tr.missed_outcome_time " +
                         "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
                         "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +

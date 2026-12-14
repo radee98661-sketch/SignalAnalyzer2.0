@@ -126,7 +126,10 @@ object JsonUtils {
             arr.put(
                 JSONObject().apply {
                     put("index", lv.index)
+                    put("level", lv.index)
+                    put("label", "TP${lv.index}")
                     put("target_price", lv.targetPrice)
+                    put("price", lv.targetPrice)
                     put("points_pnl", lv.pointsPnl)
                     put("money_pnl", lv.moneyPnl)
                     put("hit", lv.hit)

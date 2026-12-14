@@ -127,6 +127,7 @@ function connectWebSocket() {
           pendingWsBatch.signalIds.clear();
           pendingWsBatch.cacheKeys.clear();
           signalsPageCache.clear();
+          inboxState.messagesCache.clear();
           loadApiHealth().catch(() => {});
           if (!$('#review-drawer-backdrop')?.classList.contains('open')) {
             refreshActiveView(batch);
@@ -2151,8 +2152,14 @@ async function reviewParse(id, queueIds = null) {
     nextBtn.onclick = () => { if (reviewQueueIdx < reviewQueueIds.length - 1) { reviewQueueIdx++; reviewParse(reviewQueueIds[reviewQueueIdx], reviewQueueIds); } };
   }
 
+  if (window._reviewAbortController) {
+    try { window._reviewAbortController.abort(); } catch (_) {}
+  }
+  const reviewCtrl = new AbortController();
+  window._reviewAbortController = reviewCtrl;
+
   try {
-    const x = await api('/api/v1/signals/' + id + '/parse-detail');
+    const x = await api('/api/v1/signals/' + id + '/parse-detail?lean=1', { signal: reviewCtrl.signal });
     const s = x.signal;
     const isOpt = /options/i.test(s.category || '') || Boolean(s.option_type) || s.strike_price != null;
     let curDir = (s.direction || '').toUpperCase();
@@ -2392,7 +2399,7 @@ async function reviewParse(id, queueIds = null) {
     $('#modal-fix-form').onsubmit = async e => {
       e.preventDefault();
       const saveBtn = $('#qf-save-verify-btn');
-      await busy(saveBtn, 'Saving & Verifying...', async () => {
+      await busy(saveBtn, 'Saving...', async () => {
         const fd = Object.fromEntries(new FormData(e.target));
         const parseNumList = str => String(str || '').split(/[,/]/).map(v => v.trim()).filter(Boolean).map(Number).filter(n => !isNaN(n));
         const entryNum = useMarketNow ? null : (fd.entry_price !== '' && fd.entry_price != null ? Number(fd.entry_price) : null);
@@ -2414,19 +2421,20 @@ async function reviewParse(id, queueIds = null) {
             enabled: true,
             name: $('#qf-learn-name')?.value || '',
             scope: $('#qf-learn-scope')?.value || 'channel',
-            offset_mode: $('#qf-learn-offset')?.value || 'absolute'
+            offset_mode: $('#qf-learn-offset')?.value || 'absolute',
+            async_reparse: true
           };
         }
         const updRes = await api(`/api/v1/signals/${s.id}`, { method: 'PUT', body: JSON.stringify(payload) });
-        await api(`/api/v1/signals/${s.id}/verify`, { method: 'POST' }).catch(() => {});
-        if (updRes && updRes.learned_template) {
-          const msgEl = $('#qf-ai-msg');
-          if (msgEl) {
-            msgEl.className = 'green';
-            msgEl.textContent = `Learned '${updRes.learned_template.name}' • Auto-fixed ${updRes.fixed_count || 0} matching signal(s)`;
-          }
-        }
-        await refreshActiveView();
+        // Fire market verification asynchronously so rate-limited broker APIs never block Save
+        api(`/api/v1/signals/${s.id}/verify?async=1`, { method: 'POST' }).catch(() => {});
+        signalFullCache.delete(s.id);
+        signalsPageCache.clear();
+        inboxState.messagesCache.clear();
+        setViewSyncing(true, updRes?.learned_template ? 'Saved & learning in background...' : 'Saved • Verifying in background...');
+        setTimeout(() => setViewSyncing(false), 2600);
+        // Refresh the active view asynchronously without blocking closing the drawer
+        Promise.resolve().then(() => refreshActiveView());
         if (reviewQueueMode) {
           reviewQueueIds = reviewQueueIds.filter(qId => qId !== s.id);
           if (!reviewQueueIds.length) {
@@ -2440,7 +2448,10 @@ async function reviewParse(id, queueIds = null) {
         }
       });
     };
-  } catch (e) { panel.innerHTML = `<p class="red">Error: ${esc(e.message)}</p>`; }
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    panel.innerHTML = `<p class="red">Error: ${esc(e.message)}</p>`;
+  }
 }
 
 async function notificationLog() {
@@ -2634,12 +2645,16 @@ const inboxState = {
   category: '',
   channelSearch: '',
   messageSearch: '',
+  allChannels: [],
   channels: [],
   categories: [],
   selectedChannel: null, // { channel, category }
-  limit: 200,
+  limit: 50,
   lastHistory: null,
   rawMessagesById: new Map(),
+  messagesCache: new Map(),
+  channelsAbort: null,
+  messagesAbort: null,
 };
 
 const INBOX_AVATAR_COLORS = ['#2563eb', '#0d9488', '#7c3aed', '#db2777', '#d97706', '#059669', '#4f46e5', '#0284c7'];
@@ -2678,6 +2693,54 @@ function fmtInboxClock(iso) {
   return d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
+function applyInboxCategoryFilter(preserveSelection = true, autoLoadMessages = true) {
+  inboxState.channels = inboxState.category
+    ? inboxState.allChannels.filter(c => c.category === inboxState.category)
+    : inboxState.allChannels.slice();
+  renderInboxCategoryPills();
+
+  const prevSel = inboxState.selectedChannel;
+  if (preserveSelection && inboxState.selectedChannel) {
+    const stillExists = inboxState.channels.some(c =>
+      c.channel === inboxState.selectedChannel.channel && c.category === inboxState.selectedChannel.category
+    );
+    if (!stillExists) inboxState.selectedChannel = null;
+  }
+
+  let selectionChanged = false;
+  if (!inboxState.selectedChannel && inboxState.channels.length && window.innerWidth > 760) {
+    const first = inboxState.channels[0];
+    inboxState.selectedChannel = { channel: first.channel, category: first.category };
+    inboxState.limit = 50;
+    inboxState.messageSearch = '';
+    selectionChanged = true;
+  } else if (prevSel && !inboxState.selectedChannel) {
+    selectionChanged = true;
+  }
+
+  renderInboxChannelList();
+
+  if (!inboxState.selectedChannel) {
+    if ($('#inbox-chat-header')) {
+      $('#inbox-chat-header').dataset.channelKey = '';
+      $('#inbox-chat-header').innerHTML = '<div class="inbox-chat-empty-head"><span class="muted">Select a channel to open message history</span></div>';
+    }
+    if ($('#inbox-messages')) {
+      $('#inbox-messages').dataset.renderedKey = '';
+      $('#inbox-messages').innerHTML = '<div class="inbox-empty-state"><div class="inbox-empty-icon">&#128172;</div><h3>Telegram-Style Channel Inbox</h3><p class="muted">Pick any category and channel on the left to inspect every received signal, copy raw text in one click, and cross-check the Parsed Summary box.</p></div>';
+    }
+    return false;
+  }
+
+  if (autoLoadMessages && (selectionChanged || !inboxState.lastHistory ||
+      inboxState.lastHistory.channel !== inboxState.selectedChannel.channel ||
+      inboxState.lastHistory.category !== inboxState.selectedChannel.category)) {
+    loadInboxMessages(true, false).catch(() => {});
+    return true;
+  }
+  return false;
+}
+
 function renderInboxCategoryPills() {
   const host = $('#inbox-category-pills');
   if (!host) return;
@@ -2690,8 +2753,14 @@ function renderInboxCategoryPills() {
   ].join('');
   host.querySelectorAll('[data-ib-cat]').forEach(btn => {
     btn.onclick = () => {
-      inboxState.category = btn.dataset.ibCat || '';
-      loadInboxChannels(true).catch(() => {});
+      const nextCat = btn.dataset.ibCat || '';
+      if (inboxState.category === nextCat) return;
+      inboxState.category = nextCat;
+      if (inboxState.allChannels.length) {
+        applyInboxCategoryFilter(true, true);
+      } else {
+        loadInboxChannels(true, true).catch(() => {});
+      }
     };
   });
 }
@@ -2740,109 +2809,103 @@ function renderInboxChannelList() {
       const ch = list[+btn.dataset.ibChIdx];
       if (!ch) return;
       inboxState.selectedChannel = { channel: ch.channel, category: ch.category };
-      inboxState.limit = 200;
+      inboxState.limit = 50;
       inboxState.messageSearch = '';
       renderInboxChannelList();
       $('#inbox-shell')?.classList.add('mobile-chat-open');
-      loadInboxMessages(true).catch(() => {});
+      loadInboxMessages(true, false).catch(() => {});
     };
   });
 }
 
-async function loadInboxChannels(preserveSelection = true) {
+async function loadInboxChannels(preserveSelection = true, forceNetwork = false) {
   const listHost = $('#inbox-channel-list');
-  try {
-    const qs = inboxState.category ? '?category=' + encodeURIComponent(inboxState.category) : '';
-    const data = await api('/api/v1/inbox/channels' + qs);
-    inboxState.categories = data.categories || [];
-    inboxState.channels = data.channels || [];
-    renderInboxCategoryPills();
+  const hadCached = inboxState.allChannels.length > 0;
 
-    if (preserveSelection && inboxState.selectedChannel) {
-      const stillExists = inboxState.channels.some(c =>
-        c.channel === inboxState.selectedChannel.channel && c.category === inboxState.selectedChannel.category
-      );
-      if (!stillExists) inboxState.selectedChannel = null;
+  // Render cached channels immediately (0ms) when returning to Channel Inbox
+  if (hadCached) {
+    applyInboxCategoryFilter(preserveSelection, false);
+    if (!forceNetwork && inboxState.selectedChannel) {
+      loadInboxMessages(false, false).catch(() => {});
     }
-    if (!inboxState.selectedChannel && inboxState.channels.length && window.innerWidth > 760) {
-      const first = inboxState.channels[0];
-      inboxState.selectedChannel = { channel: first.channel, category: first.category };
-      renderInboxChannelList();
-      await loadInboxMessages(true);
-      return;
-    }
-    renderInboxChannelList();
-    if (!inboxState.selectedChannel) {
-      if ($('#inbox-chat-header')) {
-        $('#inbox-chat-header').innerHTML = '<div class="inbox-chat-empty-head"><span class="muted">Select a channel to open message history</span></div>';
-      }
-      if ($('#inbox-messages')) {
-        $('#inbox-messages').innerHTML = '<div class="inbox-empty-state"><div class="inbox-empty-icon">&#128172;</div><h3>Telegram-Style Channel Inbox</h3><p class="muted">Pick any category and channel on the left to inspect every received signal, copy raw text in one click, and cross-check the Parsed Summary box.</p></div>';
-      }
+  } else if (listHost) {
+    listHost.innerHTML = '<p class="muted" style="padding:16px;font-size:12px">Loading channels…</p>';
+  }
+
+  if (inboxState.channelsAbort) {
+    try { inboxState.channelsAbort.abort(); } catch (_) {}
+  }
+  const ctrl = new AbortController();
+  inboxState.channelsAbort = ctrl;
+
+  try {
+    // Always fetch full channel list once so switching categories is 0ms local
+    const data = await api('/api/v1/inbox/channels', { signal: ctrl.signal });
+    if (ctrl.signal.aborted) return;
+    inboxState.categories = data.categories || [];
+    inboxState.allChannels = data.channels || [];
+    const triggeredMessages = applyInboxCategoryFilter(preserveSelection, !hadCached);
+    if (forceNetwork && inboxState.selectedChannel && !triggeredMessages) {
+      await loadInboxMessages(false, true);
     }
   } catch (e) {
-    if (listHost) {
+    if (e && e.name === 'AbortError') return;
+    if (!hadCached && listHost) {
       listHost.innerHTML = `<p class="red" style="padding:14px;font-size:12px">Failed to load channels: ${esc(e.message || String(e))}</p>`;
     }
   }
 }
 
-async function loadInboxMessages(scrollToBottom = false) {
-  const sel = inboxState.selectedChannel;
+function renderInboxMessagesUi(data, sel, scrollToBottom, renderedKey) {
   const headHost = $('#inbox-chat-header');
   const msgHost = $('#inbox-messages');
-  if (!sel || !headHost || !msgHost) return;
+  if (!headHost || !msgHost) return;
 
-  const q = new URLSearchParams({
-    channel: sel.channel,
-    category: sel.category || '',
-    limit: String(inboxState.limit)
-  });
-  if (inboxState.messageSearch.trim()) q.set('search', inboxState.messageSearch.trim());
-
-  let data;
-  try {
-    data = await api('/api/v1/inbox/messages?' + q);
-  } catch (e) {
-    msgHost.innerHTML = `<div class="inbox-empty-state"><p class="red">Failed to load messages: ${esc(e.message || String(e))}</p></div>`;
-    return;
-  }
   inboxState.lastHistory = data;
   const msgs = data.messages || [];
   inboxState.rawMessagesById.clear();
   msgs.forEach(m => inboxState.rawMessagesById.set(String(m.id), m.message || ''));
 
-  headHost.innerHTML = `
-    <div class="inbox-chat-head-left">
-      <button type="button" id="inbox-mobile-back" class="ch-btn inbox-back-btn">&larr; Chats</button>
-      <div class="inbox-avatar" style="background:${channelAvatarColor(sel.channel)};width:36px;height:36px;font-size:12px">${esc(channelInitials(sel.channel))}</div>
-      <div class="inbox-chat-head-title">
-        <h3>${esc(data.channel)}</h3>
-        <div class="inbox-chat-stats">
-          <span class="inbox-mini-tag">${esc(data.category || sel.category)}</span>
-          <span>Total: <b>${Number(data.total_count || 0)}</b></span>
-          <span>Parsed: <b class="green">${Number(data.parsed_count || 0)}</b></span>
-          ${data.needs_review_count > 0 ? `<span>Review: <b class="amber">${data.needs_review_count}</b></span>` : ''}
-        </div>
-      </div>
-    </div>
-    <div class="inbox-chat-head-right">
-      <input id="inbox-msg-search" class="inbox-chat-search" type="search" placeholder="Search in chat..." value="${esc(inboxState.messageSearch)}">
-      <button type="button" id="inbox-chat-refresh" class="ch-btn">Refresh</button>
-    </div>
+  const chKey = `${sel.category || ''}||${sel.channel}`;
+  const statsHtml = `
+    <span class="inbox-mini-tag">${esc(data.category || sel.category)}</span>
+    <span>Total: <b>${Number(data.total_count || 0)}</b></span>
+    <span>Parsed: <b class="green">${Number(data.parsed_count || 0)}</b></span>
+    ${data.needs_review_count > 0 ? `<span>Review: <b class="amber">${data.needs_review_count}</b></span>` : ''}
   `;
 
-  $('#inbox-mobile-back')?.addEventListener('click', () => {
-    $('#inbox-shell')?.classList.remove('mobile-chat-open');
-  });
-  $('#inbox-chat-refresh')?.addEventListener('click', () => loadInboxMessages(false).catch(() => {}));
-  let searchTimer = null;
-  $('#inbox-msg-search')?.addEventListener('input', ev => {
-    inboxState.messageSearch = ev.target.value;
-    clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => loadInboxMessages(false).catch(() => {}), 260);
-  });
+  if (headHost.dataset.channelKey === chKey && $('#inbox-chat-stats')) {
+    $('#inbox-chat-stats').innerHTML = statsHtml;
+  } else {
+    headHost.dataset.channelKey = chKey;
+    headHost.innerHTML = `
+      <div class="inbox-chat-head-left">
+        <button type="button" id="inbox-mobile-back" class="ch-btn inbox-back-btn">&larr; Chats</button>
+        <div class="inbox-avatar" style="background:${channelAvatarColor(sel.channel)};width:36px;height:36px;font-size:12px">${esc(channelInitials(sel.channel))}</div>
+        <div class="inbox-chat-head-title">
+          <h3>${esc(data.channel)}</h3>
+          <div id="inbox-chat-stats" class="inbox-chat-stats">${statsHtml}</div>
+        </div>
+      </div>
+      <div class="inbox-chat-head-right">
+        <input id="inbox-msg-search" class="inbox-chat-search" type="search" placeholder="Search in chat..." value="${esc(inboxState.messageSearch)}">
+        <button type="button" id="inbox-chat-refresh" class="ch-btn">Refresh</button>
+      </div>
+    `;
 
+    $('#inbox-mobile-back')?.addEventListener('click', () => {
+      $('#inbox-shell')?.classList.remove('mobile-chat-open');
+    });
+    $('#inbox-chat-refresh')?.addEventListener('click', () => loadInboxMessages(false, true).catch(() => {}));
+    let searchTimer = null;
+    $('#inbox-msg-search')?.addEventListener('input', ev => {
+      inboxState.messageSearch = ev.target.value;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => loadInboxMessages(false, true).catch(() => {}), 260);
+    });
+  }
+
+  msgHost.dataset.renderedKey = renderedKey;
   if (!msgs.length) {
     msgHost.innerHTML = `<div class="inbox-empty-state"><p class="muted">${inboxState.messageSearch ? 'No messages match your search in this channel.' : 'No messages recorded for this channel yet.'}</p></div>`;
     return;
@@ -2902,8 +2965,8 @@ async function loadInboxMessages(scrollToBottom = false) {
   msgHost.innerHTML = html;
 
   $('#inbox-load-more')?.addEventListener('click', () => {
-    inboxState.limit = Math.min(1000, inboxState.limit + 300);
-    loadInboxMessages(false).catch(() => {});
+    inboxState.limit = Math.min(1000, inboxState.limit + 100);
+    loadInboxMessages(false, true).catch(() => {});
   });
 
   msgHost.querySelectorAll('[data-copy-raw]').forEach(btn => {
@@ -2931,18 +2994,69 @@ async function loadInboxMessages(scrollToBottom = false) {
   }
 }
 
-async function loadInboxView() {
-  await loadInboxChannels(true);
-  if (inboxState.selectedChannel) {
-    await loadInboxMessages(true);
+async function loadInboxMessages(scrollToBottom = false, forceFresh = false) {
+  const sel = inboxState.selectedChannel;
+  const headHost = $('#inbox-chat-header');
+  const msgHost = $('#inbox-messages');
+  if (!sel || !headHost || !msgHost) return;
+
+  const trimmedSearch = inboxState.messageSearch.trim();
+  const cacheKey = `${sel.category || ''}||${sel.channel}||${inboxState.limit}||${trimmedSearch}`;
+  const cached = !forceFresh ? inboxState.messagesCache.get(cacheKey) : null;
+
+  if (cached) {
+    renderInboxMessagesUi(cached, sel, scrollToBottom, cacheKey);
+  } else if (msgHost.dataset.renderedKey !== cacheKey) {
+    msgHost.innerHTML = '<div class="inbox-empty-state"><p class="muted">Loading messages…</p></div>';
   }
+
+  if (inboxState.messagesAbort) {
+    try { inboxState.messagesAbort.abort(); } catch (_) {}
+  }
+  const ctrl = new AbortController();
+  inboxState.messagesAbort = ctrl;
+
+  const q = new URLSearchParams({
+    channel: sel.channel,
+    category: sel.category || '',
+    limit: String(inboxState.limit)
+  });
+  if (trimmedSearch) q.set('search', trimmedSearch);
+
+  let data;
+  try {
+    data = await api('/api/v1/inbox/messages?' + q, { signal: ctrl.signal });
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    if (!cached) {
+      msgHost.innerHTML = `<div class="inbox-empty-state"><p class="red">Failed to load messages: ${esc(e.message || String(e))}</p></div>`;
+    }
+    return;
+  }
+  if (ctrl.signal.aborted) return;
+
+  // Guard against channel switch while request was in flight
+  const cur = inboxState.selectedChannel;
+  if (!cur || cur.channel !== sel.channel || (cur.category || '') !== (sel.category || '')) {
+    return;
+  }
+
+  if (inboxState.messagesCache.size >= 30) {
+    const oldestKey = inboxState.messagesCache.keys().next().value;
+    if (oldestKey !== undefined) inboxState.messagesCache.delete(oldestKey);
+  }
+  inboxState.messagesCache.set(cacheKey, data);
+
+  renderInboxMessagesUi(data, sel, scrollToBottom && !cached, cacheKey);
+}
+
+async function loadInboxView() {
+  await loadInboxChannels(true, false);
 }
 
 async function refreshInboxView() {
-  await loadInboxChannels(true);
-  if (inboxState.selectedChannel) {
-    await loadInboxMessages(false);
-  }
+  inboxState.messagesCache.clear();
+  await loadInboxChannels(true, true);
 }
 
 $('#inbox-channel-search')?.addEventListener('input', ev => {

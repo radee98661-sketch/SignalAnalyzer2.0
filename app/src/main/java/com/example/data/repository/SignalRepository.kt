@@ -668,6 +668,7 @@ class SignalRepository(
     private val analyticsCache = ConcurrentHashMap<String, CachedEntry<List<FilteredChannelAnalyticsRow>>>()
     private val signalsSetCache = ConcurrentHashMap<String, CachedEntry<List<EnrichedSignal>>>()
     private val sqlSummaryCache = ConcurrentHashMap<String, CachedEntry<Pair<Int, FilteredPnlSummary>>>()
+    private val inboxChannelsCache = ConcurrentHashMap<String, CachedEntry<List<InboxChannelItem>>>()
 
     fun invalidateCaches(bumpVersion: Boolean = false) {
         if (bumpVersion) eventBus.bumpMutationVersion()
@@ -678,6 +679,7 @@ class SignalRepository(
         analyticsCache.clear()
         signalsSetCache.clear()
         sqlSummaryCache.clear()
+        inboxChannelsCache.clear()
     }
 
     private suspend fun getCachedSettingsBundle(): CachedSettingsBundle {
@@ -750,7 +752,8 @@ class SignalRepository(
         edit: SignalEditPayload,
         templateName: String,
         scope: String,
-        offsetMode: String = "absolute"
+        offsetMode: String = "absolute",
+        reparseMatchingNow: Boolean = true
     ): SaveFormatTemplateResult? {
         val joined = db.coreDao().getSignalJoinedById(signalId) ?: return null
         val rawMessage = joined.message.orEmpty().trim()
@@ -784,7 +787,7 @@ class SignalRepository(
             sampleMessage = rawMessage,
             ruleSpec = draft.ruleSpec,
             explanation = draft.explanation,
-            reparseMatchingNow = true
+            reparseMatchingNow = reparseMatchingNow
         )
     }
 
@@ -2582,7 +2585,7 @@ class SignalRepository(
         )
     }
 
-    suspend fun getSignalEnriched(signalId: Long): EnrichedSignal? {
+    suspend fun getSignalEnriched(signalId: Long, leanListMode: Boolean = false): EnrichedSignal? {
         val row = db.coreDao().getSignalJoinedById(signalId) ?: return null
         val cfg = getCachedSettingsBundle()
         return enrichSignal(
@@ -2595,7 +2598,7 @@ class SignalRepository(
             entryExpiryHours = cfg.entryExpiryHours,
             monitorDays = cfg.monitorDays,
             teaserWindowMins = cfg.teaserWindowMins,
-            leanListMode = false
+            leanListMode = leanListMode
         )
     }
 
@@ -3867,6 +3870,24 @@ class SignalRepository(
     suspend fun getInboxChannels(category: String = ""): List<InboxChannelItem> {
         val core = db.coreDao()
         val todayDate = LocalDate.now().toString()
+        val ver = eventBus.mutationVersion
+        val cacheKey = "${category.trim().lowercase(Locale.US)}|$todayDate"
+        inboxChannelsCache[cacheKey]?.let { cached ->
+            if (cached.version == ver) return cached.value
+        }
+
+        // Fast filter from cached full list if available
+        if (category.isNotBlank()) {
+            inboxChannelsCache["|$todayDate"]?.let { allCached ->
+                if (allCached.version == ver) {
+                    val canon = canonicalCategory(category)
+                    val filtered = allCached.value.filter { it.category.equals(canon, ignoreCase = true) }
+                    inboxChannelsCache[cacheKey] = CachedEntry(ver, System.currentTimeMillis(), filtered)
+                    return filtered
+                }
+            }
+        }
+
         val where = mutableListOf<String>()
         val args = mutableListOf<Any>(todayDate)
 
@@ -3884,10 +3905,10 @@ class SignalRepository(
                     "FROM (" +
                     "SELECT COALESCE(NULLIF(TRIM(r.channel),''), 'Unknown') AS channel, " +
                     "COALESCE(NULLIF(TRIM(r.category),''), 'Uncategorized') AS category, " +
-                    "COUNT(DISTINCT r.id) AS total_messages, " +
-                    "COUNT(DISTINCT CASE WHEN substr(COALESCE(r.notification_time, r.received_at), 1, 10) = ? THEN r.id END) AS today_messages, " +
-                    "COUNT(DISTINCT CASE WHEN s.parsing_status IN ('parsed','manually_corrected') THEN r.id END) AS parsed_count, " +
-                    "COUNT(DISTINCT CASE WHEN s.parsing_status = 'needs_review' OR s.manual_review_status = 'required' THEN r.id END) AS needs_review_count, " +
+                    "COUNT(*) AS total_messages, " +
+                    "COALESCE(SUM(CASE WHEN substr(COALESCE(r.notification_time, r.received_at), 1, 10) = ? THEN 1 ELSE 0 END), 0) AS today_messages, " +
+                    "COALESCE(SUM(CASE WHEN s.parsing_status IN ('parsed','manually_corrected') THEN 1 ELSE 0 END), 0) AS parsed_count, " +
+                    "COALESCE(SUM(CASE WHEN s.parsing_status = 'needs_review' OR s.manual_review_status = 'required' THEN 1 ELSE 0 END), 0) AS needs_review_count, " +
                     "MAX(COALESCE(r.notification_time, r.received_at)) AS last_time, " +
                     "MAX(r.id) AS last_raw_id " +
                     "FROM raw_notifications r LEFT JOIN signals s ON s.raw_notification_id = r.id"
@@ -3931,7 +3952,10 @@ class SignalRepository(
                 )
             }
         }
-        return merged.values.sortedWith(compareByDescending<InboxChannelItem> { it.lastTime }.thenByDescending { it.lastRawId })
+        val sorted = merged.values.sortedWith(compareByDescending<InboxChannelItem> { it.lastTime }.thenByDescending { it.lastRawId })
+        if (inboxChannelsCache.size >= 16) inboxChannelsCache.clear()
+        inboxChannelsCache[cacheKey] = CachedEntry(ver, System.currentTimeMillis(), sorted)
+        return sorted
     }
 
     suspend fun getInboxMessages(
@@ -3941,7 +3965,7 @@ class SignalRepository(
         limit: Int = 200
     ): InboxChannelHistory {
         val core = db.coreDao()
-        val clampedLimit = limit.coerceIn(20, 1000)
+        val clampedLimit = limit.coerceIn(1, 1000)
         val cleanChannel = channel.trim().ifEmpty { "Unknown" }
         val baseWhere = mutableListOf<String>("COALESCE(NULLIF(TRIM(r.channel),''), 'Unknown') = ?")
         val baseArgs = mutableListOf<Any>(cleanChannel)
@@ -3954,23 +3978,18 @@ class SignalRepository(
         }
 
         val whereClause = baseWhere.joinToString(" AND ")
-        val totalCount = core.queryInt(
-            SimpleSQLiteQuery("SELECT COUNT(*) FROM raw_notifications r WHERE $whereClause", baseArgs.toTypedArray())
-        )
-        val parsedCount = core.queryInt(
+        val countsRow = core.queryInboxMessageCounts(
             SimpleSQLiteQuery(
-                "SELECT COUNT(DISTINCT r.id) FROM raw_notifications r JOIN signals s ON s.raw_notification_id = r.id " +
-                    "WHERE $whereClause AND s.parsing_status IN ('parsed','manually_corrected')",
+                "SELECT COUNT(*) AS total_count, " +
+                    "COALESCE(SUM(CASE WHEN s.parsing_status IN ('parsed','manually_corrected') THEN 1 ELSE 0 END), 0) AS parsed_count, " +
+                    "COALESCE(SUM(CASE WHEN s.parsing_status = 'needs_review' OR s.manual_review_status = 'required' THEN 1 ELSE 0 END), 0) AS needs_review_count " +
+                    "FROM raw_notifications r LEFT JOIN signals s ON s.raw_notification_id = r.id WHERE $whereClause",
                 baseArgs.toTypedArray()
             )
         )
-        val needsReviewCount = core.queryInt(
-            SimpleSQLiteQuery(
-                "SELECT COUNT(DISTINCT r.id) FROM raw_notifications r JOIN signals s ON s.raw_notification_id = r.id " +
-                    "WHERE $whereClause AND (s.parsing_status = 'needs_review' OR s.manual_review_status = 'required')",
-                baseArgs.toTypedArray()
-            )
-        )
+        val totalCount = countsRow?.totalCount ?: 0
+        val parsedCount = countsRow?.parsedCount ?: 0
+        val needsReviewCount = countsRow?.needsReviewCount ?: 0
 
         val msgWhere = baseWhere.toMutableList()
         val msgArgs = baseArgs.toMutableList()

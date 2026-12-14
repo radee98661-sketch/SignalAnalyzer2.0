@@ -57,6 +57,10 @@ import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
 import io.ktor.websocket.close
 import io.ktor.websocket.readText
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -84,6 +88,7 @@ class LanDashboardServer(
     private val backgroundHealthTracker: BackgroundHealthTracker? = null
 ) {
     private var engine: EmbeddedServer<*, *>? = null
+    private var bgScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var currentHost: String = "127.0.0.1"
     private var currentPort: Int = 8765
     private val wsClients = AtomicInteger(0)
@@ -104,6 +109,7 @@ class LanDashboardServer(
     @Synchronized
     fun start(bindHost: String, port: Int) {
         if (engine != null) stop()
+        bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         currentHost = bindHost
         currentPort = port
         val server = embeddedServer(CIO, port = port, host = bindHost) {
@@ -184,6 +190,7 @@ class LanDashboardServer(
         } catch (_: Exception) {
         } finally {
             engine = null
+            runCatching { bgScope.cancel() }
         }
     }
 
@@ -685,17 +692,26 @@ class LanDashboardServer(
             val resp = JSONObject().put("status", "updated")
             val learnObj = body.optJSONObject("learn_format")
             if (learnObj != null && learnObj.optBoolean("enabled", false)) {
+                val asyncReparse = learnObj.optBoolean("async_reparse", false)
                 val learned = repository.learnFormatFromQuickFix(
                     signalId = id,
                     edit = edit,
                     templateName = learnObj.optString("name", ""),
                     scope = learnObj.optString("scope", "channel"),
-                    offsetMode = learnObj.optString("offset_mode", "absolute")
+                    offsetMode = learnObj.optString("offset_mode", "absolute"),
+                    reparseMatchingNow = !asyncReparse
                 )
                 if (learned != null) {
                     resp.put("learned_template", formatTemplateToJson(learned.template))
                     resp.put("reparsed_count", learned.reparsedCount)
                     resp.put("fixed_count", learned.fixedCount)
+                    if (asyncReparse) {
+                        resp.put("reparse_queued", true)
+                        val tplId = learned.template.id
+                        bgScope.launch {
+                            runCatching { repository.reparseScopeForTemplate(tplId) }
+                        }
+                    }
                 }
             }
             call.respondJson(resp)
@@ -725,6 +741,20 @@ class LanDashboardServer(
             if (!call.requireAuth()) return@post
             val id = call.parameters["id"]?.toLongOrNull()
                 ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid signal id.")
+            val asyncMode = call.request.queryParameters["async"]?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
+            if (asyncMode) {
+                bgScope.launch {
+                    runCatching { repository.verificationService.processSignal(id, "manual") }
+                }
+                return@post call.respondJson(
+                    JSONObject().apply {
+                        put("signal_id", id)
+                        put("status", "queued")
+                        put("async", true)
+                        put("detail", "Verification started in background")
+                    }
+                )
+            }
             val res = repository.verificationService.processSignal(id, "manual")
             if (res.status == "missing") return@post call.respondJsonError(HttpStatusCode.NotFound, "Signal not found.")
             call.respondJson(
@@ -744,9 +774,12 @@ class LanDashboardServer(
             if (!call.requireAuth()) return@get
             val id = call.parameters["id"]?.toLongOrNull()
                 ?: return@get call.respondJsonError(HttpStatusCode.BadRequest, "Invalid signal id.")
-            val enriched = repository.getSignalEnriched(id)
+            val lean = call.request.queryParameters["lean"]?.let { it != "0" && !it.equals("false", ignoreCase = true) } ?: true
+            val enriched = repository.getSignalEnriched(id, leanListMode = lean)
                 ?: return@get call.respondJsonError(HttpStatusCode.NotFound, "Signal not found.")
-            val runsArr = JSONArray(repository.db.coreDao().getParsingRuns(id).map { r ->
+            val runs = repository.db.coreDao().getParsingRuns(id)
+            val runsSlice = if (lean && runs.size > 15) runs.take(15) else runs
+            val runsArr = JSONArray(runsSlice.map { r ->
                 JSONObject().apply {
                     put("id", r.id)
                     put("signal_id", r.signalId)
@@ -755,12 +788,12 @@ class LanDashboardServer(
                     put("status", r.status)
                     put("confidence", r.confidence)
                     put("explanation", r.explanation ?: "")
-                    put("snapshot_json", r.snapshotJson)
+                    if (!lean) put("snapshot_json", r.snapshotJson)
                 }
             })
             call.respondJson(
                 JSONObject().apply {
-                    put("signal", enrichedSignalToJson(enriched))
+                    put("signal", enrichedSignalToJson(enriched, lean = lean))
                     put("history", runsArr)
                     put("parsing_runs", runsArr)
                 }

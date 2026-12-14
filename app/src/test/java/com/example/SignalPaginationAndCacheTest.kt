@@ -363,4 +363,82 @@ class SignalPaginationAndCacheTest {
         assertEquals(kotlinSummary.pnlUsd, sqlSummary.pnlUsd, 0.01)
         assertEquals(kotlinSummary.pnlInr, sqlSummary.pnlInr, 0.01)
     }
+
+    @Test
+    fun `inbox channels messages lean parse detail and async verify respond cleanly`(): Unit = runBlocking {
+        val ids = seedSignals(30) // 15 Forex, 15 Crypto
+        val baseUrl = "http://127.0.0.1:$port"
+
+        val pairBody = JSONObject().put("token", authManager.currentBearerToken()).toString().toRequestBody(jsonMedia)
+        val pairResp = client.newCall(Request.Builder().url("$baseUrl/api/v1/auth/pair").post(pairBody).build()).execute()
+        assertEquals(200, pairResp.code)
+        val sessionToken = JSONObject(pairResp.body!!.string()).getString("session_token")
+        pairResp.close()
+
+        // 1. Inbox channels (full list + category counts)
+        val chResp = client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/v1/inbox/channels")
+                .header("Authorization", "Bearer $sessionToken")
+                .get()
+                .build()
+        ).execute()
+        assertEquals(200, chResp.code)
+        val chJson = JSONObject(chResp.body!!.string())
+        chResp.close()
+        assertEquals(2, chJson.getJSONArray("channels").length())
+        val catArr = chJson.getJSONArray("categories")
+        assertTrue(catArr.length() >= 2)
+        val catCounts = (0 until catArr.length()).associate { i ->
+            val o = catArr.getJSONObject(i)
+            o.getString("name") to o.getInt("value")
+        }
+        assertEquals(15, catCounts["Forex"])
+        assertEquals(15, catCounts["Crypto"])
+
+        // 2. Inbox messages for Forex VIP (single-pass count query)
+        val msgResp = client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/v1/inbox/messages?channel=Forex+VIP&category=Forex&limit=10")
+                .header("Authorization", "Bearer $sessionToken")
+                .get()
+                .build()
+        ).execute()
+        assertEquals(200, msgResp.code)
+        val msgJson = JSONObject(msgResp.body!!.string())
+        msgResp.close()
+        assertEquals(15, msgJson.getInt("total_count"))
+        assertEquals(10, msgJson.getJSONArray("messages").length())
+        assertTrue(msgJson.getBoolean("has_more"))
+        assertTrue(msgJson.getInt("parsed_count") > 0)
+
+        // 3. Lean parse-detail for Quick Review
+        val targetId = ids.first()
+        val detailResp = client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/v1/signals/$targetId/parse-detail?lean=1")
+                .header("Authorization", "Bearer $sessionToken")
+                .get()
+                .build()
+        ).execute()
+        assertEquals(200, detailResp.code)
+        val detailJson = JSONObject(detailResp.body!!.string())
+        detailResp.close()
+        assertEquals(targetId, detailJson.getJSONObject("signal").getLong("id"))
+        assertTrue(detailJson.getJSONObject("signal").optBoolean("is_lean", false))
+
+        // 4. Async verify responds immediately with queued status
+        val verifyResp = client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/v1/signals/$targetId/verify?async=1")
+                .header("Authorization", "Bearer $sessionToken")
+                .post("{}".toRequestBody(jsonMedia))
+                .build()
+        ).execute()
+        assertEquals(200, verifyResp.code)
+        val verifyJson = JSONObject(verifyResp.body!!.string())
+        verifyResp.close()
+        assertEquals("queued", verifyJson.getString("status"))
+        assertTrue(verifyJson.getBoolean("async"))
+    }
 }

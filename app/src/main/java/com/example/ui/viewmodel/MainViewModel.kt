@@ -755,39 +755,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         learnFormat: QuickFixLearnRequest? = null
     ) = viewModelScope.launch(Dispatchers.IO) {
         _isBusy.value = true
+        var learnedTemplateId: Long? = null
+        var learnedTemplateName: String? = null
         try {
             repo.updateSignal(id, edit)
-            var learnSummary = ""
             if (learnFormat != null) {
                 val learned = repo.learnFormatFromQuickFix(
                     signalId = id,
                     edit = edit,
                     templateName = learnFormat.templateName,
                     scope = learnFormat.scope,
-                    offsetMode = learnFormat.offsetMode
+                    offsetMode = learnFormat.offsetMode,
+                    reparseMatchingNow = false
                 )
                 if (learned != null) {
-                    learnSummary = " • Learned '${learned.template.name}' & fixed ${learned.fixedCount} matching signal(s)"
-                    refreshFormatTemplates()
+                    learnedTemplateId = learned.template.id
+                    learnedTemplateName = learned.template.name
                 }
             }
-            if (verifyImmediately) {
-                val res = repo.verificationService.processSignal(id, "manual")
-                val chart = repo.getSignalChart(id)
-                if (chart != null) {
-                    _charts.value = _charts.value + (id to chart)
-                }
-                _statusMessage.value = "Saved & verified #$id → ${res.status}$learnSummary"
+            val learnPart = learnedTemplateName?.let { " • Learned '$it'" } ?: ""
+            _statusMessage.value = if (verifyImmediately) {
+                "Saved #$id$learnPart — verifying in background..."
             } else {
-                _statusMessage.value = "Saved manual correction for signal #$id.$learnSummary"
+                "Saved manual correction for signal #$id.$learnPart"
             }
             refreshSignals()
             refreshOverview()
-            refreshNotifications()
         } catch (e: Exception) {
-            _statusMessage.value = "Save/verify error for #$id: ${e.message}"
+            _statusMessage.value = "Save error for #$id: ${e.message}"
+            return@launch
         } finally {
             _isBusy.value = false
+        }
+
+        // Run heavy batch re-parse & live broker verification asynchronously so UI never blocks
+        if (learnedTemplateId != null || verifyImmediately) {
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    var extra = ""
+                    if (learnedTemplateId != null) {
+                        val (_, fixed) = repo.reparseScopeForTemplate(learnedTemplateId)
+                        refreshFormatTemplates()
+                        if (fixed > 0) {
+                            extra += " • Auto-fixed $fixed matching signal(s)"
+                        }
+                    }
+                    if (verifyImmediately) {
+                        val res = repo.verificationService.processSignal(id, "manual")
+                        val chart = repo.getSignalChart(id)
+                        if (chart != null) {
+                            _charts.value = _charts.value + (id to chart)
+                        }
+                        _statusMessage.value = "Verified #$id → ${res.status}$extra"
+                    } else if (extra.isNotEmpty()) {
+                        _statusMessage.value = "Learned '$learnedTemplateName'$extra"
+                    }
+                    refreshSignals()
+                    refreshOverview()
+                    refreshNotifications()
+                } catch (e: Exception) {
+                    _statusMessage.value = "Background verify error for #$id: ${e.message}"
+                }
+            }
         }
     }
 

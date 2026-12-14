@@ -42,6 +42,12 @@ data class InboxChannelSummaryRow(
     @ColumnInfo(name = "last_raw_id") val lastRawId: Long
 )
 
+data class InboxMessageCountsRow(
+    @ColumnInfo(name = "total_count") val totalCount: Int,
+    @ColumnInfo(name = "parsed_count") val parsedCount: Int,
+    @ColumnInfo(name = "needs_review_count") val needsReviewCount: Int
+)
+
 data class SignalJoinedRow(
     val id: Long,
     @ColumnInfo(name = "raw_notification_id") val rawNotificationId: Long,
@@ -644,6 +650,9 @@ interface CoreDao {
 
     @RawQuery
     suspend fun querySignalsSummaryAggregate(query: SupportSQLiteQuery): SqlSignalsSummaryRow?
+
+    @RawQuery
+    suspend fun queryInboxMessageCounts(query: SupportSQLiteQuery): InboxMessageCountsRow?
 
     @Query(
         "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, COALESCE(NULLIF(TRIM(s.signal_category), ''), r.category) AS category, r.title, r.message, " +

@@ -669,6 +669,7 @@ class SignalRepository(
     private val signalsSetCache = ConcurrentHashMap<String, CachedEntry<List<EnrichedSignal>>>()
     private val sqlSummaryCache = ConcurrentHashMap<String, CachedEntry<Pair<Int, FilteredPnlSummary>>>()
     private val inboxChannelsCache = ConcurrentHashMap<String, CachedEntry<List<InboxChannelItem>>>()
+    private val inboxMessagesCache = ConcurrentHashMap<String, CachedEntry<InboxChannelHistory>>()
 
     fun invalidateCaches(bumpVersion: Boolean = false) {
         if (bumpVersion) eventBus.bumpMutationVersion()
@@ -680,6 +681,7 @@ class SignalRepository(
         signalsSetCache.clear()
         sqlSummaryCache.clear()
         inboxChannelsCache.clear()
+        inboxMessagesCache.clear()
     }
 
     private suspend fun getCachedSettingsBundle(): CachedSettingsBundle {
@@ -3870,7 +3872,7 @@ class SignalRepository(
     suspend fun getInboxChannels(category: String = ""): List<InboxChannelItem> {
         val core = db.coreDao()
         val todayDate = LocalDate.now().toString()
-        val ver = eventBus.mutationVersion
+        val ver = eventBus.inboxVersion
         val cacheKey = "${category.trim().lowercase(Locale.US)}|$todayDate"
         inboxChannelsCache[cacheKey]?.let { cached ->
             if (cached.version == ver) return cached.value
@@ -3967,56 +3969,112 @@ class SignalRepository(
         val core = db.coreDao()
         val clampedLimit = limit.coerceIn(1, 1000)
         val cleanChannel = channel.trim().ifEmpty { "Unknown" }
-        val baseWhere = mutableListOf<String>("COALESCE(NULLIF(TRIM(r.channel),''), 'Unknown') = ?")
-        val baseArgs = mutableListOf<Any>(cleanChannel)
-
         val canonCat = if (category.isNotBlank()) canonicalCategory(category) else ""
-        if (canonCat.isNotBlank()) {
-            val aliases = categoryAliasesFor(canonCat)
-            baseWhere += "LOWER(COALESCE(r.category,'')) IN (${aliases.joinToString(",") { "?" }})"
-            baseArgs.addAll(aliases)
-        }
-
-        val whereClause = baseWhere.joinToString(" AND ")
-        val countsRow = core.queryInboxMessageCounts(
-            SimpleSQLiteQuery(
-                "SELECT COUNT(*) AS total_count, " +
-                    "COALESCE(SUM(CASE WHEN s.parsing_status IN ('parsed','manually_corrected') THEN 1 ELSE 0 END), 0) AS parsed_count, " +
-                    "COALESCE(SUM(CASE WHEN s.parsing_status = 'needs_review' OR s.manual_review_status = 'required' THEN 1 ELSE 0 END), 0) AS needs_review_count " +
-                    "FROM raw_notifications r LEFT JOIN signals s ON s.raw_notification_id = r.id WHERE $whereClause",
-                baseArgs.toTypedArray()
-            )
-        )
-        val totalCount = countsRow?.totalCount ?: 0
-        val parsedCount = countsRow?.parsedCount ?: 0
-        val needsReviewCount = countsRow?.needsReviewCount ?: 0
-
-        val msgWhere = baseWhere.toMutableList()
-        val msgArgs = baseArgs.toMutableList()
         val q = search.trim()
-        if (q.isNotEmpty()) {
-            msgWhere += "(LOWER(COALESCE(r.message,'')) LIKE ? OR LOWER(COALESCE(s.symbol,'')) LIKE ?)"
-            val pat = "%${q.lowercase(Locale.US)}%"
-            msgArgs += pat
-            msgArgs += pat
+        val ver = eventBus.inboxVersion
+
+        val msgCacheKey = "$cleanChannel|$canonCat|${q.lowercase(Locale.US)}|$clampedLimit"
+        inboxMessagesCache[msgCacheKey]?.let { cached ->
+            if (cached.version == ver) return cached.value
         }
 
-        val msgSql = buildString {
-            append(
-                "SELECT r.*, s.id AS signal_id, s.symbol, s.direction, s.entry_price, s.additional_entries, " +
-                    "s.stop_loss, s.targets, s.option_type, s.strike_price, s.expiry_date, s.entry_mode, " +
-                    "s.parsing_status, s.manual_review_status, s.parsing_confidence, s.parsing_explanation, s.verification_status " +
-                    "FROM raw_notifications r LEFT JOIN signals s ON s.raw_notification_id = r.id " +
-                    "WHERE ${msgWhere.joinToString(" AND ")} " +
-                    "ORDER BY COALESCE(r.notification_time, r.received_at) DESC, r.id DESC LIMIT ?"
-            )
+        // Fast indexed path: direct `r.channel = ?` uses `idx_raw_channel` B-Tree lookup (<1ms)
+        // instead of scanning all raw_notifications rows via COALESCE(NULLIF(TRIM(...))).
+        val useDirectIndex = cleanChannel != "Unknown"
+
+        suspend fun queryRows(directIndex: Boolean): List<NotificationJoinedRow> {
+            val where = mutableListOf<String>()
+            val args = mutableListOf<Any>()
+            if (directIndex) {
+                where += "r.channel = ?"
+                args += cleanChannel
+            } else {
+                where += "COALESCE(NULLIF(TRIM(r.channel),''), 'Unknown') = ?"
+                args += cleanChannel
+            }
+            if (canonCat.isNotBlank()) {
+                val aliases = categoryAliasesFor(canonCat)
+                where += "LOWER(COALESCE(r.category,'')) IN (${aliases.joinToString(",") { "?" }})"
+                args.addAll(aliases)
+            }
+            if (q.isNotEmpty()) {
+                where += "(LOWER(COALESCE(r.message,'')) LIKE ? OR LOWER(COALESCE(s.symbol,'')) LIKE ?)"
+                val pat = "%${q.lowercase(Locale.US)}%"
+                args += pat
+                args += pat
+            }
+            val msgSql = "SELECT r.*, s.id AS signal_id, s.symbol, s.direction, s.entry_price, s.additional_entries, " +
+                "s.stop_loss, s.targets, s.option_type, s.strike_price, s.expiry_date, s.entry_mode, " +
+                "s.parsing_status, s.manual_review_status, s.parsing_confidence, s.parsing_explanation, s.verification_status " +
+                "FROM raw_notifications r LEFT JOIN signals s ON s.raw_notification_id = r.id " +
+                "WHERE ${where.joinToString(" AND ")} " +
+                "ORDER BY COALESCE(r.notification_time, r.received_at) DESC, r.id DESC LIMIT ?"
+            args += (clampedLimit + 1)
+            return core.queryNotificationsJoined(SimpleSQLiteQuery(msgSql, args.toTypedArray()))
         }
-        msgArgs += (clampedLimit + 1)
-        val fetchedDesc = core.queryNotificationsJoined(SimpleSQLiteQuery(msgSql, msgArgs.toTypedArray()))
+
+        var usedDirect = useDirectIndex
+        var fetchedDesc = queryRows(useDirectIndex)
+        if (useDirectIndex && fetchedDesc.isEmpty() && q.isEmpty()) {
+            // Fallback only if legacy rows have leading/trailing whitespace in r.channel
+            usedDirect = false
+            fetchedDesc = queryRows(false)
+        }
+
         val hasMore = fetchedDesc.size > clampedLimit
         val trimmedChrono = fetchedDesc.take(clampedLimit).reversed()
 
-        return InboxChannelHistory(
+        // Reuse exact channel counts from inboxChannelsCache when available so we avoid a second SQL scan
+        val todayDate = LocalDate.now().toString()
+        val cachedChannelSummary = inboxChannelsCache["|$todayDate"]
+            ?.takeIf { it.version == ver }
+            ?.value
+            ?.firstOrNull { ch ->
+                ch.channel == cleanChannel && (canonCat.isBlank() || ch.category.equals(canonCat, ignoreCase = true))
+            }
+
+        val totalCount: Int
+        val parsedCount: Int
+        val needsReviewCount: Int
+        if (cachedChannelSummary != null) {
+            totalCount = cachedChannelSummary.totalMessages
+            parsedCount = cachedChannelSummary.parsedCount
+            needsReviewCount = cachedChannelSummary.needsReviewCount
+        } else if (!hasMore && q.isEmpty()) {
+            // All messages for this channel are already in trimmedChrono — count in memory in 0ms
+            totalCount = trimmedChrono.size
+            parsedCount = trimmedChrono.count { it.parsingStatus == "parsed" || it.parsingStatus == "manually_corrected" }
+            needsReviewCount = trimmedChrono.count { it.parsingStatus == "needs_review" || it.manualReviewStatus == "required" }
+        } else {
+            val baseWhere = mutableListOf<String>()
+            val baseArgs = mutableListOf<Any>()
+            if (usedDirect) {
+                baseWhere += "r.channel = ?"
+                baseArgs += cleanChannel
+            } else {
+                baseWhere += "COALESCE(NULLIF(TRIM(r.channel),''), 'Unknown') = ?"
+                baseArgs += cleanChannel
+            }
+            if (canonCat.isNotBlank()) {
+                val aliases = categoryAliasesFor(canonCat)
+                baseWhere += "LOWER(COALESCE(r.category,'')) IN (${aliases.joinToString(",") { "?" }})"
+                baseArgs.addAll(aliases)
+            }
+            val countsRow = core.queryInboxMessageCounts(
+                SimpleSQLiteQuery(
+                    "SELECT COUNT(*) AS total_count, " +
+                        "COALESCE(SUM(CASE WHEN s.parsing_status IN ('parsed','manually_corrected') THEN 1 ELSE 0 END), 0) AS parsed_count, " +
+                        "COALESCE(SUM(CASE WHEN s.parsing_status = 'needs_review' OR s.manual_review_status = 'required' THEN 1 ELSE 0 END), 0) AS needs_review_count " +
+                        "FROM raw_notifications r LEFT JOIN signals s ON s.raw_notification_id = r.id WHERE ${baseWhere.joinToString(" AND ")}",
+                    baseArgs.toTypedArray()
+                )
+            )
+            totalCount = countsRow?.totalCount ?: trimmedChrono.size
+            parsedCount = countsRow?.parsedCount ?: 0
+            needsReviewCount = countsRow?.needsReviewCount ?: 0
+        }
+
+        val result = InboxChannelHistory(
             channel = cleanChannel,
             category = canonCat.ifBlank { trimmedChrono.lastOrNull()?.category?.let { canonicalCategory(it) }.orEmpty() },
             totalCount = totalCount,
@@ -4025,6 +4083,9 @@ class SignalRepository(
             hasMore = hasMore,
             messages = trimmedChrono
         )
+        if (inboxMessagesCache.size >= 40) inboxMessagesCache.clear()
+        inboxMessagesCache[msgCacheKey] = CachedEntry(ver, System.currentTimeMillis(), result)
+        return result
     }
 
     suspend fun saveIntegration(

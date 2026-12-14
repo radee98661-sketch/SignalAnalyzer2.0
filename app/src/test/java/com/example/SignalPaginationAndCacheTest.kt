@@ -440,5 +440,14 @@ class SignalPaginationAndCacheTest {
         verifyResp.close()
         assertEquals("queued", verifyJson.getString("status"))
         assertTrue(verifyJson.getBoolean("async"))
+
+        // 5. Background API health & schedule events must not bust Inbox caches
+        val inboxVerBefore = eventBus.inboxVersion
+        eventBus.emit(AppEvent("api.health.changed", null, "rate_limited", "403", TimeUtils.utcNowIso()))
+        eventBus.emit(AppEvent("schedule.changed", null, "scheduled", null, TimeUtils.utcNowIso()))
+        eventBus.emit(AppEvent("market.cache.changed", null, "cached", "XAUUSD", TimeUtils.utcNowIso()))
+        assertEquals(inboxVerBefore, eventBus.inboxVersion)
+        eventBus.emit(AppEvent("signal.changed", targetId, "updated", null, TimeUtils.utcNowIso()))
+        assertTrue(eventBus.inboxVersion > inboxVerBefore)
     }
 }

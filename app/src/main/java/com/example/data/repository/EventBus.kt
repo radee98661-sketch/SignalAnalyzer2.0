@@ -22,11 +22,21 @@ class EventBus {
     val mutationVersion: Long
         get() = _mutationVersion.get()
 
-    fun bumpMutationVersion(): Long = _mutationVersion.incrementAndGet()
+    private val _inboxVersion = AtomicLong(0L)
+    val inboxVersion: Long
+        get() = _inboxVersion.get()
+
+    fun bumpMutationVersion(): Long {
+        _inboxVersion.incrementAndGet()
+        return _mutationVersion.incrementAndGet()
+    }
 
     fun emit(event: AppEvent) {
-        if (event.type != "batch.progress") {
+        if (event.type != "batch.progress" && event.type != "api.health.changed") {
             _mutationVersion.incrementAndGet()
+        }
+        if (event.type == "signal.changed" || event.type == "sync.completed") {
+            _inboxVersion.incrementAndGet()
         }
         _events.tryEmit(event)
     }

@@ -127,7 +127,6 @@ function connectWebSocket() {
           pendingWsBatch.signalIds.clear();
           pendingWsBatch.cacheKeys.clear();
           signalsPageCache.clear();
-          inboxState.messagesCache.clear();
           loadApiHealth().catch(() => {});
           if (!$('#review-drawer-backdrop')?.classList.contains('open')) {
             refreshActiveView(batch);
@@ -147,7 +146,19 @@ function connectWebSocket() {
 function refreshActiveView(wsBatch = null) {
   if (!authSessionToken) return;
   if (currentView === 'overview') overview().catch(() => {});
-  else if (currentView === 'inbox') refreshInboxView().catch(() => {});
+  else if (currentView === 'inbox') {
+    if (wsBatch) {
+      const hasInboxChange = wsBatch.types.has('signal.changed') || wsBatch.types.has('sync.completed');
+      const now = Date.now();
+      if (!hasInboxChange || inboxState.inFlightUserSwitch || (now - inboxState.lastWsRefreshAt) < 5000) {
+        return;
+      }
+      inboxState.lastWsRefreshAt = now;
+      refreshInboxView({ quiet: true }).catch(() => {});
+    } else {
+      refreshInboxView({ quiet: false }).catch(() => {});
+    }
+  }
   else if (currentView === 'signals') loadSignals({ fromWs: Boolean(wsBatch), wsBatch }).catch(() => {});
   else if (currentView === 'notifications') notificationLog().catch(() => {});
   else if (currentView === 'market') { loadApiHealth().catch(() => {}); coverage().catch(() => {}); }
@@ -2655,6 +2666,8 @@ const inboxState = {
   messagesCache: new Map(),
   channelsAbort: null,
   messagesAbort: null,
+  inFlightUserSwitch: false,
+  lastWsRefreshAt: 0,
 };
 
 const INBOX_AVATAR_COLORS = ['#2563eb', '#0d9488', '#7c3aed', '#db2777', '#d97706', '#059669', '#4f46e5', '#0284c7'];
@@ -2735,7 +2748,19 @@ function applyInboxCategoryFilter(preserveSelection = true, autoLoadMessages = t
   if (autoLoadMessages && (selectionChanged || !inboxState.lastHistory ||
       inboxState.lastHistory.channel !== inboxState.selectedChannel.channel ||
       inboxState.lastHistory.category !== inboxState.selectedChannel.category)) {
-    loadInboxMessages(true, false).catch(() => {});
+    const chObj = inboxState.channels.find(c =>
+      c.channel === inboxState.selectedChannel.channel && c.category === inboxState.selectedChannel.category
+    );
+    if (chObj) {
+      renderInboxChatHeader(inboxState.selectedChannel, {
+        channel: chObj.channel,
+        category: chObj.category,
+        total_count: chObj.total_messages,
+        parsed_count: chObj.parsed_count,
+        needs_review_count: chObj.needs_review_count,
+      });
+    }
+    loadInboxMessages(true, false, { userInitiated: true }).catch(() => {});
     return true;
   }
   return false;
@@ -2812,23 +2837,75 @@ function renderInboxChannelList() {
       inboxState.limit = 50;
       inboxState.messageSearch = '';
       renderInboxChannelList();
+      renderInboxChatHeader(inboxState.selectedChannel, {
+        channel: ch.channel,
+        category: ch.category,
+        total_count: ch.total_messages,
+        parsed_count: ch.parsed_count,
+        needs_review_count: ch.needs_review_count,
+      });
       $('#inbox-shell')?.classList.add('mobile-chat-open');
-      loadInboxMessages(true, false).catch(() => {});
+      loadInboxMessages(true, false, { userInitiated: true }).catch(() => {});
     };
   });
 }
 
-async function loadInboxChannels(preserveSelection = true, forceNetwork = false) {
+function renderInboxChatHeader(sel, data) {
+  const headHost = $('#inbox-chat-header');
+  if (!headHost || !sel) return;
+  const chKey = `${sel.category || ''}||${sel.channel}`;
+  const statsHtml = `
+    <span class="inbox-mini-tag">${esc((data && data.category) || sel.category)}</span>
+    <span>Total: <b>${Number((data && data.total_count) || 0)}</b></span>
+    <span>Parsed: <b class="green">${Number((data && data.parsed_count) || 0)}</b></span>
+    ${(data && data.needs_review_count > 0) ? `<span>Review: <b class="amber">${data.needs_review_count}</b></span>` : ''}
+  `;
+
+  if (headHost.dataset.channelKey === chKey && $('#inbox-chat-stats')) {
+    $('#inbox-chat-stats').innerHTML = statsHtml;
+    return;
+  }
+
+  headHost.dataset.channelKey = chKey;
+  headHost.innerHTML = `
+    <div class="inbox-chat-head-left">
+      <button type="button" id="inbox-mobile-back" class="ch-btn inbox-back-btn">&larr; Chats</button>
+      <div class="inbox-avatar" style="background:${channelAvatarColor(sel.channel)};width:36px;height:36px;font-size:12px">${esc(channelInitials(sel.channel))}</div>
+      <div class="inbox-chat-head-title">
+        <h3>${esc((data && data.channel) || sel.channel)}</h3>
+        <div id="inbox-chat-stats" class="inbox-chat-stats">${statsHtml}</div>
+      </div>
+    </div>
+    <div class="inbox-chat-head-right">
+      <input id="inbox-msg-search" class="inbox-chat-search" type="search" placeholder="Search in chat..." value="${esc(inboxState.messageSearch)}">
+      <button type="button" id="inbox-chat-refresh" class="ch-btn">Refresh</button>
+    </div>
+  `;
+
+  $('#inbox-mobile-back')?.addEventListener('click', () => {
+    $('#inbox-shell')?.classList.remove('mobile-chat-open');
+  });
+  $('#inbox-chat-refresh')?.addEventListener('click', () => loadInboxMessages(false, true, { userInitiated: true }).catch(() => {}));
+  let searchTimer = null;
+  $('#inbox-msg-search')?.addEventListener('input', ev => {
+    inboxState.messageSearch = ev.target.value;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => loadInboxMessages(false, true, { userInitiated: true }).catch(() => {}), 260);
+  });
+}
+
+async function loadInboxChannels(preserveSelection = true, forceNetwork = false, opts = {}) {
+  const quiet = Boolean(opts.quiet);
   const listHost = $('#inbox-channel-list');
   const hadCached = inboxState.allChannels.length > 0;
 
   // Render cached channels immediately (0ms) when returning to Channel Inbox
-  if (hadCached) {
+  if (hadCached && !quiet) {
     applyInboxCategoryFilter(preserveSelection, false);
     if (!forceNetwork && inboxState.selectedChannel) {
-      loadInboxMessages(false, false).catch(() => {});
+      loadInboxMessages(false, false, { quiet: true }).catch(() => {});
     }
-  } else if (listHost) {
+  } else if (!hadCached && listHost) {
     listHost.innerHTML = '<p class="muted" style="padding:16px;font-size:12px">Loading channels…</p>';
   }
 
@@ -2845,8 +2922,8 @@ async function loadInboxChannels(preserveSelection = true, forceNetwork = false)
     inboxState.categories = data.categories || [];
     inboxState.allChannels = data.channels || [];
     const triggeredMessages = applyInboxCategoryFilter(preserveSelection, !hadCached);
-    if (forceNetwork && inboxState.selectedChannel && !triggeredMessages) {
-      await loadInboxMessages(false, true);
+    if (forceNetwork && inboxState.selectedChannel && !triggeredMessages && !(quiet && inboxState.inFlightUserSwitch)) {
+      await loadInboxMessages(false, true, { quiet });
     }
   } catch (e) {
     if (e && e.name === 'AbortError') return;
@@ -2866,44 +2943,7 @@ function renderInboxMessagesUi(data, sel, scrollToBottom, renderedKey) {
   inboxState.rawMessagesById.clear();
   msgs.forEach(m => inboxState.rawMessagesById.set(String(m.id), m.message || ''));
 
-  const chKey = `${sel.category || ''}||${sel.channel}`;
-  const statsHtml = `
-    <span class="inbox-mini-tag">${esc(data.category || sel.category)}</span>
-    <span>Total: <b>${Number(data.total_count || 0)}</b></span>
-    <span>Parsed: <b class="green">${Number(data.parsed_count || 0)}</b></span>
-    ${data.needs_review_count > 0 ? `<span>Review: <b class="amber">${data.needs_review_count}</b></span>` : ''}
-  `;
-
-  if (headHost.dataset.channelKey === chKey && $('#inbox-chat-stats')) {
-    $('#inbox-chat-stats').innerHTML = statsHtml;
-  } else {
-    headHost.dataset.channelKey = chKey;
-    headHost.innerHTML = `
-      <div class="inbox-chat-head-left">
-        <button type="button" id="inbox-mobile-back" class="ch-btn inbox-back-btn">&larr; Chats</button>
-        <div class="inbox-avatar" style="background:${channelAvatarColor(sel.channel)};width:36px;height:36px;font-size:12px">${esc(channelInitials(sel.channel))}</div>
-        <div class="inbox-chat-head-title">
-          <h3>${esc(data.channel)}</h3>
-          <div id="inbox-chat-stats" class="inbox-chat-stats">${statsHtml}</div>
-        </div>
-      </div>
-      <div class="inbox-chat-head-right">
-        <input id="inbox-msg-search" class="inbox-chat-search" type="search" placeholder="Search in chat..." value="${esc(inboxState.messageSearch)}">
-        <button type="button" id="inbox-chat-refresh" class="ch-btn">Refresh</button>
-      </div>
-    `;
-
-    $('#inbox-mobile-back')?.addEventListener('click', () => {
-      $('#inbox-shell')?.classList.remove('mobile-chat-open');
-    });
-    $('#inbox-chat-refresh')?.addEventListener('click', () => loadInboxMessages(false, true).catch(() => {}));
-    let searchTimer = null;
-    $('#inbox-msg-search')?.addEventListener('input', ev => {
-      inboxState.messageSearch = ev.target.value;
-      clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => loadInboxMessages(false, true).catch(() => {}), 260);
-    });
-  }
+  renderInboxChatHeader(sel, data);
 
   msgHost.dataset.renderedKey = renderedKey;
   if (!msgs.length) {
@@ -2994,19 +3034,25 @@ function renderInboxMessagesUi(data, sel, scrollToBottom, renderedKey) {
   }
 }
 
-async function loadInboxMessages(scrollToBottom = false, forceFresh = false) {
+async function loadInboxMessages(scrollToBottom = false, forceFresh = false, opts = {}) {
   const sel = inboxState.selectedChannel;
   const headHost = $('#inbox-chat-header');
   const msgHost = $('#inbox-messages');
   if (!sel || !headHost || !msgHost) return;
 
+  const userInitiated = Boolean(opts.userInitiated);
+  const quiet = Boolean(opts.quiet);
+
+  // Never let a background WebSocket refresh abort a user-initiated channel switch
+  if (quiet && inboxState.inFlightUserSwitch) return;
+
   const trimmedSearch = inboxState.messageSearch.trim();
   const cacheKey = `${sel.category || ''}||${sel.channel}||${inboxState.limit}||${trimmedSearch}`;
-  const cached = !forceFresh ? inboxState.messagesCache.get(cacheKey) : null;
+  const cached = inboxState.messagesCache.get(cacheKey) || null;
 
-  if (cached) {
-    renderInboxMessagesUi(cached, sel, scrollToBottom, cacheKey);
-  } else if (msgHost.dataset.renderedKey !== cacheKey) {
+  if (cached && (!forceFresh || quiet)) {
+    renderInboxMessagesUi(cached, sel, scrollToBottom && !quiet, cacheKey);
+  } else if (!quiet && msgHost.dataset.renderedKey !== cacheKey) {
     msgHost.innerHTML = '<div class="inbox-empty-state"><p class="muted">Loading messages…</p></div>';
   }
 
@@ -3015,6 +3061,7 @@ async function loadInboxMessages(scrollToBottom = false, forceFresh = false) {
   }
   const ctrl = new AbortController();
   inboxState.messagesAbort = ctrl;
+  if (userInitiated) inboxState.inFlightUserSwitch = true;
 
   const q = new URLSearchParams({
     channel: sel.channel,
@@ -3028,10 +3075,14 @@ async function loadInboxMessages(scrollToBottom = false, forceFresh = false) {
     data = await api('/api/v1/inbox/messages?' + q, { signal: ctrl.signal });
   } catch (e) {
     if (e && e.name === 'AbortError') return;
-    if (!cached) {
+    if (!cached && !quiet) {
       msgHost.innerHTML = `<div class="inbox-empty-state"><p class="red">Failed to load messages: ${esc(e.message || String(e))}</p></div>`;
     }
     return;
+  } finally {
+    if (userInitiated && inboxState.messagesAbort === ctrl) {
+      inboxState.inFlightUserSwitch = false;
+    }
   }
   if (ctrl.signal.aborted) return;
 
@@ -3041,7 +3092,7 @@ async function loadInboxMessages(scrollToBottom = false, forceFresh = false) {
     return;
   }
 
-  if (inboxState.messagesCache.size >= 30) {
+  if (inboxState.messagesCache.size >= 40) {
     const oldestKey = inboxState.messagesCache.keys().next().value;
     if (oldestKey !== undefined) inboxState.messagesCache.delete(oldestKey);
   }
@@ -3051,19 +3102,22 @@ async function loadInboxMessages(scrollToBottom = false, forceFresh = false) {
 }
 
 async function loadInboxView() {
-  await loadInboxChannels(true, false);
+  await loadInboxChannels(true, false, { quiet: false });
 }
 
-async function refreshInboxView() {
-  inboxState.messagesCache.clear();
-  await loadInboxChannels(true, true);
+async function refreshInboxView(opts = {}) {
+  const quiet = Boolean(opts.quiet);
+  if (!quiet) {
+    inboxState.messagesCache.clear();
+  }
+  await loadInboxChannels(true, true, { quiet });
 }
 
 $('#inbox-channel-search')?.addEventListener('input', ev => {
   inboxState.channelSearch = ev.target.value;
   renderInboxChannelList();
 });
-$('#inbox-refresh-btn')?.addEventListener('click', () => refreshInboxView().catch(() => {}));
+$('#inbox-refresh-btn')?.addEventListener('click', () => refreshInboxView({ quiet: false }).catch(() => {}));
 
 function renderActiveFilterChips() {
   const chips = [];

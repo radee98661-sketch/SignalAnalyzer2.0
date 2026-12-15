@@ -133,6 +133,8 @@ fun SignalsScreen(
     val hasMoreSignals by viewModel.hasMoreSignals.collectAsStateWithLifecycle()
     val isSignalsSyncing by viewModel.isSignalsSyncing.collectAsStateWithLifecycle()
     val isLoadingMoreSignals by viewModel.isLoadingMoreSignals.collectAsStateWithLifecycle()
+    val appSettings by viewModel.settings.collectAsStateWithLifecycle()
+    val defaultOilFeed = com.example.data.repository.VerificationService.normalizeOilFeedId(appSettings["default_oil_feed"])
     val hydratedDetails by viewModel.hydratedSignalDetails.collectAsStateWithLifecycle()
     val filter by viewModel.signalFilter.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
@@ -699,6 +701,9 @@ fun SignalsScreen(
                         chartData = charts[sig.row.id],
                         expiryOptions = signalExpiries[sig.row.id].orEmpty(),
                         onSelectExpiry = { opt -> viewModel.selectSignalExpiry(sig.row.id, opt) },
+                        defaultOilFeed = defaultOilFeed,
+                        onSelectOilFeed = { feedId -> viewModel.selectSignalOilFeed(sig.row.id, feedId) },
+                        onSetDefaultOilFeed = { feedId -> viewModel.setDefaultOilFeed(feedId) },
                         onToggleSelect = { viewModel.toggleSelectSignal(sig.row.id) },
                         onToggleExpand = {
                             if (isExp) {
@@ -1006,6 +1011,9 @@ private fun SignalAccordionCard(
     chartData: SignalChartData?,
     expiryOptions: List<ContractExpiryOption> = emptyList(),
     onSelectExpiry: (ContractExpiryOption) -> Unit = {},
+    defaultOilFeed: String = "",
+    onSelectOilFeed: (String) -> Unit = {},
+    onSetDefaultOilFeed: (String) -> Unit = {},
     onToggleSelect: () -> Unit,
     onToggleExpand: () -> Unit,
     onVerifyNow: () -> Unit,
@@ -1493,6 +1501,136 @@ private fun SignalAccordionCard(
                                                 }
                                             )
                                         }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Crude Oil Feed Selector (USOIL / UKOIL / WTI / BRENT)
+                        val isOilFeedSignal = com.example.data.repository.VerificationService.isOilFeedEligible(r.symbol, r.category)
+                        if (isOilFeedSignal) {
+                            var oilMenuOpen by remember(r.id) { mutableStateOf(false) }
+                            val currentOilFeedId = com.example.data.repository.VerificationService.normalizeOilFeedId(r.resolvedContractSymbol)
+                            val oilOptions = com.example.data.repository.VerificationService.OIL_FEED_OPTIONS
+                            val selectedOilOpt = oilOptions.firstOrNull { it.id == currentOilFeedId } ?: oilOptions.first()
+                            val isCurrentDefault = currentOilFeedId == defaultOilFeed
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(NavyInput)
+                                    .border(1.dp, NavyBorder, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Crude Oil Feed",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = TextSecondary
+                                        )
+                                        Text(
+                                            text = if (isCurrentDefault) "${selectedOilOpt.providerLabel} • Default for future" else selectedOilOpt.providerLabel,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                            color = if (isCurrentDefault) EmeraldAccent else TextMuted
+                                        )
+                                    }
+                                    Box {
+                                        OutlinedButton(
+                                            onClick = { oilMenuOpen = true },
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("signal_oil_feed_selector_${r.id}"),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                            border = BorderStroke(1.dp, NavyBorderActive),
+                                            shape = RoundedCornerShape(8.dp)
+                                        ) {
+                                            Text(
+                                                text = selectedOilOpt.label,
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontFamily = MonoFontFamily,
+                                                    fontWeight = FontWeight.SemiBold
+                                                ),
+                                                color = TextPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Spacer(Modifier.size(4.dp))
+                                            Icon(
+                                                imageVector = Icons.Default.ExpandMore,
+                                                contentDescription = "Choose crude oil feed",
+                                                tint = TextSecondary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                        DropdownMenu(
+                                            expanded = oilMenuOpen,
+                                            onDismissRequest = { oilMenuOpen = false },
+                                            modifier = Modifier.background(NavyCardElevated)
+                                        ) {
+                                            oilOptions.forEach { opt ->
+                                                val isSelectedOpt = opt.id == currentOilFeedId
+                                                val isDefOpt = opt.id == defaultOilFeed
+                                                DropdownMenuItem(
+                                                    text = {
+                                                        Column {
+                                                            Text(
+                                                                text = opt.label + if (isDefOpt) " ★ Default" else "",
+                                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                                    fontFamily = MonoFontFamily,
+                                                                    fontWeight = if (isSelectedOpt) FontWeight.Bold else FontWeight.Medium
+                                                                ),
+                                                                color = when {
+                                                                    isSelectedOpt -> SignalBlue
+                                                                    isDefOpt -> EmeraldAccent
+                                                                    else -> TextPrimary
+                                                                }
+                                                            )
+                                                            Text(
+                                                                text = "${opt.ticker} • ${opt.providerLabel}",
+                                                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily, fontSize = 10.sp),
+                                                                color = TextSecondary
+                                                            )
+                                                        }
+                                                    },
+                                                    onClick = {
+                                                        oilMenuOpen = false
+                                                        if (!isSelectedOpt) {
+                                                            onSelectOilFeed(opt.id)
+                                                        }
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { onSetDefaultOilFeed(currentOilFeedId) },
+                                        enabled = !isCurrentDefault,
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("signal_oil_feed_set_default_${r.id}"),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (isCurrentDefault) EmeraldAccent.copy(alpha = 0.5f) else SignalBlue.copy(alpha = 0.6f)
+                                        ),
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Text(
+                                            text = if (isCurrentDefault) "Default for Future ✓" else "Set as Default for Future",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = if (isCurrentDefault) EmeraldAccent else SignalBlue
+                                        )
                                     }
                                 }
                             }

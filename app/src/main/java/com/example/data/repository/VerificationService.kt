@@ -374,6 +374,12 @@ class VerificationService(
                 "binance" to "BTCUSDT"
             }
         }
+        if (isOilFeedEligible(symbol, category)) {
+            val oilOverride = normalizeOilFeedId(item.resolvedContractSymbol)
+            if (oilOverride.isNotBlank()) {
+                return "twelve_data" to oilOverride
+            }
+        }
         if (compactSym in FOREX_ROUTED_SYMBOLS || symbol in FOREX_ROUTED_SYMBOLS) {
             return "twelve_data" to compactSym
         }
@@ -1633,6 +1639,95 @@ class VerificationService(
         }
     }
 
+    private suspend fun fetchExplicitOilFeed(
+        feedId: String,
+        fetchStart: Instant,
+        fetchEnd: Instant,
+        configMap: Map<String, Any?>
+    ): List<Candle> {
+        val option = OIL_FEED_OPTIONS.firstOrNull { it.id.equals(feedId, ignoreCase = true) }
+            ?: throw ProviderError("Unknown crude oil feed: $feedId", null, "provider_error")
+
+        if (option.source == "yahoo_finance") {
+            val ticker = option.ticker
+            var lastErr: ProviderError? = null
+            var yfCandles: List<Candle> = emptyList()
+            try {
+                yfCandles = providers.fetchYahooFinanceCandles(ticker, "1m", fetchStart, fetchEnd)
+            } catch (e: ProviderError) {
+                lastErr = e
+            } catch (e: Exception) {
+                val cat = ProviderErrorClassifier.classify(null, e.message, e is java.io.IOException)
+                lastErr = ProviderError(e.message ?: "Yahoo Finance fetch failed ($ticker)", null, cat)
+            }
+
+            // Yahoo 1m candles only cover ~7 days; automatically fall back to 5m for older signals
+            if (yfCandles.isEmpty() && fetchStart.isBefore(Instant.now().minus(Duration.ofDays(6)))) {
+                try {
+                    val fiveMin = providers.fetchYahooFinanceCandles(ticker, "5m", fetchStart, fetchEnd)
+                    if (fiveMin.isNotEmpty()) {
+                        yfCandles = fiveMin.map { it.copy(interval = "1m") }
+                        lastErr = null
+                    }
+                } catch (e: ProviderError) {
+                    if (lastErr == null) lastErr = e
+                } catch (e: Exception) {
+                    if (lastErr == null) {
+                        val cat = ProviderErrorClassifier.classify(null, e.message, e is java.io.IOException)
+                        lastErr = ProviderError(e.message ?: "Yahoo Finance 5m fetch failed ($ticker)", null, cat)
+                    }
+                }
+            }
+
+            if (yfCandles.isNotEmpty()) {
+                recordApiCall(
+                    "yahoo_finance",
+                    "/v8/finance/chart",
+                    "success",
+                    200,
+                    "ok",
+                    0.0,
+                    yfCandles.size,
+                    null,
+                    "$ticker -> $feedId"
+                )
+                return yfCandles.map {
+                    it.copy(
+                        provider = "twelve_data",
+                        symbol = feedId,
+                        exchange = ticker
+                    )
+                }
+            }
+            if (lastErr != null) {
+                recordApiCall(
+                    "yahoo_finance",
+                    "/v8/finance/chart",
+                    "error",
+                    lastErr.httpCode,
+                    lastErr.category,
+                    0.0,
+                    0,
+                    lastErr.message,
+                    "$ticker -> $feedId"
+                )
+                throw lastErr
+            }
+            return emptyList()
+        }
+
+        // Strict Twelve Data feed (no silent fallback to unrelated tickers)
+        val tdSym = option.ticker
+        val windows = sliceTimeWindow(fetchStart, fetchEnd, Duration.ofMinutes(TWELVE_DATA_CHUNK_MINUTES))
+        val collected = mutableListOf<Candle>()
+        for ((idx, w) in windows.withIndex()) {
+            val (fetched, _, _) = fetchTwelveDataWithFailover(tdSym, "1min", w.first, w.second, configMap)
+            collected += fetched.map { it.copy(symbol = feedId, exchange = tdSym) }
+            if (idx + 1 < windows.size) delay(120)
+        }
+        return collected
+    }
+
     internal suspend fun fetchTwelveDataRangeWithFuturesFallback(
         rawSym: String,
         fetchStart: Instant,
@@ -1642,6 +1737,9 @@ class VerificationService(
         val cacheSym = normalizeCacheSymbol("twelve_data", rawSym)
         if (cacheSym.isBlank()) {
             throw ProviderError("Twelve Data cannot fetch candles: missing symbol.", null, "provider_error")
+        }
+        if (cacheSym.startsWith(OIL_FEED_PREFIX, ignoreCase = true)) {
+            return fetchExplicitOilFeed(cacheSym.uppercase(Locale.US), fetchStart, fetchEnd, configMap)
         }
         val tdCandidates = OkHttpMarketDataProviders.twelveDataCandidateSymbols(cacheSym)
         val futuresFallback = OkHttpMarketDataProviders.twelveDataFuturesFallbackSymbol(cacheSym)
@@ -4383,9 +4481,58 @@ class VerificationService(
         const val FYERS_1M_CHUNK_DAYS = 100L
         const val TWELVE_DATA_CHUNK_MINUTES = 4500L
         const val FYERS_UNRESOLVED_PREFIX = "UNRESOLVED|"
+        const val OIL_FEED_PREFIX = "OIL_"
+
+        data class OilFeedOption(
+            val id: String,
+            val label: String,
+            val providerLabel: String,
+            val ticker: String,
+            val source: String
+        )
+
+        val OIL_FEED_OPTIONS: List<OilFeedOption> = listOf(
+            OilFeedOption("", "Default (Auto USOIL)", "Auto", "USOIL", "auto"),
+            OilFeedOption("OIL_CL=F", "WTI Crude Futures (CL=F)", "NYMEX • Yahoo", "CL=F", "yahoo_finance"),
+            OilFeedOption("OIL_BZ=F", "Brent Crude Futures (BZ=F)", "ICE • Yahoo", "BZ=F", "yahoo_finance"),
+            OilFeedOption("OIL_WTI_USD", "WTI Spot (WTI/USD)", "Twelve Data", "WTI/USD", "twelve_data"),
+            OilFeedOption("OIL_XBR_USD", "Brent Spot (XBR/USD)", "Twelve Data", "XBR/USD", "twelve_data"),
+            OilFeedOption("OIL_USO", "US Oil ETF (USO)", "Twelve Data", "USO", "twelve_data"),
+            OilFeedOption("OIL_CL", "Twelve Data CL", "Twelve Data", "CL", "twelve_data")
+        )
+
+        private val OIL_FEED_SYMBOLS = setOf(
+            "USOIL", "UKOIL", "WTI", "WTIUSD", "XTIUSD", "BRENT", "BRENTUSD", "XBRUSD", "USO", "CL"
+        )
+
+        fun isOilFeedEligible(symbol: String?, category: String?): Boolean {
+            val raw = (symbol ?: "").trim().uppercase(Locale.US)
+            if (raw.isEmpty()) return false
+            val compact = raw.replace(Regex("[\\s/_\\-]+"), "")
+            if (compact in OIL_FEED_SYMBOLS) return true
+            val cat = (category ?: "").trim().lowercase(Locale.US)
+            return (cat == "forex" || cat == "fx") &&
+                (compact.contains("OIL") || compact.contains("WTI") || compact.contains("BRENT"))
+        }
+
+        fun normalizeOilFeedId(raw: String?): String {
+            val trimmed = (raw ?: "").trim()
+            if (trimmed.isEmpty()) return ""
+            return OIL_FEED_OPTIONS.firstOrNull { it.id.equals(trimmed, ignoreCase = true) }?.id ?: ""
+        }
+
+        fun oilFeedDisplayLabel(feedId: String?): String? {
+            val norm = normalizeOilFeedId(feedId)
+            if (norm.isBlank()) return null
+            return OIL_FEED_OPTIONS.firstOrNull { it.id == norm }?.label
+        }
 
         fun canonicalMarketSymbol(symbol: String): String {
-            val compact = symbol.trim().uppercase(Locale.US).replace(Regex("[\\s/_\\-]+"), "")
+            val trimmed = symbol.trim().uppercase(Locale.US)
+            if (trimmed.startsWith(OIL_FEED_PREFIX)) {
+                return trimmed
+            }
+            val compact = trimmed.replace(Regex("[\\s/_\\-]+"), "")
             return when (compact) {
                 "USOIL", "WTI", "WTIUSD", "XTIUSD", "CL" -> "USOIL"
                 "UKOIL", "BRENT", "BRENTUSD", "XBRUSD" -> "UKOIL"
@@ -4399,6 +4546,9 @@ class VerificationService(
             val trimmed = symbol.trim()
             if (trimmed.isEmpty()) return ""
             if (provider.equals("twelve_data", ignoreCase = true)) {
+                if (trimmed.startsWith(OIL_FEED_PREFIX, ignoreCase = true)) {
+                    return trimmed.uppercase(Locale.US)
+                }
                 return canonicalMarketSymbol(trimmed)
             }
             if (provider.equals("binance", ignoreCase = true)) {

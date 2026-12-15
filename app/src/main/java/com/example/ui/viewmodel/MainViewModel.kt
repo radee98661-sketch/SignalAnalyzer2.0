@@ -607,6 +607,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun selectSignalOilFeed(signalId: Long, feedId: String) = viewModelScope.launch(Dispatchers.IO) {
+        _isBusy.value = true
+        try {
+            val chart = repo.selectOilFeedForSignal(
+                signalId = signalId,
+                oilFeed = feedId,
+                reverify = true
+            )
+            if (chart != null) {
+                _charts.value = _charts.value + (signalId to chart)
+            }
+            val full = repo.getSignalEnriched(signalId, leanListMode = false)
+            if (full != null) {
+                _hydratedSignalDetails.value = _hydratedSignalDetails.value + (signalId to full)
+            }
+            refreshSignals()
+            refreshOverview()
+            val label = com.example.data.repository.VerificationService.oilFeedDisplayLabel(feedId) ?: "Default (Auto USOIL)"
+            _statusMessage.value = "Signal #$signalId switched to $label"
+        } catch (e: Exception) {
+            _statusMessage.value = "Crude oil feed switch failed: ${e.message}"
+        } finally {
+            _isBusy.value = false
+        }
+    }
+
+    fun setDefaultOilFeed(feedId: String) = viewModelScope.launch(Dispatchers.IO) {
+        try {
+            val saved = repo.setDefaultOilFeed(feedId)
+            _settings.value = repo.getSettings()
+            val label = com.example.data.repository.VerificationService.oilFeedDisplayLabel(saved) ?: "Default (Auto USOIL)"
+            _statusMessage.value = "Future oil signals will use $label"
+        } catch (e: Exception) {
+            _statusMessage.value = "Default oil feed update failed: ${e.message}"
+        }
+    }
+
     fun refreshMultiStrikeCandidates() = viewModelScope.launch(Dispatchers.IO) {
         val ch = _multiStrikeChannel.value
         val dt = _multiStrikeDate.value

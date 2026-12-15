@@ -492,6 +492,7 @@ class LanDashboardServer(
                     put("needs_review_count", page.needsReviewCount)
                     put("summary", page.summary?.let { summaryToJson(it) } ?: JSONObject.NULL)
                     put("filters", filtersObj)
+                    put("default_oil_feed", repository.getDefaultOilFeed())
                 }
             )
         }
@@ -959,6 +960,39 @@ class LanDashboardServer(
                     put("expiries", JSONArray(expiries.map { expiryOptionToJson(it) }))
                 }
             )
+        }
+
+        post("/signals/{id}/oil-feed") {
+            if (!call.requireAuth()) return@post
+            val id = call.parameters["id"]?.toLongOrNull()
+                ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid signal id.")
+            val body = call.readJsonBody() ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid JSON body.")
+            val oilFeed = body.optString("oil_feed", "").trim()
+            val reverify = body.optBoolean("reverify", true)
+            val setAsDefault = body.optBoolean("set_as_default", false)
+            try {
+                val chart = repository.selectOilFeedForSignal(
+                    signalId = id,
+                    oilFeed = oilFeed,
+                    reverify = reverify,
+                    setAsDefault = setAsDefault
+                ) ?: return@post call.respondJsonError(HttpStatusCode.NotFound, "Signal not found.")
+                val updated = repository.getSignalEnriched(id)
+                val currentDefaultOilFeed = repository.getDefaultOilFeed()
+                call.respondJson(
+                    JSONObject().apply {
+                        put("ok", true)
+                        put("oil_feed", com.example.data.repository.VerificationService.normalizeOilFeedId(oilFeed))
+                        put("default_oil_feed", currentDefaultOilFeed)
+                        put("signal", updated?.let { enrichedSignalToJson(it) } ?: JSONObject.NULL)
+                        put("chart", signalChartToJson(chart))
+                    }
+                )
+            } catch (e: IllegalArgumentException) {
+                call.respondJsonError(HttpStatusCode.BadRequest, e.message ?: "Invalid crude oil feed.")
+            } catch (e: Exception) {
+                call.respondJsonError(HttpStatusCode.InternalServerError, e.message ?: "Failed to switch crude oil feed.")
+            }
         }
 
         get("/multi-strike/signals") {

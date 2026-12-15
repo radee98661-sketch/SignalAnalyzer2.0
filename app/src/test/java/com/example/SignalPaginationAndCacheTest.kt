@@ -17,6 +17,7 @@ import com.example.data.repository.VerificationService
 import com.example.domain.model.AppEvent
 import com.example.domain.model.Candle
 import com.example.domain.model.LegResult
+import com.example.domain.model.SourceNotificationRow
 import com.example.domain.model.TargetLevelPnl
 import com.example.domain.model.TradeEvent
 import com.example.server.LanAuthManager
@@ -64,6 +65,19 @@ class SignalPaginationAndCacheTest {
         override suspend fun searchAngelScrip(jwtToken: String, apiKey: String, exchange: String, searchSymbol: String) = emptyList<JSONObject>()
         override suspend fun fetchAngelCandles(jwtToken: String, apiKey: String, exchange: String, symbolToken: String, interval: String, startIstFormatted: String, endIstFormatted: String) = emptyList<Candle>()
         override suspend fun downloadAngelScripMaster() = JSONArray()
+        override suspend fun fetchYahooFinanceCandles(symbol: String, interval: String, start: Instant, end: Instant): List<Candle> {
+            val base = when (symbol) {
+                "CL=F" -> 81.4
+                "BZ=F" -> 85.2
+                else -> 97.0
+            }
+            val t0 = start.plusSeconds(60)
+            val t1 = start.plusSeconds(120)
+            return listOf(
+                Candle("yahoo_finance", symbol, "FUTURES", interval, t0.toString(), base, base + 0.2, base - 0.1, base + 0.1, 100.0),
+                Candle("yahoo_finance", symbol, "FUTURES", interval, t1.toString(), base + 0.1, base + 0.6, base, base + 0.55, 120.0)
+            )
+        }
     }
 
     @Before
@@ -449,5 +463,168 @@ class SignalPaginationAndCacheTest {
         assertEquals(inboxVerBefore, eventBus.inboxVersion)
         eventBus.emit(AppEvent("signal.changed", targetId, "updated", null, TimeUtils.utcNowIso()))
         assertTrue(eventBus.inboxVersion > inboxVerBefore)
+    }
+
+    @Test
+    fun `USOIL card can switch between crude oil feeds while keeping default USOIL untouched`(): Unit = runBlocking {
+        val core = db.coreDao()
+        val sigTime = Instant.now().minusSeconds(600).truncatedTo(java.time.temporal.ChronoUnit.MINUTES).toString()
+        val rawId = core.insertRawNotification(
+            RawNotificationEntity(
+                receivedAt = sigTime,
+                notificationTime = sigTime,
+                sourceApp = "Telegram",
+                channel = "XAU SIGNALS MASTER",
+                category = "Forex",
+                title = "XAU SIGNALS MASTER",
+                message = "#USOIL BUY NOW 81.400\nTP1 81.900\nSL 80.900",
+                notificationId = "oil-test-1",
+                importedAt = sigTime,
+                isDuplicate = 0
+            )
+        )
+        val sigId = core.insertSignal(
+            SignalEntity(
+                rawNotificationId = rawId,
+                symbol = "USOIL",
+                direction = "BUY",
+                entryPrice = 81.4,
+                stopLoss = 80.9,
+                targets = "[81.9]",
+                parsingStatus = "parsed",
+                parsingConfidence = 0.95,
+                manualReviewStatus = "not_required",
+                verificationStatus = "pending",
+                signalCategory = "Forex",
+                updatedAt = sigTime
+            )
+        )
+        // Default USOIL routing remains completely untouched
+        val initialRow = core.getSignalJoinedById(sigId)!!
+        assertEquals("twelve_data" to "USOIL", repository.verificationService.resolveSignalProvider(initialRow))
+
+        val baseUrl = "http://127.0.0.1:$port"
+        val pairBody = JSONObject().put("token", authManager.currentBearerToken()).toString().toRequestBody(jsonMedia)
+        val pairResp = client.newCall(Request.Builder().url("$baseUrl/api/v1/auth/pair").post(pairBody).build()).execute()
+        val sessionToken = JSONObject(pairResp.body!!.string()).getString("session_token")
+        pairResp.close()
+
+        // Switch to WTI Crude Futures (CL=F) via LAN API
+        val switchBody = JSONObject().put("oil_feed", "OIL_CL=F").put("reverify", true).toString().toRequestBody(jsonMedia)
+        val switchResp = client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/v1/signals/$sigId/oil-feed")
+                .header("Authorization", "Bearer $sessionToken")
+                .post(switchBody)
+                .build()
+        ).execute()
+        assertEquals(200, switchResp.code)
+        val switchJson = JSONObject(switchResp.body!!.string())
+        switchResp.close()
+        assertEquals("OIL_CL=F", switchJson.getString("oil_feed"))
+        assertEquals("OIL_CL=F", switchJson.getJSONObject("signal").getString("resolved_contract_symbol"))
+        assertEquals("OIL_CL=F", switchJson.getJSONObject("chart").getString("resolved_symbol"))
+        assertEquals(2, switchJson.getJSONObject("chart").getJSONArray("candles").length())
+        assertEquals("target_hit", switchJson.getJSONObject("signal").getString("verification_status"))
+
+        // Switch to Brent Crude Futures (BZ=F) and verify isolated cache
+        val brentBody = JSONObject().put("oil_feed", "OIL_BZ=F").put("reverify", true).toString().toRequestBody(jsonMedia)
+        val brentResp = client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/v1/signals/$sigId/oil-feed")
+                .header("Authorization", "Bearer $sessionToken")
+                .post(brentBody)
+                .build()
+        ).execute()
+        assertEquals(200, brentResp.code)
+        val brentJson = JSONObject(brentResp.body!!.string())
+        brentResp.close()
+        assertEquals("OIL_BZ=F", brentJson.getJSONObject("chart").getString("resolved_symbol"))
+        assertEquals(85.2, brentJson.getJSONObject("chart").getJSONArray("candles").getJSONObject(0).getDouble("open"), 0.01)
+
+        // Reset back to Default Auto USOIL
+        val resetBody = JSONObject().put("oil_feed", "").put("reverify", false).toString().toRequestBody(jsonMedia)
+        val resetResp = client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/v1/signals/$sigId/oil-feed")
+                .header("Authorization", "Bearer $sessionToken")
+                .post(resetBody)
+                .build()
+        ).execute()
+        assertEquals(200, resetResp.code)
+        resetResp.close()
+        val resetRow = core.getSignalJoinedById(sigId)!!
+        assertEquals("twelve_data" to "USOIL", repository.verificationService.resolveSignalProvider(resetRow))
+
+        // Set WTI Crude Futures (OIL_CL=F) as default for future oil signals
+        val setDefBody = JSONObject()
+            .put("oil_feed", "OIL_CL=F")
+            .put("reverify", false)
+            .put("set_as_default", true)
+            .toString()
+            .toRequestBody(jsonMedia)
+        val setDefResp = client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/v1/signals/$sigId/oil-feed")
+                .header("Authorization", "Bearer $sessionToken")
+                .post(setDefBody)
+                .build()
+        ).execute()
+        assertEquals(200, setDefResp.code)
+        val setDefJson = JSONObject(setDefResp.body!!.string())
+        setDefResp.close()
+        assertEquals("OIL_CL=F", setDefJson.getString("default_oil_feed"))
+
+        // Signals page exposes the saved default_oil_feed
+        val pageResp = client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/v1/signals/page?limit=10")
+                .header("Authorization", "Bearer $sessionToken")
+                .get()
+                .build()
+        ).execute()
+        assertEquals(200, pageResp.code)
+        val pageJson = JSONObject(pageResp.body!!.string())
+        pageResp.close()
+        assertEquals("OIL_CL=F", pageJson.getString("default_oil_feed"))
+
+        // Newly ingested future USOIL signal automatically inherits OIL_CL=F
+        val futureTime = Instant.now().minusSeconds(120).truncatedTo(java.time.temporal.ChronoUnit.MINUTES).toString()
+        val (futureSigId, _) = repository.ingestionService.ingest(
+            SourceNotificationRow(
+                receivedAt = futureTime,
+                notificationTime = futureTime,
+                sourceApp = "Telegram",
+                channel = "XAU SIGNALS MASTER",
+                category = "Forex",
+                title = "XAU SIGNALS MASTER",
+                message = "#USOIL BUY NOW 81.500\nTP1 82.000\nSL 81.000",
+                notificationId = "oil-future-1"
+            )
+        )
+        assertNotNull(futureSigId)
+        val futureRow = core.getSignalJoinedById(futureSigId!!)!!
+        assertEquals("OIL_CL=F", futureRow.resolvedContractSymbol)
+        assertEquals("twelve_data" to "OIL_CL=F", repository.verificationService.resolveSignalProvider(futureRow))
+
+        // Clearing default back to Auto USOIL makes subsequent future signals use default USOIL again
+        repository.setDefaultOilFeed("")
+        val futureTime2 = Instant.now().minusSeconds(60).truncatedTo(java.time.temporal.ChronoUnit.MINUTES).toString()
+        val (autoSigId, _) = repository.ingestionService.ingest(
+            SourceNotificationRow(
+                receivedAt = futureTime2,
+                notificationTime = futureTime2,
+                sourceApp = "Telegram",
+                channel = "XAU SIGNALS MASTER",
+                category = "Forex",
+                title = "XAU SIGNALS MASTER",
+                message = "#USOIL BUY NOW 81.600\nTP1 82.100\nSL 81.100",
+                notificationId = "oil-future-2"
+            )
+        )
+        assertNotNull(autoSigId)
+        val autoRow = core.getSignalJoinedById(autoSigId!!)!!
+        assertTrue(autoRow.resolvedContractSymbol.isNullOrBlank())
+        assertEquals("twelve_data" to "USOIL", repository.verificationService.resolveSignalProvider(autoRow))
     }
 }

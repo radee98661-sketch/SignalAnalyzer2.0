@@ -1335,6 +1335,64 @@ function isIndianContractSignal(r) {
   return true;
 }
 
+const OIL_FEED_SYMBOLS = new Set([
+  'USOIL', 'UKOIL', 'WTI', 'WTIUSD', 'XTIUSD', 'BRENT', 'BRENTUSD', 'XBRUSD', 'USO', 'CL'
+]);
+const OIL_FEED_OPTIONS = [
+  { id: '', label: 'Default (Auto USOIL)' },
+  { id: 'OIL_CL=F', label: 'WTI Crude Futures (CL=F • NYMEX)' },
+  { id: 'OIL_BZ=F', label: 'Brent Crude Futures (BZ=F • ICE)' },
+  { id: 'OIL_WTI_USD', label: 'WTI Spot (WTI/USD • Twelve Data)' },
+  { id: 'OIL_XBR_USD', label: 'Brent Spot (XBR/USD • Twelve Data)' },
+  { id: 'OIL_USO', label: 'US Oil ETF (USO • Twelve Data)' },
+  { id: 'OIL_CL', label: 'Twelve Data CL' },
+];
+let defaultOilFeed = '';
+
+function isOilFeedSignal(r) {
+  if (!r || !r.symbol) return false;
+  const cleanSym = String(r.symbol).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (OIL_FEED_SYMBOLS.has(cleanSym)) return true;
+  const cat = String(r.category || '').trim().toLowerCase().replace(/_/g, ' ');
+  return (cat === 'forex' || cat === 'fx') &&
+    (cleanSym.includes('OIL') || cleanSym.includes('WTI') || cleanSym.includes('BRENT'));
+}
+
+function currentOilFeedId(r) {
+  const raw = String(r?.resolved_contract_symbol || '').trim().toUpperCase();
+  const hit = OIL_FEED_OPTIONS.find(o => o.id && o.id.toUpperCase() === raw);
+  return hit ? hit.id : '';
+}
+
+function buildOilFeedOptionsHtml(selectedId) {
+  return OIL_FEED_OPTIONS.map(o => {
+    const defTag = o.id === defaultOilFeed ? ' ★ Default' : '';
+    return `<option value="${esc(o.id)}" ${selectedId === o.id ? 'selected' : ''}>${esc(o.label + defTag)}</option>`;
+  }).join('');
+}
+
+function syncOilFeedDefaultButton(card, id, selectedId) {
+  const btn = card?.querySelector(`[data-oil-feed-default="${id}"]`);
+  if (!btn) return;
+  const isDef = selectedId === defaultOilFeed;
+  btn.textContent = isDef ? 'Default ✓' : 'Set Default';
+  btn.disabled = isDef;
+  btn.title = isDef
+    ? 'This crude oil feed is the default for future oil signals'
+    : 'Save this crude oil feed as default for all future oil signals';
+}
+
+function syncAllOpenOilFeedPickers() {
+  document.querySelectorAll('[data-oil-feed-select]').forEach(sel => {
+    const id = Number(sel.dataset.oilFeedSelect);
+    const curVal = String(sel.value || '');
+    sel.innerHTML = buildOilFeedOptionsHtml(curVal);
+    sel.value = curVal;
+    const card = sel.closest('.signal-card');
+    syncOilFeedDefaultButton(card, id, curVal);
+  });
+}
+
 function renderSignalExpiryPicker(signalId, payload) {
   const row = document.querySelector(`#expiry-picker-${signalId}`);
   const sel = document.querySelector(`#expiry-select-${signalId}`);
@@ -1436,7 +1494,7 @@ function computeCardChartSignature(r) {
   return [
     r.id, r.updated_at || '', r.symbol || '', r.direction || '', r.entry_mode || '',
     r.entry_price ?? '', r.average_entry_price ?? '', (r.additional_entries || []).join(','), r.stop_loss ?? '', (r.targets || []).join(','),
-    r.option_type || '', r.strike_price ?? '', r.expiry_date || '',
+    r.option_type || '', r.strike_price ?? '', r.expiry_date || '', r.resolved_contract_symbol || '',
     r.verification_status || '', r.max_tp_hit || 0, r.closed_by_sl_after_tp ? 1 : 0,
     r.notification_time || '', evSig
   ].join('|');
@@ -1605,6 +1663,14 @@ function buildCardBodyHtml(r) {
             </select>
             <button type="button" class="chart-refresh-btn" data-expiry-reload="${r.id}" title="Reload available expiries from master">&#x21bb;</button>
             <span id="expiry-status-${r.id}" class="expiry-picker-status"></span>
+          </div>
+          <div id="oil-feed-picker-${r.id}" class="expiry-picker-row" style="display:${isOilFeedSignal(r) ? 'flex' : 'none'}">
+            <label class="expiry-picker-label" for="oil-feed-select-${r.id}">Crude Oil Feed</label>
+            <select id="oil-feed-select-${r.id}" class="expiry-select" data-oil-feed-select="${r.id}">
+              ${buildOilFeedOptionsHtml(currentOilFeedId(r))}
+            </select>
+            <button type="button" class="chart-refresh-btn" data-oil-feed-default="${r.id}" ${currentOilFeedId(r) === defaultOilFeed ? 'disabled' : ''} title="${currentOilFeedId(r) === defaultOilFeed ? 'This crude oil feed is the default for future oil signals' : 'Save this crude oil feed as default for all future oil signals'}">${currentOilFeedId(r) === defaultOilFeed ? 'Default ✓' : 'Set Default'}</button>
+            <span id="oil-feed-status-${r.id}" class="expiry-picker-status"></span>
           </div>
           <div id="chart-hover-${r.id}" class="muted" style="font-size:11px;margin-bottom:6px">Expand to load 1m OHLC chart...</div>
           <div id="chart-wrap-${r.id}" class="chart-box"></div>
@@ -1806,6 +1872,76 @@ function bindCardBodyEvents(card, id) {
     };
   }
 
+  const oilSel = card.querySelector(`[data-oil-feed-select="${id}"]`);
+  const oilDefBtn = card.querySelector(`[data-oil-feed-default="${id}"]`);
+  if (oilSel) {
+    oilSel.onclick = e => e.stopPropagation();
+    oilSel.onchange = async e => {
+      e.stopPropagation();
+      const feedId = String(oilSel.value || '');
+      const statusEl = card.querySelector(`#oil-feed-status-${id}`);
+      oilSel.disabled = true;
+      if (oilDefBtn) oilDefBtn.disabled = true;
+      if (statusEl) statusEl.textContent = 'Fetching & verifying...';
+      try {
+        const res = await api(`/api/v1/signals/${id}/oil-feed`, {
+          method: 'POST',
+          body: JSON.stringify({ oil_feed: feedId, reverify: true, set_as_default: false })
+        });
+        if (typeof res?.default_oil_feed === 'string') {
+          defaultOilFeed = res.default_oil_feed;
+        }
+        if (res?.chart) {
+          chartCache.set(id, res.chart);
+          const wrap = card.querySelector(`#chart-wrap-${id}`);
+          const info = card.querySelector(`#chart-hover-${id}`);
+          if (wrap) {
+            const ctrl = getOrCreateChartInstance(id, wrap, info);
+            ctrl.updateData(res.chart, res.signal || lastSignalsData.find(x => x.id === id) || null, { preserveViewport: false });
+          }
+        }
+        if (res?.signal) {
+          signalFullCache.set(id, res.signal);
+          const idx = lastSignalsData.findIndex(x => x.id === id);
+          if (idx >= 0) lastSignalsData[idx] = res.signal;
+          patchSignalCardInPlace(card, res.signal);
+        }
+        if (statusEl) {
+          const bars = Array.isArray(res?.chart?.candles) ? res.chart.candles.length : 0;
+          statusEl.textContent = bars > 0 ? `Loaded ${bars} bars` : 'No candles returned';
+        }
+        await loadSignals({ skipChartRefresh: true });
+      } catch (err) {
+        if (statusEl) statusEl.textContent = err?.message || 'Oil feed switch failed';
+      } finally {
+        oilSel.disabled = false;
+        syncOilFeedDefaultButton(card, id, String(oilSel.value || ''));
+      }
+    };
+  }
+
+  if (oilDefBtn && oilSel) {
+    oilDefBtn.onclick = async e => {
+      e.stopPropagation();
+      const feedId = String(oilSel.value || '');
+      const statusEl = card.querySelector(`#oil-feed-status-${id}`);
+      oilDefBtn.disabled = true;
+      oilDefBtn.textContent = 'Saving...';
+      try {
+        const res = await api(`/api/v1/signals/${id}/oil-feed`, {
+          method: 'POST',
+          body: JSON.stringify({ oil_feed: feedId, reverify: false, set_as_default: true })
+        });
+        defaultOilFeed = typeof res?.default_oil_feed === 'string' ? res.default_oil_feed : feedId;
+        syncAllOpenOilFeedPickers();
+        if (statusEl) statusEl.textContent = 'Saved as default for future signals ✓';
+      } catch (err) {
+        if (statusEl) statusEl.textContent = err?.message || 'Failed to save default';
+        syncOilFeedDefaultButton(card, id, feedId);
+      }
+    };
+  }
+
   const delBtn = card.querySelector('[data-delete-id]');
   if (delBtn) {
     delBtn.onclick = e => {
@@ -1861,6 +1997,16 @@ function patchSignalCardInPlace(card, rawSig) {
 
       const rawSlot = card.querySelector('.card-raw-slot');
       if (rawSlot) rawSlot.innerHTML = buildCardRawHtml(r);
+
+      const oilPicker = card.querySelector(`#oil-feed-picker-${r.id}`);
+      const oilSelect = card.querySelector(`#oil-feed-select-${r.id}`);
+      if (oilPicker) oilPicker.style.display = isOilFeedSignal(r) ? 'flex' : 'none';
+      if (oilSelect && !oilSelect.disabled) {
+        const selId = currentOilFeedId(r);
+        oilSelect.innerHTML = buildOilFeedOptionsHtml(selId);
+        oilSelect.value = selId;
+        syncOilFeedDefaultButton(card, r.id, selId);
+      }
     }
   }
 
@@ -3307,6 +3453,9 @@ async function loadSignals(options = {}) {
     throw err;
   }
   if (!isAppend && seq !== signalsLoadSeq) return;
+  if (typeof pageResp?.default_oil_feed === 'string') {
+    defaultOilFeed = pageResp.default_oil_feed;
+  }
 
   const pageItems = Array.isArray(pageResp?.items) ? pageResp.items.map(mergeHydratedFields) : [];
   if (pageResp?.filters) {

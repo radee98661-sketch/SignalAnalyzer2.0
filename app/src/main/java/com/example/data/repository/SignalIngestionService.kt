@@ -179,6 +179,9 @@ class SignalIngestionService(
                                 )
                                 existingSig.id
                             } else {
+                                val defaultOil = if (VerificationService.isOilFeedEligible(item.symbol, itemEffCat)) {
+                                    VerificationService.normalizeOilFeedId(core.getSetting("default_oil_feed")).ifBlank { null }
+                                } else null
                                 core.insertSignal(
                                     SignalEntity(
                                         rawNotificationId = existingRaw.id,
@@ -198,6 +201,8 @@ class SignalIngestionService(
                                         manualReviewStatus = item.review,
                                         verificationStatus = "pending",
                                         parsingExplanation = (item.explanation.trimEnd('.') + " | Auto-parsed from edited message.").trim(),
+                                        resolvedContractSymbol = defaultOil,
+                                        resolvedProvider = if (defaultOil != null) "twelve_data" else null,
                                         updatedAt = nowIso
                                     )
                                 )
@@ -500,6 +505,10 @@ class SignalIngestionService(
                     OptionsContractHelper.formatIsoDate(parsedIngestHint.date)
                 } else null
 
+                val initialOilFeed = if (VerificationService.isOilFeedEligible(item.symbol, effectiveCategory)) {
+                    VerificationService.normalizeOilFeedId(core.getSetting("default_oil_feed")).ifBlank { null }
+                } else null
+
                 val signalId = core.insertSignal(
                     SignalEntity(
                         rawNotificationId = rawId,
@@ -524,6 +533,8 @@ class SignalIngestionService(
                         referenceEntryPrice = refEntryPrice,
                         resolvedUnderlying = initialResolvedUnderlying,
                         resolvedExpiryDate = initialResolvedExpiry,
+                        resolvedContractSymbol = initialOilFeed,
+                        resolvedProvider = if (initialOilFeed != null) "twelve_data" else null,
                         updatedAt = nowIso
                     )
                 )

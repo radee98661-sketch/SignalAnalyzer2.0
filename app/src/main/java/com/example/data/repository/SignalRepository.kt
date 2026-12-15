@@ -817,11 +817,26 @@ class SignalRepository(
             val safePips = rawPips.trim().toDoubleOrNull()?.coerceIn(1.0, 10000.0) ?: DefaultRulesEngine.DEFAULT_FOREX_SL_PIPS
             normalized["forex_default_sl_pips"] = DefaultRulesEngine.formatG(safePips)
         }
+        values["default_oil_feed"]?.let { rawOil ->
+            normalized["default_oil_feed"] = VerificationService.normalizeOilFeedId(rawOil)
+        }
         for ((k, v) in normalized) {
             core.upsertSetting(ApplicationSettingEntity(k, v, now))
         }
         invalidateCaches()
         eventBus.emit(AppEvent("server.status", null, "settings_updated", null, now))
+    }
+
+    suspend fun getDefaultOilFeed(): String =
+        VerificationService.normalizeOilFeedId(getSettings()["default_oil_feed"])
+
+    suspend fun setDefaultOilFeed(oilFeed: String): String {
+        val normalized = VerificationService.normalizeOilFeedId(oilFeed)
+        if (oilFeed.isNotBlank() && normalized.isBlank()) {
+            throw IllegalArgumentException("Unsupported crude oil feed: $oilFeed")
+        }
+        saveSettings(mapOf("default_oil_feed" to normalized))
+        return normalized
     }
 
     suspend fun reconcileStaleSchedules(): Int = verificationService.reconcileStaleSchedules()
@@ -3307,11 +3322,12 @@ class SignalRepository(
         val avgEntryChart = allEntriesChart.takeIf { it.isNotEmpty() }?.average()?.let { DefaultRulesEngine.roundValue(it, 6) }
         val rules = getDefaultSlRules()
         val (lotSize, lotSource) = verificationService.resolveDynamicLotSize(record, provider, resolvedSym, rules)
+        val oilFeedLabel = VerificationService.oilFeedDisplayLabel(cacheSym)
         return SignalChartData(
             signalId = signalId,
             symbol = record.symbol,
             resolvedSymbol = cacheSym,
-            tradingSymbol = instRow?.tradingSymbol,
+            tradingSymbol = instRow?.tradingSymbol ?: oilFeedLabel,
             provider = provider,
             direction = record.direction,
             notificationTime = sigDt.toString(),
@@ -3570,6 +3586,43 @@ class SignalRepository(
         }
         eventBus.emit(AppEvent("signal.changed", signalId, "expiry_updated", targetExpiry, now))
         return getSignalChart(signalId, refresh = reverify)
+    }
+
+    suspend fun selectOilFeedForSignal(
+        signalId: Long,
+        oilFeed: String,
+        reverify: Boolean = true,
+        setAsDefault: Boolean = false
+    ): SignalChartData? {
+        val core = db.coreDao()
+        val record = core.getSignalJoinedById(signalId) ?: return null
+        if (!VerificationService.isOilFeedEligible(record.symbol, record.category)) {
+            throw IllegalArgumentException("Crude oil feed switching is only supported for oil signals (USOIL / UKOIL / WTI / BRENT).")
+        }
+        val normalizedFeed = VerificationService.normalizeOilFeedId(oilFeed)
+        if (oilFeed.isNotBlank() && normalizedFeed.isBlank()) {
+            throw IllegalArgumentException("Unsupported crude oil feed: $oilFeed")
+        }
+        val now = TimeUtils.utcNowIso()
+        if (setAsDefault) {
+            core.upsertSetting(ApplicationSettingEntity("default_oil_feed", normalizedFeed, now))
+        }
+        core.updateSignalResolvedContract(
+            id = signalId,
+            resolvedUnderlying = record.resolvedUnderlying,
+            resolvedExpiryDate = record.resolvedExpiryDate,
+            resolvedContractSymbol = normalizedFeed.ifBlank { null },
+            resolvedProvider = if (normalizedFeed.isNotBlank()) "twelve_data" else null,
+            resolvedLotSize = record.resolvedLotSize,
+            resolvedLotSource = record.resolvedLotSource,
+            updatedAt = now
+        )
+        invalidateCaches(bumpVersion = true)
+        if (reverify) {
+            verificationService.processSignal(signalId, "manual")
+        }
+        eventBus.emit(AppEvent("signal.changed", signalId, "oil_feed_updated", normalizedFeed.ifBlank { "default" }, now))
+        return getSignalChart(signalId, refresh = false)
     }
 
     suspend fun getMultiStrikeCandidateSignals(

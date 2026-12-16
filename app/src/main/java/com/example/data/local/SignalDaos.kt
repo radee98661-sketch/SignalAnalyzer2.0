@@ -276,6 +276,9 @@ interface CoreDao {
     @Query("SELECT * FROM system_logs ORDER BY id DESC LIMIT 300")
     fun observeRecentSystemLogs(): Flow<List<SystemLogEntity>>
 
+    @Query("DELETE FROM system_logs WHERE id NOT IN (SELECT id FROM system_logs ORDER BY id DESC LIMIT :keepCount)")
+    suspend fun pruneOldSystemLogs(keepCount: Int = 500): Int
+
     // Raw Notifications
     @Query("SELECT id FROM raw_notifications WHERE notification_id = :notificationId LIMIT 1")
     suspend fun findRawIdByNotificationId(notificationId: String): Long?
@@ -870,6 +873,9 @@ interface CoreDao {
     @Query("SELECT * FROM synchronization_logs ORDER BY id DESC LIMIT 1")
     suspend fun getLatestSyncLog(): SynchronizationLogEntity?
 
+    @Query("DELETE FROM synchronization_logs WHERE id NOT IN (SELECT id FROM synchronization_logs ORDER BY id DESC LIMIT :keepCount)")
+    suspend fun pruneOldSyncLogs(keepCount: Int = 200): Int
+
     // Parsing runs
     @Insert
     suspend fun insertParsingRun(run: ParsingRunEntity): Long
@@ -1132,6 +1138,9 @@ interface MarketDao {
 
     @Query("SELECT * FROM api_request_log WHERE status <> 'success' AND requested_at >= :sinceIso ORDER BY id DESC LIMIT :limit")
     suspend fun getApiErrorsSince(sinceIso: String, limit: Int = 50): List<ApiRequestLogEntity>
+
+    @Query("DELETE FROM api_request_log WHERE id NOT IN (SELECT id FROM api_request_log ORDER BY id DESC LIMIT :keepCount)")
+    suspend fun pruneOldApiRequestLogs(keepCount: Int = 1000): Int
 }
 
 @Dao
@@ -1195,6 +1204,24 @@ interface VerificationDao {
             "AND (expires_at IS NULL OR expires_at > :nowIso) ORDER BY signal_start_at ASC, next_scheduled_at ASC LIMIT 75"
     )
     suspend fun getDueSchedules(nowIso: String): List<VerificationScheduleEntity>
+
+    @Query(
+        "SELECT MIN(next_scheduled_at) FROM verification_schedules WHERE status = 'scheduled' " +
+            "AND next_scheduled_at IS NOT NULL AND (expires_at IS NULL OR expires_at > :nowIso)"
+    )
+    suspend fun getNextScheduledAt(nowIso: String): String?
+
+    @Query(
+        "SELECT COUNT(*) FROM verification_schedules WHERE status = 'scheduled' " +
+            "AND (expires_at IS NULL OR expires_at > :nowIso)"
+    )
+    suspend fun countActiveScheduled(nowIso: String): Int
+
+    @Query(
+        "UPDATE verification_schedules SET next_scheduled_at = :nextAt, last_result = :lastResult, " +
+            "locked_at = NULL, updated_at = :updatedAt WHERE id = :scheduleId AND status = 'scheduled'"
+    )
+    suspend fun deferScheduleNextRun(scheduleId: Long, nextAt: String, lastResult: String, updatedAt: String): Int
 
     @Query(
         "UPDATE verification_schedules SET status = 'processing', locked_at = :nowIso, updated_at = :nowIso " +
@@ -1379,4 +1406,68 @@ interface SignalFormatTemplateDao {
     @Query("DELETE FROM signal_format_templates WHERE id = :id")
     suspend fun deleteTemplateById(id: Long): Int
 }
+
+@Dao
+interface PlaygroundDao {
+
+    @Query("SELECT * FROM signal_excursion_cache WHERE signal_id = :signalId LIMIT 1")
+    suspend fun getExcursionBySignalId(signalId: Long): SignalExcursionCacheEntity?
+
+    @Query("SELECT * FROM signal_excursion_cache ORDER BY signal_time ASC")
+    suspend fun getAllExcursions(): List<SignalExcursionCacheEntity>
+
+    @Query(
+        "SELECT * FROM signal_excursion_cache " +
+            "WHERE (:category = '' OR LOWER(category) = LOWER(:category)) " +
+            "AND (:symbol = '' OR UPPER(symbol) = UPPER(:symbol)) " +
+            "AND (:channel = '' OR LOWER(channel) = LOWER(:channel)) " +
+            "AND (:dateFrom = '' OR signal_time >= :dateFrom) " +
+            "AND (:dateTo = '' OR signal_time <= :dateTo) " +
+            "ORDER BY signal_time ASC"
+    )
+    suspend fun getFilteredExcursions(
+        category: String = "",
+        symbol: String = "",
+        channel: String = "",
+        dateFrom: String = "",
+        dateTo: String = ""
+    ): List<SignalExcursionCacheEntity>
+
+    @Query("SELECT signal_id FROM signal_excursion_cache")
+    suspend fun getCachedSignalIds(): List<Long>
+
+    @Query("SELECT COUNT(*) FROM signal_excursion_cache WHERE candle_count > 0")
+    suspend fun countCachedWithCandles(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertExcursion(entity: SignalExcursionCacheEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertExcursions(entities: List<SignalExcursionCacheEntity>)
+
+    @Query("DELETE FROM signal_excursion_cache WHERE signal_id = :signalId")
+    suspend fun deleteExcursionBySignalId(signalId: Long): Int
+
+    @Query("DELETE FROM signal_excursion_cache")
+    suspend fun clearAllExcursions(): Int
+
+    @Query("SELECT * FROM strategy_presets ORDER BY updated_at DESC, id DESC")
+    suspend fun getAllPresets(): List<StrategyPresetEntity>
+
+    @Query("SELECT * FROM strategy_presets ORDER BY updated_at DESC, id DESC")
+    fun observeAllPresets(): kotlinx.coroutines.flow.Flow<List<StrategyPresetEntity>>
+
+    @Query("SELECT * FROM strategy_presets WHERE id = :id LIMIT 1")
+    suspend fun getPresetById(id: Long): StrategyPresetEntity?
+
+    @Query("SELECT * FROM strategy_presets WHERE LOWER(TRIM(name)) = LOWER(TRIM(:name)) LIMIT 1")
+    suspend fun getPresetByNameIgnoreCase(name: String): StrategyPresetEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPreset(entity: StrategyPresetEntity): Long
+
+    @Query("DELETE FROM strategy_presets WHERE id = :id")
+    suspend fun deletePresetById(id: Long): Int
+}
+
 

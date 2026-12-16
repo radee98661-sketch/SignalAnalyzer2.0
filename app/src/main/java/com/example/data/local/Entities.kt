@@ -468,3 +468,114 @@ data class SignalFormatTemplateEntity(
     @ColumnInfo(name = "updated_at") val updatedAt: String
 )
 
+/**
+ * Pre-computed 1-minute candle excursion analytics and compact binary OHLC path cache
+ * for sub-300ms Strategy Playground replays without heavy RAM or raw SQLite candle scans.
+ */
+@Entity(
+    tableName = "signal_excursion_cache",
+    foreignKeys = [
+        ForeignKey(
+            entity = SignalEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["signal_id"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [
+        Index(value = ["category"], name = "idx_excursion_cat"),
+        Index(value = ["symbol"], name = "idx_excursion_sym"),
+        Index(value = ["channel"], name = "idx_excursion_chan"),
+        Index(value = ["signal_time"], name = "idx_excursion_time")
+    ]
+)
+data class SignalExcursionCacheEntity(
+    @PrimaryKey
+    @ColumnInfo(name = "signal_id") val signalId: Long,
+    val category: String,
+    val symbol: String,
+    val channel: String,
+    val direction: String,
+    @ColumnInfo(name = "signal_time") val signalTime: String,
+    @ColumnInfo(name = "entry_price") val entryPrice: Double,
+    @ColumnInfo(name = "stop_loss") val stopLoss: Double? = null,
+    @ColumnInfo(name = "targets_json") val targetsJson: String = "[]",
+    @ColumnInfo(name = "entry_mode") val entryMode: String = "limit",
+    @ColumnInfo(name = "resolved_provider") val resolvedProvider: String = "",
+    @ColumnInfo(name = "resolved_symbol") val resolvedSymbol: String = "",
+    @ColumnInfo(name = "lot_size") val lotSize: Double = 1.0,
+    @ColumnInfo(name = "pip_size") val pipSize: Double = 1.0,
+    val currency: String = "INR",
+    @ColumnInfo(name = "candle_count") val candleCount: Int = 0,
+    @ColumnInfo(name = "first_candle_time") val firstCandleTime: String? = null,
+    @ColumnInfo(name = "last_candle_time") val lastCandleTime: String? = null,
+    @ColumnInfo(name = "signal_updated_at") val signalUpdatedAt: String = "",
+    @ColumnInfo(name = "entry_hit") val entryHit: Int = 0,
+    @ColumnInfo(name = "mfe_pts") val mfePts: Double = 0.0,
+    @ColumnInfo(name = "mae_pts") val maePts: Double = 0.0,
+    @ColumnInfo(name = "mfe_pct") val mfePct: Double = 0.0,
+    @ColumnInfo(name = "mae_pct") val maePct: Double = 0.0,
+    @ColumnInfo(name = "mfe_pips") val mfePips: Double = 0.0,
+    @ColumnInfo(name = "mae_pips") val maePips: Double = 0.0,
+    @ColumnInfo(name = "tp1_hit") val tp1Hit: Int = 0,
+    @ColumnInfo(name = "tp2_hit") val tp2Hit: Int = 0,
+    @ColumnInfo(name = "tp3_hit") val tp3Hit: Int = 0,
+    @ColumnInfo(name = "sl_hit") val slHit: Int = 0,
+    @ColumnInfo(name = "tp1_reversed_to_entry") val tp1ReversedToEntry: Int = 0,
+    @ColumnInfo(name = "tp1_reversed_to_sl") val tp1ReversedToSl: Int = 0,
+    @ColumnInfo(name = "tp2_reversed_to_entry") val tp2ReversedToEntry: Int = 0,
+    @ColumnInfo(name = "tp2_reversed_to_sl") val tp2ReversedToSl: Int = 0,
+    @ColumnInfo(name = "tp3_reversed_to_entry") val tp3ReversedToEntry: Int = 0,
+    @ColumnInfo(name = "tp3_reversed_to_sl") val tp3ReversedToSl: Int = 0,
+    @ColumnInfo(name = "post_tp1_giveback_pts") val postTp1GivebackPts: Double? = null,
+    @ColumnInfo(name = "post_tp2_giveback_pts") val postTp2GivebackPts: Double? = null,
+    @ColumnInfo(name = "post_tp3_giveback_pts") val postTp3GivebackPts: Double? = null,
+    @ColumnInfo(name = "post_sl_overshoot_pts") val postSlOvershootPts: Double? = null,
+    @ColumnInfo(name = "post_sl_reversed_to_entry") val postSlReversedToEntry: Int = 0,
+    @ColumnInfo(name = "post_sl_reversed_to_tp1") val postSlReversedToTp1: Int = 0,
+    @ColumnInfo(name = "post_sl_reversed_to_tp2") val postSlReversedToTp2: Int = 0,
+    @ColumnInfo(name = "compact_bars_blob", typeAffinity = ColumnInfo.BLOB)
+    val compactBarsBlob: ByteArray = ByteArray(0),
+    @ColumnInfo(name = "computed_at") val computedAt: String = ""
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SignalExcursionCacheEntity) return false
+        return signalId == other.signalId &&
+            candleCount == other.candleCount &&
+            lastCandleTime == other.lastCandleTime &&
+            signalUpdatedAt == other.signalUpdatedAt &&
+            compactBarsBlob.contentEquals(other.compactBarsBlob)
+    }
+
+    override fun hashCode(): Int {
+        var result = signalId.hashCode()
+        result = 31 * result + candleCount
+        result = 31 * result + (lastCandleTime?.hashCode() ?: 0)
+        result = 31 * result + signalUpdatedAt.hashCode()
+        result = 31 * result + compactBarsBlob.contentHashCode()
+        return result
+    }
+}
+
+/**
+ * Saved Strategy Playground rule presets scoped to Global, Category, Symbol, or Channel,
+ * ready for re-loading or exporting as Live Auto-Trader rule JSON.
+ */
+@Entity(
+    tableName = "strategy_presets",
+    indices = [Index(value = ["name"], unique = true, name = "idx_strategy_presets_name")]
+)
+data class StrategyPresetEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val name: String,
+    @ColumnInfo(name = "scope_type") val scopeType: String = "global",
+    @ColumnInfo(name = "scope_value") val scopeValue: String = "",
+    val mode: String = "normal",
+    @ColumnInfo(name = "rules_json") val rulesJson: String = "{}",
+    @ColumnInfo(name = "summary_json") val summaryJson: String = "{}",
+    @ColumnInfo(name = "created_at") val createdAt: String,
+    @ColumnInfo(name = "updated_at") val updatedAt: String
+)
+
+

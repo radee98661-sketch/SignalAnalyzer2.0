@@ -23,6 +23,8 @@ import com.example.domain.parser.ExpectedSignalFields
 import com.example.domain.parser.FormatTemplateRuleSpec
 import com.example.domain.parser.LearnedTemplateDraft
 import com.example.domain.parser.SignalParser
+import com.example.data.repository.PlaygroundFilterSpec
+import com.example.domain.playground.PlaygroundRuleConfig
 import com.example.service.BackgroundHealthTracker
 import com.example.util.JsonUtils
 import io.ktor.http.ContentType
@@ -124,8 +126,10 @@ class LanDashboardServer(
                 get("/") { serveAsset(call, "index.html", ContentType.Text.Html) }
                 get("/style.css") { serveAsset(call, "style.css", ContentType.Text.CSS) }
                 get("/app.js") { serveAsset(call, "app.js", ContentType.Application.JavaScript) }
+                get("/playground.js") { serveAsset(call, "playground.js", ContentType.Application.JavaScript) }
                 get("/static/style.css") { serveAsset(call, "style.css", ContentType.Text.CSS) }
                 get("/static/app.js") { serveAsset(call, "app.js", ContentType.Application.JavaScript) }
+                get("/static/playground.js") { serveAsset(call, "playground.js", ContentType.Application.JavaScript) }
 
                 webSocket("/ws/events") {
                     val remoteHost = call.request.origin.remoteAddress
@@ -1402,6 +1406,95 @@ class LanDashboardServer(
                 ?: return@delete call.respondJsonError(HttpStatusCode.BadRequest, "Invalid template id.")
             val ok = repository.formatTemplates.deleteTemplate(id)
             if (!ok) return@delete call.respondJsonError(HttpStatusCode.NotFound, "Template not found.")
+            call.respondJson(JSONObject().put("ok", true))
+        }
+
+        // ---- Strategy Playground & Signal Lab API ----
+        get("/playground/filters") {
+            if (!call.requireAuth()) return@get
+            call.respondJson(repository.playground.getFiltersAndMeta())
+        }
+
+        post("/playground/simulate") {
+            if (!call.requireAuth()) return@post
+            val body = call.readJsonBody() ?: JSONObject()
+            val filter = PlaygroundFilterSpec.fromJson(body.optJSONObject("filter") ?: body)
+            val rules = PlaygroundRuleConfig.fromJson(body.optJSONObject("rules"))
+            val report = repository.playground.simulate(filter, rules)
+            call.respondJson(report.toJson())
+        }
+
+        post("/playground/cache/rebuild") {
+            if (!call.requireAuth()) return@post
+            val body = call.readJsonBody() ?: JSONObject()
+            val force = body.optBoolean("force", true)
+            val res = repository.playground.ensureCacheFresh(force = force)
+            call.respondJson(
+                JSONObject().apply {
+                    put("ok", true)
+                    put("rebuilt", res.rebuilt)
+                    put("total_signals", res.totalSignals)
+                    put("signals_with_candles", res.withCandles)
+                    put("signals_missing_candles", res.missingCandles)
+                    put("elapsed_ms", res.elapsedMs)
+                }
+            )
+        }
+
+        post("/playground/fetch-missing") {
+            if (!call.requireAuth()) return@post
+            val body = call.readJsonBody() ?: JSONObject()
+            val filter = PlaygroundFilterSpec.fromJson(body.optJSONObject("filter") ?: body)
+            val maxBatch = body.optInt("max_batch", 20).coerceIn(1, 50)
+            val res = repository.playground.fetchMissingCandles(filter, maxBatch)
+            call.respondJson(
+                JSONObject().apply {
+                    put("ok", true)
+                    put("attempted", res.attempted)
+                    put("fetched_with_candles", res.fetchedWithCandles)
+                    put("failed", res.failed)
+                    put("remaining_missing", res.remainingMissing)
+                }
+            )
+        }
+
+        get("/playground/presets") {
+            if (!call.requireAuth()) return@get
+            val items = repository.playground.listPresets()
+            call.respondJson(
+                JSONObject().put(
+                    "items",
+                    JSONArray().apply { items.forEach { put(repository.playground.presetToJson(it)) } }
+                )
+            )
+        }
+
+        post("/playground/presets") {
+            if (!call.requireAuth()) return@post
+            val body = call.readJsonBody() ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid JSON body.")
+            val name = body.optString("name", "").trim()
+            if (name.isEmpty()) {
+                return@post call.respondJsonError(HttpStatusCode.BadRequest, "Preset name is required.")
+            }
+            val scopeType = body.optString("scope_type", "global")
+            val scopeValue = body.optString("scope_value", "")
+            val rules = PlaygroundRuleConfig.fromJson(body.optJSONObject("rules"))
+            val summary = body.optJSONObject("summary")
+            val saved = repository.playground.savePreset(name, scopeType, scopeValue, rules, summary)
+            call.respondJson(
+                JSONObject().apply {
+                    put("ok", true)
+                    put("preset", repository.playground.presetToJson(saved))
+                }
+            )
+        }
+
+        delete("/playground/presets/{id}") {
+            if (!call.requireAuth()) return@delete
+            val id = call.parameters["id"]?.toLongOrNull()
+                ?: return@delete call.respondJsonError(HttpStatusCode.BadRequest, "Invalid preset id.")
+            val ok = repository.playground.deletePreset(id)
+            if (!ok) return@delete call.respondJsonError(HttpStatusCode.NotFound, "Preset not found.")
             call.respondJson(JSONObject().put("ok", true))
         }
 

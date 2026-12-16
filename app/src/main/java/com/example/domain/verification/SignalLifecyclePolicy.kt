@@ -165,4 +165,180 @@ object SignalLifecyclePolicy {
     fun formatIstTime(instant: Instant): String = IST_TIME_FMT.format(instant)
 
     fun formatIstDateLabel(dateIst: LocalDate): String = IST_DATE_LABEL_FMT.format(dateIst)
+
+    // -------------------------------------------------------------------------
+    // Market Session Hours & Battery-Saving Closed-Market Deferral
+    // -------------------------------------------------------------------------
+
+    const val POST_CLOSE_GRACE_MINUTES: Long = 5L
+
+    data class MarketSessionStatus(
+        val isOpen: Boolean,
+        val nextOpenAt: Instant? = null,
+        val lastCloseAt: Instant? = null,
+        val marketKey: String = "CRYPTO",
+        val label: String = "Market open"
+    )
+
+    /**
+     * Evaluates whether the trading venue for [category]/[symbol]/[optionType] is currently open
+     * (including a 5-minute post-close grace window so final closing candles are always verified).
+     *
+     * - Crypto: 24/7 always open
+     * - NSE Index/Stock Options: Mon–Fri 09:15–15:30 IST (+5m grace => 15:35 IST)
+     * - MCX Commodities: Mon–Fri 09:00–23:55 IST (+5m grace => 23:59:59 IST)
+     * - Forex: Sun 22:00 UTC → Fri 22:00 UTC (+5m grace => Fri 22:05 UTC)
+     */
+    fun marketSessionStatus(
+        now: Instant,
+        category: String?,
+        symbol: String?,
+        optionType: String?
+    ): MarketSessionStatus {
+        val catKey = DefaultRulesEngine.normalizeSlCategory(category, symbol, optionType)
+        return when (catKey) {
+            "OPTIONS", "STOCK_OPTIONS" -> {
+                val ist = now.atZone(IST_ZONE)
+                val dow = ist.dayOfWeek
+                val isWeekday = dow != java.time.DayOfWeek.SATURDAY && dow != java.time.DayOfWeek.SUNDAY
+                val openTime = LocalTime.of(9, 15)
+                val closeWithGrace = LocalTime.of(15, 30).plusMinutes(POST_CLOSE_GRACE_MINUTES)
+                val localTime = ist.toLocalTime()
+                if (isWeekday && !localTime.isBefore(openTime) && !localTime.isAfter(closeWithGrace)) {
+                    MarketSessionStatus(isOpen = true, marketKey = "NSE", label = "NSE open")
+                } else {
+                    val todayDate = ist.toLocalDate()
+                    val nextOpenDate = when {
+                        isWeekday && localTime.isBefore(openTime) -> todayDate
+                        else -> nextWeekday(todayDate.plusDays(1))
+                    }
+                    val lastCloseDate = when {
+                        isWeekday && localTime.isAfter(closeWithGrace) -> todayDate
+                        else -> previousWeekday(todayDate.minusDays(1))
+                    }
+                    val nextOpen = nextOpenDate.atTime(9, 16).atZone(IST_ZONE).toInstant()
+                    val lastClose = lastCloseDate.atTime(15, 30).atZone(IST_ZONE).toInstant()
+                    MarketSessionStatus(
+                        isOpen = false,
+                        nextOpenAt = nextOpen,
+                        lastCloseAt = lastClose,
+                        marketKey = "NSE",
+                        label = "NSE closed (opens ${formatIstCutoff(nextOpen)})"
+                    )
+                }
+            }
+
+            "MCX" -> {
+                val ist = now.atZone(IST_ZONE)
+                val dow = ist.dayOfWeek
+                val isWeekday = dow != java.time.DayOfWeek.SATURDAY && dow != java.time.DayOfWeek.SUNDAY
+                val openTime = LocalTime.of(9, 0)
+                val localTime = ist.toLocalTime()
+                if (isWeekday && !localTime.isBefore(openTime)) {
+                    MarketSessionStatus(isOpen = true, marketKey = "MCX", label = "MCX open")
+                } else {
+                    val todayDate = ist.toLocalDate()
+                    val nextOpenDate = when {
+                        isWeekday && localTime.isBefore(openTime) -> todayDate
+                        else -> nextWeekday(todayDate.plusDays(1))
+                    }
+                    val lastCloseDate = previousWeekday(todayDate.minusDays(1))
+                    val nextOpen = nextOpenDate.atTime(9, 1).atZone(IST_ZONE).toInstant()
+                    val lastClose = lastCloseDate.atTime(23, 55).atZone(IST_ZONE).toInstant()
+                    MarketSessionStatus(
+                        isOpen = false,
+                        nextOpenAt = nextOpen,
+                        lastCloseAt = lastClose,
+                        marketKey = "MCX",
+                        label = "MCX closed (opens ${formatIstCutoff(nextOpen)})"
+                    )
+                }
+            }
+
+            "FOREX" -> {
+                val utc = now.atZone(ZoneOffset.UTC)
+                val dow = utc.dayOfWeek
+                val t = utc.toLocalTime()
+                val fridayCloseGrace = LocalTime.of(22, 0).plusMinutes(POST_CLOSE_GRACE_MINUTES)
+                val sundayOpen = LocalTime.of(22, 0)
+                val isClosed = when (dow) {
+                    java.time.DayOfWeek.SATURDAY -> true
+                    java.time.DayOfWeek.FRIDAY -> t.isAfter(fridayCloseGrace)
+                    java.time.DayOfWeek.SUNDAY -> t.isBefore(sundayOpen)
+                    else -> false
+                }
+                if (!isClosed) {
+                    MarketSessionStatus(isOpen = true, marketKey = "FOREX", label = "Forex open")
+                } else {
+                    val daysToSunday = when (dow) {
+                        java.time.DayOfWeek.FRIDAY -> 2L
+                        java.time.DayOfWeek.SATURDAY -> 1L
+                        else -> 0L
+                    }
+                    val sundayDate = utc.toLocalDate().plusDays(daysToSunday)
+                    val fridayDate = sundayDate.minusDays(2)
+                    val nextOpen = sundayDate.atTime(22, 1).atZone(ZoneOffset.UTC).toInstant()
+                    val lastClose = fridayDate.atTime(22, 0).atZone(ZoneOffset.UTC).toInstant()
+                    MarketSessionStatus(
+                        isOpen = false,
+                        nextOpenAt = nextOpen,
+                        lastCloseAt = lastClose,
+                        marketKey = "FOREX",
+                        label = "Forex weekend close (opens ${formatIstCutoff(nextOpen)})"
+                    )
+                }
+            }
+
+            else -> MarketSessionStatus(isOpen = true, marketKey = "CRYPTO", label = "Crypto 24/7")
+        }
+    }
+
+    /**
+     * Returns true when a signal needs one final catch-up check after market close because it
+     * originated before the last market close and hasn't been verified after close yet.
+     */
+    fun needsPostCloseCatchUp(
+        session: MarketSessionStatus,
+        signalStart: Instant,
+        lastVerifiedAt: Instant?
+    ): Boolean {
+        if (session.isOpen) return false
+        val lastClose = session.lastCloseAt ?: return false
+        if (!signalStart.isBefore(lastClose)) return false
+        return lastVerifiedAt == null || lastVerifiedAt.isBefore(lastClose)
+    }
+
+    /**
+     * Pushes [candidateNext] forward to the next market open (+ deterministic jitter) if
+     * [candidateNext] lands inside a closed-market window.
+     */
+    fun deferIfMarketClosed(
+        candidateNext: Instant,
+        category: String?,
+        symbol: String?,
+        optionType: String?,
+        stableId: Long = 0L
+    ): Instant {
+        val status = marketSessionStatus(candidateNext, category, symbol, optionType)
+        if (status.isOpen || status.nextOpenAt == null) return candidateNext
+        val jitter = deterministicJitterSeconds(stableId)
+        val deferred = status.nextOpenAt.plusSeconds(jitter)
+        return if (deferred.isAfter(candidateNext)) deferred else candidateNext
+    }
+
+    private fun nextWeekday(start: LocalDate): LocalDate {
+        var d = start
+        while (d.dayOfWeek == java.time.DayOfWeek.SATURDAY || d.dayOfWeek == java.time.DayOfWeek.SUNDAY) {
+            d = d.plusDays(1)
+        }
+        return d
+    }
+
+    private fun previousWeekday(start: LocalDate): LocalDate {
+        var d = start
+        while (d.dayOfWeek == java.time.DayOfWeek.SATURDAY || d.dayOfWeek == java.time.DayOfWeek.SUNDAY) {
+            d = d.minusDays(1)
+        }
+        return d
+    }
 }

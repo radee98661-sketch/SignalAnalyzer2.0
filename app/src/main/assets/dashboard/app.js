@@ -4705,6 +4705,7 @@ function show(view) {
     integrations,
     signals: () => loadSignals(),
     multistrike: loadMultiStrikeView,
+    playground: () => (typeof window.loadPlaygroundView === 'function' ? window.loadPlaygroundView() : Promise.resolve()),
     analyzer: loadFormatTrainerView,
     market: async () => { await loadApiHealth(); await coverage(); updateProviderUI(); },
     analytics: loadAnalytics,

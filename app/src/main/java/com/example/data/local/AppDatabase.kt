@@ -34,9 +34,11 @@ import com.example.util.TimeUtils
         ParsingRunEntity::class,
         SystemLogEntity::class,
         InstrumentLotSizeEntity::class,
-        SignalFormatTemplateEntity::class
+        SignalFormatTemplateEntity::class,
+        SignalExcursionCacheEntity::class,
+        StrategyPresetEntity::class
     ],
-    version = 12,
+    version = 13,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -45,6 +47,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun verificationDao(): VerificationDao
     abstract fun channelGroupDao(): ChannelGroupDao
     abstract fun formatTemplateDao(): SignalFormatTemplateDao
+    abstract fun playgroundDao(): PlaygroundDao
 
     suspend fun initializeDefaults() {
         val dao = coreDao()
@@ -327,6 +330,83 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `signal_excursion_cache` (
+                        `signal_id` INTEGER NOT NULL PRIMARY KEY,
+                        `category` TEXT NOT NULL,
+                        `symbol` TEXT NOT NULL,
+                        `channel` TEXT NOT NULL,
+                        `direction` TEXT NOT NULL,
+                        `signal_time` TEXT NOT NULL,
+                        `entry_price` REAL NOT NULL,
+                        `stop_loss` REAL,
+                        `targets_json` TEXT NOT NULL DEFAULT '[]',
+                        `entry_mode` TEXT NOT NULL DEFAULT 'limit',
+                        `resolved_provider` TEXT NOT NULL DEFAULT '',
+                        `resolved_symbol` TEXT NOT NULL DEFAULT '',
+                        `lot_size` REAL NOT NULL DEFAULT 1.0,
+                        `pip_size` REAL NOT NULL DEFAULT 1.0,
+                        `currency` TEXT NOT NULL DEFAULT 'INR',
+                        `candle_count` INTEGER NOT NULL DEFAULT 0,
+                        `first_candle_time` TEXT,
+                        `last_candle_time` TEXT,
+                        `signal_updated_at` TEXT NOT NULL DEFAULT '',
+                        `entry_hit` INTEGER NOT NULL DEFAULT 0,
+                        `mfe_pts` REAL NOT NULL DEFAULT 0.0,
+                        `mae_pts` REAL NOT NULL DEFAULT 0.0,
+                        `mfe_pct` REAL NOT NULL DEFAULT 0.0,
+                        `mae_pct` REAL NOT NULL DEFAULT 0.0,
+                        `mfe_pips` REAL NOT NULL DEFAULT 0.0,
+                        `mae_pips` REAL NOT NULL DEFAULT 0.0,
+                        `tp1_hit` INTEGER NOT NULL DEFAULT 0,
+                        `tp2_hit` INTEGER NOT NULL DEFAULT 0,
+                        `tp3_hit` INTEGER NOT NULL DEFAULT 0,
+                        `sl_hit` INTEGER NOT NULL DEFAULT 0,
+                        `tp1_reversed_to_entry` INTEGER NOT NULL DEFAULT 0,
+                        `tp1_reversed_to_sl` INTEGER NOT NULL DEFAULT 0,
+                        `tp2_reversed_to_entry` INTEGER NOT NULL DEFAULT 0,
+                        `tp2_reversed_to_sl` INTEGER NOT NULL DEFAULT 0,
+                        `tp3_reversed_to_entry` INTEGER NOT NULL DEFAULT 0,
+                        `tp3_reversed_to_sl` INTEGER NOT NULL DEFAULT 0,
+                        `post_tp1_giveback_pts` REAL,
+                        `post_tp2_giveback_pts` REAL,
+                        `post_tp3_giveback_pts` REAL,
+                        `post_sl_overshoot_pts` REAL,
+                        `post_sl_reversed_to_entry` INTEGER NOT NULL DEFAULT 0,
+                        `post_sl_reversed_to_tp1` INTEGER NOT NULL DEFAULT 0,
+                        `post_sl_reversed_to_tp2` INTEGER NOT NULL DEFAULT 0,
+                        `compact_bars_blob` BLOB NOT NULL,
+                        `computed_at` TEXT NOT NULL DEFAULT '',
+                        FOREIGN KEY(`signal_id`) REFERENCES `signals`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `idx_excursion_cat` ON `signal_excursion_cache` (`category`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `idx_excursion_sym` ON `signal_excursion_cache` (`symbol`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `idx_excursion_chan` ON `signal_excursion_cache` (`channel`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `idx_excursion_time` ON `signal_excursion_cache` (`signal_time`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `strategy_presets` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `scope_type` TEXT NOT NULL DEFAULT 'global',
+                        `scope_value` TEXT NOT NULL DEFAULT '',
+                        `mode` TEXT NOT NULL DEFAULT 'normal',
+                        `rules_json` TEXT NOT NULL DEFAULT '{}',
+                        `summary_json` TEXT NOT NULL DEFAULT '{}',
+                        `created_at` TEXT NOT NULL,
+                        `updated_at` TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `idx_strategy_presets_name` ON `strategy_presets` (`name`)")
+            }
+        }
+
         private val performanceCallback = object : Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
@@ -360,7 +440,8 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_8_9,
                         MIGRATION_9_10,
                         MIGRATION_10_11,
-                        MIGRATION_11_12
+                        MIGRATION_11_12,
+                        MIGRATION_12_13
                     )
                     .fallbackToDestructiveMigration(false)
                     .build()

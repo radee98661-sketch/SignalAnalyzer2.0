@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Signal Analyzer — LAN Dashboard</title>
-  <link rel="stylesheet" href="/style.css?v=2.13">
+  <link rel="stylesheet" href="/style.css?v=2.14">
 </head>
 <body>
 <aside>
@@ -15,6 +15,7 @@
     <button data-view="integrations">Integrations &amp; API</button>
     <button data-view="signals">Signal Management</button>
     <button data-view="multistrike">Multi-Strike Compare</button>
+    <button data-view="playground">Strategy Playground</button>
     <button data-view="analyzer">Signal Analyzer</button>
     <button data-view="analytics">Channel Analytics</button>
     <button data-view="market">Market Data</button>
@@ -23,7 +24,7 @@
     <button data-view="logs">System Logs</button>
     <button data-view="notifications">Notification Log</button>
   </nav>
-  <p class="foot">Android Local-First • LAN v2.13</p>
+  <p class="foot">Android Local-First • LAN v2.14</p>
 </aside>
 
 <main>
@@ -1035,7 +1036,323 @@
       <div id="logs-table" class="table-wrap"></div>
     </article>
   </section>
+
+  <section id="playground" class="view">
+    <article class="pg-filter-card">
+      <div class="toolbar" style="margin-bottom:8px">
+        <div>
+          <h2 style="margin-bottom:3px">Strategy Playground &amp; Signal Lab</h2>
+          <p class="muted" style="margin:0;font-size:12px">1-minute candle replay, MFE/MAE excursion lab, Reverse/Fade simulator, dynamic trade rules &amp; statistical SL/TP recommender.</p>
+        </div>
+        <div class="actions">
+          <span id="pg-coverage-pill" class="pill badge-blue">Loading 1m cache...</span>
+          <span id="pg-speed-pill" class="pill badge-green" style="display:none">0 ms</span>
+          <button type="button" id="pg-mobile-rules-btn" class="pg-mobile-only primary">Rules &amp; Controls</button>
+          <button type="button" id="pg-fetch-missing-btn" class="ch-btn" title="Opt-in fetch for filtered signals lacking local 1m candles">Fetch Missing 1m</button>
+          <button type="button" id="pg-rebuild-cache-btn" class="ch-btn" title="Refresh pre-computed 1m excursion cache from local candles">Rebuild Cache</button>
+          <button type="button" id="pg-open-export-btn" class="primary">Export Preset to Live Auto-Trader</button>
+        </div>
+      </div>
+
+      <div id="pg-category-pills" class="category-filters" role="tablist" aria-label="Filter Playground by asset class"></div>
+
+      <div class="pg-filter-grid">
+        <label>Symbol
+          <select id="pg-filter-symbol"><option value="">All Symbols</option></select>
+        </label>
+        <label>Telegram Channel
+          <select id="pg-filter-channel"><option value="">All Channels</option></select>
+        </label>
+        <label>Date From
+          <input type="date" id="pg-filter-from">
+        </label>
+        <label>Date To
+          <input type="date" id="pg-filter-to">
+        </label>
+        <label>Feed Precision
+          <select id="pg-feed-mode" title="1m_candle is active; tick_precision adapter hook is ready for future tick feeds">
+            <option value="1m_candle">1m_candle (Local 1m OHLCV)</option>
+            <option value="tick_precision">tick_precision (Tick Adapter Hook)</option>
+          </select>
+        </label>
+        <div style="display:flex;gap:6px;align-items:flex-end">
+          <button type="button" id="pg-reset-filters-btn" class="ch-btn" style="height:38px">Reset Filters</button>
+        </div>
+      </div>
+      <div id="pg-status-banner" class="pg-status-banner" style="display:none"></div>
+    </article>
+
+    <div class="pg-shell">
+      <div id="pg-drawer-backdrop" class="pg-drawer-backdrop"></div>
+      <aside id="pg-controls-drawer" class="pg-controls-panel" aria-label="Rule Control Panel">
+        <div class="pg-controls-head">
+          <h3 style="margin:0;font-size:14px">Rule Controls</h3>
+          <div style="display:flex;gap:6px">
+            <button type="button" id="pg-reset-rules-btn" class="ch-btn" style="padding:4px 8px;font-size:11px">Reset</button>
+            <button type="button" id="pg-close-drawer-btn" class="ch-btn pg-mobile-only" style="padding:4px 8px">&#x2715;</button>
+          </div>
+        </div>
+
+        <div class="pg-ctrl-group">
+          <div class="pg-ctrl-title">1. Trading Mode</div>
+          <div class="pg-segmented" id="pg-mode-toggle">
+            <button type="button" data-mode="normal" class="active">Normal (Follow)</button>
+            <button type="button" data-mode="reverse">Reverse (Fade)</button>
+          </div>
+          <div id="pg-reverse-trigger-wrap" style="display:none;margin-top:8px">
+            <label>Reverse Entry Trigger
+              <select id="pg-reverse-trigger">
+                <option value="entry">Immediate Fade (at Original Entry)</option>
+                <option value="tp1">Target-Rejection Fade (after TP1)</option>
+                <option value="tp2">Target-Rejection Fade (after TP2)</option>
+                <option value="tp3">Target-Rejection Fade (after TP3)</option>
+                <option value="sl">SL-Breakout Continuation (at Original SL)</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="pg-ctrl-group">
+          <div class="pg-ctrl-head-row">
+            <span class="pg-ctrl-title">2. Custom SL / TP Levels</span>
+            <label class="pg-switch"><input type="checkbox" id="pg-override-sltp"><span>Override</span></label>
+          </div>
+          <div id="pg-sltp-fields" class="pg-subfields" style="display:none">
+            <label>Distance Unit
+              <select id="pg-override-unit">
+                <option value="points">Points</option>
+                <option value="pips">Pips (Forex)</option>
+                <option value="pct">Percent (%)</option>
+              </select>
+            </label>
+            <div class="pg-two-col">
+              <label>SL Distance<input type="number" id="pg-sl-dist" step="0.1" min="0" value="20"></label>
+              <label>TP1 Distance<input type="number" id="pg-tp1-dist" step="0.1" min="0" value="30"></label>
+              <label>TP2 Distance<input type="number" id="pg-tp2-dist" step="0.1" min="0" value="50"></label>
+              <label>TP3 Distance<input type="number" id="pg-tp3-dist" step="0.1" min="0" value="75"></label>
+            </div>
+          </div>
+        </div>
+
+        <div class="pg-ctrl-group">
+          <div class="pg-ctrl-head-row">
+            <span class="pg-ctrl-title">3. Pullback-to-Entry Exit</span>
+            <label class="pg-switch"><input type="checkbox" id="pg-pullback-enabled"><span>Enable</span></label>
+          </div>
+          <p class="pg-hint">If price moves in favor by +X (or TP1) then pulls back to Entry &plusmn; buffer, close immediately.</p>
+          <div id="pg-pullback-fields" class="pg-subfields" style="display:none">
+            <div class="pg-two-col">
+              <label>Arm Trigger
+                <select id="pg-pullback-arm-mode">
+                  <option value="tp1">After TP1 Hit</option>
+                  <option value="points">+Points</option>
+                  <option value="pips">+Pips</option>
+                  <option value="pct">+Percent (%)</option>
+                </select>
+              </label>
+              <label>Arm Distance (+X)
+                <input type="number" id="pg-pullback-arm-val" step="0.5" min="0" value="15">
+              </label>
+            </div>
+            <label>Entry Buffer (&plusmn; offset): <b id="pg-pullback-buf-lbl" class="mono">0</b>
+              <input type="range" id="pg-pullback-buf" min="-10" max="10" step="0.5" value="0">
+            </label>
+          </div>
+        </div>
+
+        <div class="pg-ctrl-group">
+          <div class="pg-ctrl-head-row">
+            <span class="pg-ctrl-title">4. No-SL Touch Re-Entry</span>
+            <label class="pg-switch"><input type="checkbox" id="pg-reentry-enabled"><span>Enable</span></label>
+          </div>
+          <p class="pg-hint">Re-enter on return to Entry if SL was never touched, up to K max cycles.</p>
+          <div id="pg-reentry-fields" class="pg-subfields" style="display:none">
+            <div class="pg-two-col">
+              <label>Arm Mode
+                <select id="pg-reentry-arm-mode">
+                  <option value="points">+Points</option>
+                  <option value="pips">+Pips</option>
+                  <option value="pct">+Percent (%)</option>
+                  <option value="tp1">After TP1</option>
+                </select>
+              </label>
+              <label>Arm Move (+X)
+                <input type="number" id="pg-reentry-arm-val" step="0.5" min="0" value="10">
+              </label>
+            </div>
+            <label>Max Re-Entries (K): <b id="pg-reentry-k-lbl" class="mono">2</b>
+              <input type="range" id="pg-reentry-k" min="1" max="5" step="1" value="2">
+            </label>
+          </div>
+        </div>
+
+        <div class="pg-ctrl-group">
+          <div class="pg-ctrl-title">5. Trailing SL &amp; Partial Booking</div>
+          <label class="pg-check-row"><input type="checkbox" id="pg-move-sl-tp1"> Move SL to Entry after TP1</label>
+          <label class="pg-check-row"><input type="checkbox" id="pg-trail-enabled"> Enable Trailing SL</label>
+          <div id="pg-trail-fields" class="pg-subfields" style="display:none">
+            <div class="pg-two-col">
+              <label>Trail Unit
+                <select id="pg-trail-unit">
+                  <option value="points">Points</option>
+                  <option value="pips">Pips</option>
+                  <option value="pct">Percent (%)</option>
+                </select>
+              </label>
+              <label>Trail Distance
+                <input type="number" id="pg-trail-val" step="0.5" min="0.1" value="15">
+              </label>
+            </div>
+          </div>
+          <div class="pg-three-col" style="margin-top:8px">
+            <label>TP1 %<input type="number" id="pg-split-tp1" min="0" max="100" step="5" value="100"></label>
+            <label>TP2 %<input type="number" id="pg-split-tp2" min="0" max="100" step="5" value="0"></label>
+            <label>TP3 %<input type="number" id="pg-split-tp3" min="0" max="100" step="5" value="0"></label>
+          </div>
+        </div>
+
+        <div class="pg-ctrl-group">
+          <div class="pg-ctrl-title">6. 1m Safeguards &amp; Friction</div>
+          <label>Same-Candle Tie-Breaker
+            <select id="pg-tie-breaker">
+              <option value="pessimistic">Pessimistic (SL hit first — Default)</option>
+              <option value="optimistic">Optimistic (TP hit first)</option>
+            </select>
+          </label>
+          <label class="pg-check-row" style="margin-top:6px"><input type="checkbox" id="pg-apply-friction" checked> Deduct Brokerage, Spread &amp; Slippage</label>
+          <details class="pg-friction-details">
+            <summary>Edit Asset Friction Profiles</summary>
+            <div id="pg-friction-editor" class="pg-friction-editor"></div>
+          </details>
+        </div>
+      </aside>
+
+      <div class="pg-workspace">
+        <!-- Side-by-Side KPI Comparison -->
+        <div id="pg-kpi-strip" class="pg-kpi-grid"></div>
+        <div id="pg-impact-ribbon" class="pg-impact-ribbon"></div>
+
+        <!-- Statistical SL/TP Recommender Card -->
+        <article id="pg-recommender-card" class="pg-rec-card"></article>
+
+        <!-- Dual Equity Curve Overlay -->
+        <article>
+          <div class="card-head-inline">
+            <div>
+              <h2 style="margin-bottom:2px">Equity Curve Overlay (Baseline vs. Simulated)</h2>
+              <span class="muted" style="font-size:11.5px">Cumulative net P&amp;L across chronologically ordered signals with 1-minute candle data.</span>
+            </div>
+            <div class="pg-legend">
+              <span><i class="pg-dot pg-dot-base"></i>Baseline (Original)</span>
+              <span><i class="pg-dot pg-dot-sim"></i>Simulated Rules</span>
+            </div>
+          </div>
+          <div class="pg-canvas-wrap">
+            <canvas id="pg-equity-canvas" height="240"></canvas>
+            <div id="pg-equity-tooltip" class="pg-tooltip" style="display:none"></div>
+          </div>
+        </article>
+
+        <!-- Excursion Analytics (MFE/MAE + Reversals + Stop-Hunt) -->
+        <article>
+          <div class="card-head-inline">
+            <div>
+              <h2 style="margin-bottom:2px">1-Minute Excursion &amp; Reversal Lab (MFE / MAE)</h2>
+              <span class="muted" style="font-size:11.5px">Post-TP giveback depth, reversal-to-breakeven/SL frequencies, and post-SL stop-hunt whipsaws.</span>
+            </div>
+          </div>
+          <div id="pg-excursion-summary" class="pg-exc-grid"></div>
+        </article>
+
+        <!-- MFE vs MAE Scatter + Giveback & Overshoot Histograms -->
+        <div class="grid">
+          <article>
+            <div class="card-head-inline">
+              <div>
+                <h2 style="margin-bottom:2px">MFE vs. MAE Scatter Plot</h2>
+                <span class="muted" style="font-size:11px">Hover any signal dot to inspect favorable vs. adverse travel</span>
+              </div>
+              <select id="pg-scatter-unit" style="padding:4px 8px;font-size:11px">
+                <option value="pts">Points</option>
+                <option value="pct">Percent (%)</option>
+                <option value="pips">Pips</option>
+              </select>
+            </div>
+            <div class="pg-canvas-wrap">
+              <canvas id="pg-scatter-canvas" height="230"></canvas>
+              <div id="pg-scatter-tooltip" class="pg-tooltip" style="display:none"></div>
+            </div>
+          </article>
+          <article>
+            <div class="card-head-inline">
+              <div>
+                <h2 style="margin-bottom:2px">Excursion Distribution Histograms</h2>
+                <span class="muted" style="font-size:11px">Post-TP1 giveback depth &amp; post-SL overshoot percentiles</span>
+              </div>
+            </div>
+            <div id="pg-histograms" class="pg-hist-stack"></div>
+          </article>
+        </div>
+
+        <!-- Saved Strategy Presets -->
+        <article>
+          <div class="card-head-inline">
+            <div>
+              <h2 style="margin-bottom:2px">Saved Strategy Presets</h2>
+              <span class="muted" style="font-size:11.5px">Stored locally in SQLite and exportable as Live Auto-Trader rule JSON.</span>
+            </div>
+            <button type="button" id="pg-save-preset-inline-btn" class="ch-btn">+ Save Current Rules</button>
+          </div>
+          <div id="pg-presets-list" class="pg-presets-grid"></div>
+        </article>
+
+        <!-- Simulated Trade Ledger -->
+        <article>
+          <div class="card-head-inline">
+            <div>
+              <h2 style="margin-bottom:2px">Simulated Signal Ledger</h2>
+              <span id="pg-ledger-sub" class="muted" style="font-size:11.5px"></span>
+            </div>
+          </div>
+          <div id="pg-ledger-table" class="table-wrap"></div>
+        </article>
+      </div>
+    </div>
+  </section>
 </main>
+
+<!-- Preset Export & Save Modal -->
+<div id="pg-preset-modal" class="auth-overlay hidden" role="dialog" aria-modal="true" aria-label="Export Strategy Preset">
+  <div class="auth-card" style="max-width:560px;width:94vw">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <h2 style="margin:0">Export Preset to Live Auto-Trader</h2>
+      <button type="button" id="pg-preset-modal-close" class="ch-btn">&#x2715;</button>
+    </div>
+    <p class="muted" style="font-size:12px;margin:0 0 12px">Save this winning rule configuration to your local preset database and copy or download the JSON for your live execution engine.</p>
+    <div class="form-grid" style="grid-template-columns:1fr 1fr;margin-bottom:10px">
+      <label>Preset Name
+        <input id="pg-preset-name" type="text" placeholder="e.g. NIFTY TP1 Fade + Trail">
+      </label>
+      <label>Scope
+        <select id="pg-preset-scope-type">
+          <option value="global">Global (All Signals)</option>
+          <option value="category">Current Asset Class</option>
+          <option value="symbol">Current Symbol</option>
+          <option value="channel">Current Telegram Channel</option>
+        </select>
+      </label>
+    </div>
+    <label style="margin-bottom:10px">Live Auto-Trader Rule JSON Preview
+      <textarea id="pg-preset-json-preview" readonly style="min-height:170px;font-family:var(--mono);font-size:11px"></textarea>
+    </label>
+    <div class="actions" style="justify-content:flex-end">
+      <button type="button" id="pg-preset-copy-btn" class="ch-btn">Copy JSON</button>
+      <button type="button" id="pg-preset-download-btn" class="ch-btn">Download .json</button>
+      <button type="button" id="pg-preset-save-btn" class="primary">Save Preset to DB</button>
+    </div>
+    <p id="pg-preset-modal-msg" class="green-txt" style="font-size:12px;margin:8px 0 0;min-height:16px"></p>
+  </div>
+</div>
 
 <div id="review-drawer-backdrop" class="review-drawer-backdrop">
   <aside id="review-drawer" class="review-drawer" aria-label="Quick Fix &amp; Review Drawer">
@@ -1072,6 +1389,7 @@
   </div>
 </div>
 
-<script src="/app.js?v=2.13"></script>
+<script src="/app.js?v=2.14"></script>
+<script src="/playground.js?v=2.14"></script>
 </body>
 </html>

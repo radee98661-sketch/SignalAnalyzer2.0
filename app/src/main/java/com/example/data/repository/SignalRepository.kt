@@ -617,6 +617,7 @@ class SignalRepository(
         runtimeCredentialsProvider = { readRuntimeAiCredentials() }
     )
     val formatTemplates = FormatTemplateRepository(db, eventBus, this.aiService, secretStore)
+    val playground = PlaygroundRepository(db, verificationService, eventBus)
 
     private suspend fun readRuntimeAiCredentials(): com.example.ai.RuntimeAiCredentials {
         val geminiSecrets = secretStore.getProviderSecrets("gemini_ai")

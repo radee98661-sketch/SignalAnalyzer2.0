@@ -63,6 +63,13 @@ import kotlin.math.abs
 
 import com.example.domain.verification.BreakevenConfig
 
+data class SchedulerSleepHint(
+    val sleepMs: Long,
+    val nextWakeAtIso: String? = null,
+    val activeScheduleCount: Int = 0,
+    val reason: String = "Idle"
+)
+
 data class ProcessSignalOutput(
     val signalId: Long,
     val status: String,
@@ -89,6 +96,13 @@ class VerificationService(
     private var lastSearchScripSample: List<String> = emptyList()
     private val inFlightFetches = ConcurrentHashMap<String, Deferred<Int>>()
     private val fyersAuthMutex = Mutex()
+    private val startupReconcileRan = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile
+    private var lastStaleReconcileMs: Long = 0L
+    @Volatile
+    private var lastStaleReconcileIstDate: LocalDate? = null
+    @Volatile
+    private var lastLogPruneMs: Long = 0L
 
     internal fun inFlightCount(): Int = inFlightFetches.size
 
@@ -3521,7 +3535,10 @@ class VerificationService(
         }
     }
 
-    suspend fun reconcileOnStartup() {
+    suspend fun reconcileOnStartup(force: Boolean = false) {
+        if (!force && !startupReconcileRan.compareAndSet(false, true)) {
+            return
+        }
         runCatching { repairPoisonedExpiryAndMcxLotRows() }
         runCatching { repairLotPriorityAndDefaultRulesV2() }
         runCatching { repairComexCategoryAndExpiredContractsV3() }
@@ -3531,9 +3548,99 @@ class VerificationService(
         val staleCutoff = now.minus(Duration.ofMinutes(5)).toString()
         val recovered = verDao.recoverStaleProcessingLeases(staleCutoff, nowIso)
         val reconciled = reconcileStaleSchedules(now)
+        lastStaleReconcileMs = System.currentTimeMillis()
+        lastStaleReconcileIstDate = SignalLifecyclePolicy.todayIst(now)
+        runCatching { pruneOldLogsIfDue() }
         if (recovered > 0 || reconciled > 0) {
             eventBus.emit(AppEvent("schedule.changed", null, "reconciled", "recovered=$recovered, reconciled=$reconciled", nowIso))
         }
+    }
+
+    /**
+     * Periodically caps diagnostic/sync log tables so SQLite stays compact and fast over weeks of use.
+     */
+    suspend fun pruneOldLogsIfDue(force: Boolean = false): Int {
+        val nowMs = System.currentTimeMillis()
+        if (!force && lastLogPruneMs > 0L && (nowMs - lastLogPruneMs) < LOG_PRUNE_INTERVAL_MS) {
+            return 0
+        }
+        lastLogPruneMs = nowMs
+        var deleted = 0
+        runCatching { deleted += db.coreDao().pruneOldSystemLogs(500) }
+        runCatching { deleted += db.coreDao().pruneOldSyncLogs(200) }
+        runCatching { deleted += db.marketDao().pruneOldApiRequestLogs(1000) }
+        return deleted
+    }
+
+    /**
+     * Computes exact event-driven sleep duration until the earliest scheduled verification job,
+     * capped at [maxSleepMs] (default 5 min) so stale-lease recovery and day-rollover hygiene still run.
+     */
+    suspend fun computeNextWakeHint(
+        now: Instant = Instant.now(),
+        maxSleepMs: Long = MAX_SCHEDULER_SLEEP_MS
+    ): SchedulerSleepHint {
+        val core = db.coreDao()
+        val autoEnabled = (core.getSetting("automatic_verification_enabled") ?: "true")
+            .equals("true", ignoreCase = true)
+        if (!autoEnabled) {
+            return SchedulerSleepHint(
+                sleepMs = maxSleepMs,
+                nextWakeAtIso = null,
+                activeScheduleCount = 0,
+                reason = "Auto-verification paused"
+            )
+        }
+        val verDao = db.verificationDao()
+        val nowIso = now.toString()
+        val activeCount = verDao.countActiveScheduled(nowIso)
+        if (activeCount <= 0) {
+            return SchedulerSleepHint(
+                sleepMs = maxSleepMs,
+                nextWakeAtIso = null,
+                activeScheduleCount = 0,
+                reason = "Event-driven sleep • waiting for new signals"
+            )
+        }
+        val nextIso = verDao.getNextScheduledAt(nowIso)
+        val nextInst = TimeUtils.parseUtcInstant(nextIso)
+            ?: return SchedulerSleepHint(
+                sleepMs = maxSleepMs,
+                nextWakeAtIso = null,
+                activeScheduleCount = activeCount,
+                reason = "Event-driven sleep • $activeCount scheduled"
+            )
+        val deltaMs = Duration.between(now, nextInst).toMillis()
+        if (deltaMs <= 0L) {
+            return SchedulerSleepHint(
+                sleepMs = 1_000L,
+                nextWakeAtIso = nextIso,
+                activeScheduleCount = activeCount,
+                reason = "Due now ($activeCount active)"
+            )
+        }
+        val cappedSleepMs = deltaMs.coerceIn(2_000L, maxSleepMs)
+        val label = when {
+            deltaMs >= 3_600_000L -> {
+                val hrs = deltaMs / 3_600_000L
+                val mins = (deltaMs % 3_600_000L) / 60_000L
+                "Event-driven sleep • next check in ${hrs}h ${mins}m ($activeCount queued)"
+            }
+            deltaMs >= 60_000L -> {
+                val mins = (deltaMs + 30_000L) / 60_000L
+                "Event-driven sleep • next check in ${mins}m ($activeCount queued)"
+            }
+            else -> {
+                val secs = (deltaMs / 1_000L).coerceAtLeast(1L)
+                "Next check in ${secs}s ($activeCount queued)"
+            }
+        }
+        return SchedulerSleepHint(
+            sleepMs = cappedSleepMs,
+            nextWakeAtIso = nextIso,
+            activeScheduleCount = activeCount,
+            reason = label
+        )
     }
 
     /**
@@ -3809,9 +3916,19 @@ class VerificationService(
 
         val batchNow = Instant.now()
         val nowIso = batchNow.toString()
-        // Recover stale crashed leases and demote/close any stale previous-day schedules before claiming jobs
+        // Recover stale crashed leases; throttle full stale-schedule scan to once per 5 min or IST day rollover
         verDao.recoverStaleProcessingLeases(batchNow.minus(Duration.ofMinutes(5)).toString(), nowIso)
-        reconcileStaleSchedules(batchNow)
+        val nowMs = System.currentTimeMillis()
+        val todayIst = SignalLifecyclePolicy.todayIst(batchNow)
+        if (lastStaleReconcileMs == 0L ||
+            (nowMs - lastStaleReconcileMs) >= STALE_RECONCILE_INTERVAL_MS ||
+            lastStaleReconcileIstDate != todayIst
+        ) {
+            reconcileStaleSchedules(batchNow)
+            lastStaleReconcileMs = nowMs
+            lastStaleReconcileIstDate = todayIst
+        }
+        runCatching { pruneOldLogsIfDue() }
 
         val fastPhaseMins = settings["verification_fast_phase_minutes"]?.toLongOrNull() ?: 60L
         val extendedIntervalMins = settings["verification_extended_interval_minutes"]?.toLongOrNull() ?: 60L
@@ -3836,9 +3953,35 @@ class VerificationService(
         val cooldownByProvider = mutableMapOf<String, Pair<Instant?, String?>>()
 
         // Partition due schedules using offline local provider detection so a cooled-down provider
-        // (e.g. Angel One 403 backoff) never starves healthy providers (e.g. Crypto/Forex).
+        // (e.g. Angel One 403 backoff) never starves healthy providers (e.g. Crypto/Forex),
+        // and automatically defer closed-market signals (NSE/MCX/Forex) until next open (Crypto stays 24/7).
         for (job in dueAll) {
             val rec = core.getSignalJoinedById(job.signalId)
+            if (rec != null) {
+                val session = SignalLifecyclePolicy.marketSessionStatus(
+                    now = batchNow,
+                    category = rec.category,
+                    symbol = rec.symbol,
+                    optionType = rec.optionType
+                )
+                if (!session.isOpen && session.nextOpenAt != null) {
+                    val sigStart = TimeUtils.parseUtcInstant(job.signalStartAt)
+                        ?: TimeUtils.notificationInstant(rec.notificationTime, rec.receivedAt)
+                    val lastVer = TimeUtils.parseUtcInstant(job.lastVerifiedAt)
+                    val allowFinalCatchUp = SignalLifecyclePolicy.needsPostCloseCatchUp(session, sigStart, lastVer)
+                    if (!allowFinalCatchUp) {
+                        val jitter = SignalLifecyclePolicy.deterministicJitterSeconds(job.signalId)
+                        val deferredAt = session.nextOpenAt.plusSeconds(jitter)
+                        verDao.deferScheduleNextRun(
+                            scheduleId = job.id,
+                            nextAt = deferredAt.toString(),
+                            lastResult = session.label,
+                            updatedAt = nowIso
+                        )
+                        continue
+                    }
+                }
+            }
             val (prov, sym) = if (rec != null) {
                 resolveSignalProvider(rec, allowNetworkResolution = false)
             } else {
@@ -3970,7 +4113,26 @@ class VerificationService(
                     val afterCooldown = cdExpiry.plusSeconds(10L + jitterSecs)
                     if (afterCooldown.isAfter(candidateNext)) candidateNext = afterCooldown
                 }
-                val safeNext = if (candidateNext.isBefore(firstCheckDt)) firstCheckDt else candidateNext
+                var safeNext = if (candidateNext.isBefore(firstCheckDt)) firstCheckDt else candidateNext
+                // Avoid waking the radio during closed market sessions (NSE/MCX/Forex) when already
+                // verified post-close or when scheduling future monitoring bars; Crypto remains 24/7.
+                if (record != null) {
+                    val nextSession = SignalLifecyclePolicy.marketSessionStatus(
+                        now = safeNext,
+                        category = record.category,
+                        symbol = record.symbol,
+                        optionType = record.optionType
+                    )
+                    if (!nextSession.isOpen && !SignalLifecyclePolicy.needsPostCloseCatchUp(nextSession, startDt, current)) {
+                        safeNext = SignalLifecyclePolicy.deferIfMarketClosed(
+                            candidateNext = safeNext,
+                            category = record.category,
+                            symbol = record.symbol,
+                            optionType = record.optionType,
+                            stableId = job.signalId
+                        )
+                    }
+                }
                 nextStatus = "scheduled"
                 nextTime = safeNext.toString()
             }
@@ -4573,6 +4735,10 @@ class VerificationService(
             }
             return out
         }
+
+        const val LOG_PRUNE_INTERVAL_MS = 6L * 60L * 60L * 1000L // 6 hours
+        const val MAX_SCHEDULER_SLEEP_MS = 5L * 60L * 1000L      // 5 minutes
+        const val STALE_RECONCILE_INTERVAL_MS = 5L * 60L * 1000L // 5 minutes
 
         val TERMINAL_STATUSES = setOf("stop_loss_hit", "ambiguous", "entry_not_hit", "missed_entry_tp", "missed_entry_sl", "manual_review", "breakeven_closed", "missed_reentry")
         val INDEX_BFO = setOf("SENSEX", "BANKEX")

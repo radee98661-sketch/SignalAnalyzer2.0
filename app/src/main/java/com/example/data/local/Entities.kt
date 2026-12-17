@@ -197,6 +197,10 @@ data class SynchronizationLogEntity(
             value = ["provider", "symbol", "timeframe", "candle_time"],
             unique = true,
             name = "idx_candles_lookup"
+        ),
+        Index(
+            value = ["provider", "symbol", "interval", "candle_timestamp"],
+            name = "idx_candles_prov_sym_int_ts"
         )
     ]
 )

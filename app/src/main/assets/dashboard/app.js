@@ -841,7 +841,7 @@ class CandlestickChartController {
   }
 
   _rebuildDerivedSeries() {
-    this.candleTimesMs = this.candles.map(c => new Date(c.candle_timestamp).getTime());
+    this.candleTimesMs = this.candles.map(c => (typeof c._tsMs === 'number' ? c._tsMs : new Date(c.candle_timestamp).getTime()));
     this.markers = [];
     this.markersByIdx = new Map();
     const addMarker = (idx, label, color, price, detailText) => {
@@ -1440,6 +1440,57 @@ async function loadSignalExpiries(signalId, force = false) {
   }
 }
 
+function normalizeChartData(chart) {
+  if (!chart || typeof chart !== 'object') return chart;
+  if (!Array.isArray(chart.candles) && Array.isArray(chart.candles_compact)) {
+    const arr = chart.candles_compact;
+    const expanded = new Array(arr.length);
+    for (let i = 0; i < arr.length; i++) {
+      const row = arr[i];
+      const rawTs = row[0];
+      const isNum = typeof rawTs === 'number';
+      const tsMs = isNum ? rawTs : new Date(rawTs).getTime();
+      const iso = isNum ? new Date(tsMs).toISOString().replace('.000Z', 'Z') : String(rawTs || '');
+      expanded[i] = {
+        candle_timestamp: iso,
+        _tsMs: tsMs,
+        open: row[1],
+        high: row[2],
+        low: row[3],
+        close: row[4],
+        volume: row[5] ?? 0
+      };
+    }
+    chart.candles = expanded;
+  }
+  return chart;
+}
+
+function buildSignalQueryParams(extra = {}) {
+  const qp = new URLSearchParams();
+  Object.entries(sf).forEach(([k, v]) => {
+    if (v !== '' && v != null) qp.set(k, String(v));
+  });
+  Object.entries(extra).forEach(([k, v]) => {
+    if (v !== '' && v != null) qp.set(k, String(v));
+  });
+  return qp;
+}
+
+async function refreshSignalsSummaryInBackground() {
+  try {
+    signalsPageCache.clear();
+    const qp = buildSignalQueryParams();
+    const searchTrim = signalSearchQuery.trim();
+    if (searchTrim) qp.set('search', searchTrim);
+    const summary = await api('/api/v1/signals/summary?' + qp.toString());
+    if (summary && typeof summary === 'object') {
+      lastSignalsSummary = summary;
+      renderSignalsPnlSummary(summary);
+    }
+  } catch (_) {}
+}
+
 async function loadCardChart(signalId, forceRefreshOrOpts = false) {
   const opts = typeof forceRefreshOrOpts === 'boolean'
     ? { forceRefresh: forceRefreshOrOpts, silent: false, preserveViewport: true }
@@ -1471,11 +1522,34 @@ async function loadCardChart(signalId, forceRefreshOrOpts = false) {
 
   const task = (async () => {
     try {
-      if (opts.forceRefresh) await api(`/api/v1/signals/${signalId}/verify`, { method: 'POST' });
-      const data = await api(`/api/v1/signals/${signalId}/chart`);
-      chartCache.set(signalId, data);
+      let data;
+      let freshSigObj = sigObj;
+      if (opts.forceRefresh) {
+        const qp = new URLSearchParams();
+        if (sf.pnl_basis) qp.set('pnl_basis', sf.pnl_basis);
+        if (sf.entry_mode) qp.set('entry_mode', sf.entry_mode);
+        if (sf.execution_mode) qp.set('execution_mode', sf.execution_mode);
+        qp.set('compact', '1');
+        const res = await api(`/api/v1/signals/${signalId}/verify-and-chart?${qp.toString()}`, { method: 'POST' });
+        data = normalizeChartData(res?.chart);
+        if (res?.signal && res.signal.id) {
+          freshSigObj = res.signal;
+          signalFullCache.set(signalId, freshSigObj);
+          const idx = lastSignalsData.findIndex(x => x.id === signalId);
+          if (idx >= 0) lastSignalsData[idx] = freshSigObj;
+          const cardEl = document.querySelector(`.signal-card[data-card-id="${signalId}"]`);
+          if (cardEl) {
+            patchSignalCardInPlace(cardEl, freshSigObj);
+            cardSignatures.set(signalId, computeCardSignature(freshSigObj, sf.pnl_basis));
+            cardChartSignatures.set(signalId, computeCardChartSignature(freshSigObj));
+          }
+        }
+      } else {
+        data = normalizeChartData(await api(`/api/v1/signals/${signalId}/chart?compact=1`));
+        freshSigObj = lastSignalsData.find(x => x.id === signalId) || sigObj;
+      }
+      if (data) chartCache.set(signalId, data);
       if (ctrl.destroyed || !expandedSignals.has(signalId)) return;
-      const freshSigObj = lastSignalsData.find(x => x.id === signalId) || sigObj;
       ctrl.updateData(data, freshSigObj, { preserveViewport: opts.preserveViewport !== false });
     } catch (e) {
       if (!ctrl.destroyed) ctrl.setError(e.message);
@@ -1808,9 +1882,8 @@ function bindCardBodyEvents(card, id) {
     refreshBtn.onclick = e => {
       e.stopPropagation();
       busy(refreshBtn, 'Fetching...', async () => {
-        signalFullCache.delete(id);
         await loadCardChart(id, { forceRefresh: true, silent: false, preserveViewport: true });
-        await loadSignals({ skipChartRefresh: true });
+        refreshSignalsSummaryInBackground();
       });
     };
   }
@@ -3398,6 +3471,82 @@ function applySignalFiltersMeta(f) {
   renderActiveFilterChips();
 }
 
+function renderSignalsPnlSummary(summary) {
+  const sumHost = $('#signals-pnl-summary');
+  if (!sumHost || !summary) return;
+  const execMode = summary.execution_mode || sf.execution_mode || 'standard';
+  const loadedCount = lastSignalsData.length;
+  const sumSig = `${summary.basis}|${summary.entry_mode}|${execMode}|${loadedCount}|${summary.total_signals}|${summary.win_rate}|${summary.tp1_hits}|${summary.tp2_hits}|${summary.tp3_hits}|${summary.tp_then_sl_hits}|${summary.sl_only_hits}|${summary.active_monitoring}|${summary.breakeven_cycles || 0}|${summary.avg_breakeven_confidence ?? ''}|${summary.pnl_inr}|${summary.pnl_usd}|${summary.avg_entry_pnl_inr}|${summary.avg_entry_pnl_usd}`;
+  if (sumSig === lastSummarySignature) return;
+  lastSummarySignature = sumSig;
+  const basisLbl = { tp1: 'TP1', tp2: 'TP2', tp3: 'TP3', highest_tp: 'Best TP' }[summary.basis] || 'TP1';
+  const entryLbl = { combined: 'Default', avg: 'Avg Entry', entry1: 'Entry 1', entry2: 'Entry 2' }[summary.entry_mode] || 'Default';
+  const execLbl = { standard: 'Standard', breakeven: 'BE + Re-Entry', breakeven_strict_manual: 'Strict Manual BE' }[execMode] || 'Standard';
+  const inrCls = Number(summary.pnl_inr || 0) >= 0 ? 'green-txt' : 'red';
+  const usdCls = Number(summary.pnl_usd || 0) >= 0 ? 'green-txt' : 'red';
+  const avgParts = [
+    Number(summary.avg_entry_pnl_inr || 0) !== 0 ? fmtPnl(summary.avg_entry_pnl_inr, 'INR') : null,
+    Number(summary.avg_entry_pnl_usd || 0) !== 0 ? fmtPnl(summary.avg_entry_pnl_usd, 'USD') : null
+  ].filter(Boolean).join(' / ');
+  const e1Parts = [
+    Number(summary.entry1_pnl_inr || 0) !== 0 ? fmtPnl(summary.entry1_pnl_inr, 'INR') : null,
+    Number(summary.entry1_pnl_usd || 0) !== 0 ? fmtPnl(summary.entry1_pnl_usd, 'USD') : null
+  ].filter(Boolean).join(' / ');
+  const e2Parts = [
+    Number(summary.entry2_pnl_inr || 0) !== 0 ? fmtPnl(summary.entry2_pnl_inr, 'INR') : null,
+    Number(summary.entry2_pnl_usd || 0) !== 0 ? fmtPnl(summary.entry2_pnl_usd, 'USD') : null
+  ].filter(Boolean).join(' / ');
+  const sigCountHtml = signalsHasMore
+    ? `<span><b>${esc(loadedCount)}</b> / <b>${esc(summary.total_signals)}</b> sigs</span>`
+    : `<span><b>${esc(summary.total_signals)}</b> sigs</span>`;
+  sumHost.innerHTML = `
+    <div class="pnl-summary-metrics">
+      ${sigCountHtml}
+      <span>Win <b class="${Number(summary.win_rate) >= 50 ? 'green-txt' : ''}">${esc(summary.win_rate)}%</b></span>
+      <button type="button" id="cycle-entry-mode-btn" class="basis-cycle-pill">Entry: ${esc(entryLbl)} &#x21BB;</button>
+      <button type="button" id="cycle-pnl-basis-btn" class="basis-cycle-pill">Basis: ${esc(basisLbl)} &#x21BB;</button>
+      <button type="button" id="cycle-execution-mode-btn" class="basis-cycle-pill">${esc(execLbl)} &#x21BB;</button>
+      <span>TP1:<b>${esc(summary.tp1_hits)}</b></span>
+      <span>TP2:<b>${esc(summary.tp2_hits)}</b></span>
+      <span>TP3:<b>${esc(summary.tp3_hits)}</b></span>
+      <span>TP→SL:<b>${esc(summary.tp_then_sl_hits)}</b></span>
+      <span>SL:<b>${esc(summary.sl_only_hits)}</b></span>
+      <span>Active:<b>${esc(summary.active_monitoring)}</b></span>
+      ${Number(summary.breakeven_cycles || 0) > 0 ? `<span>BE:<b>${esc(summary.breakeven_cycles)}</b>${summary.avg_breakeven_confidence != null ? ` (${esc(summary.breakeven_confidence_tier || '')} ${esc(summary.avg_breakeven_confidence)})` : ''}</span>` : ''}
+      ${avgParts ? `<span class="muted">Avg: <b>${esc(avgParts)}</b></span>` : ''}
+      ${e1Parts ? `<span class="muted">E1: <b>${esc(e1Parts)}</b></span>` : ''}
+      ${e2Parts ? `<span class="muted">E2: <b>${esc(e2Parts)}</b></span>` : ''}
+    </div>
+    <div class="pnl-summary-totals">
+      <span class="${inrCls}">${esc(fmtPnl(summary.pnl_inr, 'INR'))}</span>
+      ${Number(summary.pnl_usd || 0) !== 0 ? `<span class="${usdCls}">${esc(fmtPnl(summary.pnl_usd, 'USD'))}</span>` : ''}
+    </div>`;
+  const cycleEntryBtn = $('#cycle-entry-mode-btn');
+  if (cycleEntryBtn) {
+    cycleEntryBtn.onclick = () => {
+      const order = ['combined', 'avg', 'entry1', 'entry2'];
+      sf.entry_mode = order[(order.indexOf(sf.entry_mode) + 1) % order.length];
+      loadSignals();
+    };
+  }
+  const cycleBtn = $('#cycle-pnl-basis-btn');
+  if (cycleBtn) {
+    cycleBtn.onclick = () => {
+      const order = ['tp1', 'tp2', 'tp3', 'highest_tp'];
+      sf.pnl_basis = order[(order.indexOf(sf.pnl_basis) + 1) % order.length];
+      loadSignals();
+    };
+  }
+  const cycleExecBtn = $('#cycle-execution-mode-btn');
+  if (cycleExecBtn) {
+    cycleExecBtn.onclick = () => {
+      const order = ['standard', 'breakeven', 'breakeven_strict_manual'];
+      sf.execution_mode = order[(order.indexOf(sf.execution_mode) + 1) % order.length];
+      loadSignals();
+    };
+  }
+}
+
 async function loadSignals(options = {}) {
   const isAppend = Boolean(options.append);
   const seq = isAppend ? signalsLoadSeq : ++signalsLoadSeq;
@@ -3507,81 +3656,7 @@ async function loadSignals(options = {}) {
     revBtn.style.display = reviewCount > 0 ? 'inline-flex' : 'none';
   }
 
-  const sumHost = $('#signals-pnl-summary');
-  if (sumHost && summary) {
-    const execMode = summary.execution_mode || sf.execution_mode || 'standard';
-    const loadedCount = lastSignalsData.length;
-    const sumSig = `${summary.basis}|${summary.entry_mode}|${execMode}|${loadedCount}|${summary.total_signals}|${summary.win_rate}|${summary.tp1_hits}|${summary.tp2_hits}|${summary.tp3_hits}|${summary.tp_then_sl_hits}|${summary.sl_only_hits}|${summary.active_monitoring}|${summary.breakeven_cycles || 0}|${summary.avg_breakeven_confidence ?? ''}|${summary.pnl_inr}|${summary.pnl_usd}|${summary.avg_entry_pnl_inr}|${summary.avg_entry_pnl_usd}`;
-    if (sumSig !== lastSummarySignature) {
-      lastSummarySignature = sumSig;
-      const basisLbl = { tp1: 'TP1', tp2: 'TP2', tp3: 'TP3', highest_tp: 'Best TP' }[summary.basis] || 'TP1';
-      const entryLbl = { combined: 'Default', avg: 'Avg Entry', entry1: 'Entry 1', entry2: 'Entry 2' }[summary.entry_mode] || 'Default';
-      const execLbl = { standard: 'Standard', breakeven: 'BE + Re-Entry', breakeven_strict_manual: 'Strict Manual BE' }[execMode] || 'Standard';
-      const inrCls = Number(summary.pnl_inr || 0) >= 0 ? 'green-txt' : 'red';
-      const usdCls = Number(summary.pnl_usd || 0) >= 0 ? 'green-txt' : 'red';
-      const avgParts = [
-        Number(summary.avg_entry_pnl_inr || 0) !== 0 ? fmtPnl(summary.avg_entry_pnl_inr, 'INR') : null,
-        Number(summary.avg_entry_pnl_usd || 0) !== 0 ? fmtPnl(summary.avg_entry_pnl_usd, 'USD') : null
-      ].filter(Boolean).join(' / ');
-      const e1Parts = [
-        Number(summary.entry1_pnl_inr || 0) !== 0 ? fmtPnl(summary.entry1_pnl_inr, 'INR') : null,
-        Number(summary.entry1_pnl_usd || 0) !== 0 ? fmtPnl(summary.entry1_pnl_usd, 'USD') : null
-      ].filter(Boolean).join(' / ');
-      const e2Parts = [
-        Number(summary.entry2_pnl_inr || 0) !== 0 ? fmtPnl(summary.entry2_pnl_inr, 'INR') : null,
-        Number(summary.entry2_pnl_usd || 0) !== 0 ? fmtPnl(summary.entry2_pnl_usd, 'USD') : null
-      ].filter(Boolean).join(' / ');
-      const sigCountHtml = signalsHasMore
-        ? `<span><b>${esc(loadedCount)}</b> / <b>${esc(summary.total_signals)}</b> sigs</span>`
-        : `<span><b>${esc(summary.total_signals)}</b> sigs</span>`;
-      sumHost.innerHTML = `
-        <div class="pnl-summary-metrics">
-          ${sigCountHtml}
-          <span>Win <b class="${Number(summary.win_rate) >= 50 ? 'green-txt' : ''}">${esc(summary.win_rate)}%</b></span>
-          <button type="button" id="cycle-entry-mode-btn" class="basis-cycle-pill">Entry: ${esc(entryLbl)} &#x21BB;</button>
-          <button type="button" id="cycle-pnl-basis-btn" class="basis-cycle-pill">Basis: ${esc(basisLbl)} &#x21BB;</button>
-          <button type="button" id="cycle-execution-mode-btn" class="basis-cycle-pill">${esc(execLbl)} &#x21BB;</button>
-          <span>TP1:<b>${esc(summary.tp1_hits)}</b></span>
-          <span>TP2:<b>${esc(summary.tp2_hits)}</b></span>
-          <span>TP3:<b>${esc(summary.tp3_hits)}</b></span>
-          <span>TP→SL:<b>${esc(summary.tp_then_sl_hits)}</b></span>
-          <span>SL:<b>${esc(summary.sl_only_hits)}</b></span>
-          <span>Active:<b>${esc(summary.active_monitoring)}</b></span>
-          ${Number(summary.breakeven_cycles || 0) > 0 ? `<span>BE:<b>${esc(summary.breakeven_cycles)}</b>${summary.avg_breakeven_confidence != null ? ` (${esc(summary.breakeven_confidence_tier || '')} ${esc(summary.avg_breakeven_confidence)})` : ''}</span>` : ''}
-          ${avgParts ? `<span class="muted">Avg: <b>${esc(avgParts)}</b></span>` : ''}
-          ${e1Parts ? `<span class="muted">E1: <b>${esc(e1Parts)}</b></span>` : ''}
-          ${e2Parts ? `<span class="muted">E2: <b>${esc(e2Parts)}</b></span>` : ''}
-        </div>
-        <div class="pnl-summary-totals">
-          <span class="${inrCls}">${esc(fmtPnl(summary.pnl_inr, 'INR'))}</span>
-          ${Number(summary.pnl_usd || 0) !== 0 ? `<span class="${usdCls}">${esc(fmtPnl(summary.pnl_usd, 'USD'))}</span>` : ''}
-        </div>`;
-      const cycleEntryBtn = $('#cycle-entry-mode-btn');
-      if (cycleEntryBtn) {
-        cycleEntryBtn.onclick = () => {
-          const order = ['combined', 'avg', 'entry1', 'entry2'];
-          sf.entry_mode = order[(order.indexOf(sf.entry_mode) + 1) % order.length];
-          loadSignals();
-        };
-      }
-      const cycleBtn = $('#cycle-pnl-basis-btn');
-      if (cycleBtn) {
-        cycleBtn.onclick = () => {
-          const order = ['tp1', 'tp2', 'tp3', 'highest_tp'];
-          sf.pnl_basis = order[(order.indexOf(sf.pnl_basis) + 1) % order.length];
-          loadSignals();
-        };
-      }
-      const cycleExecBtn = $('#cycle-execution-mode-btn');
-      if (cycleExecBtn) {
-        cycleExecBtn.onclick = () => {
-          const order = ['standard', 'breakeven', 'breakeven_strict_manual'];
-          sf.execution_mode = order[(order.indexOf(sf.execution_mode) + 1) % order.length];
-          loadSignals();
-        };
-      }
-    }
-  }
+  renderSignalsPnlSummary(summary);
 
   const visibleData = getFilteredVisibleSignals();
   renderSignalTable(visibleData, options);

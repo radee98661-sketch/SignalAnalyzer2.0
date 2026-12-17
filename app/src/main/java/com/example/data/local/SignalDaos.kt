@@ -907,6 +907,19 @@ interface MarketDao {
     ): List<MarketCandleEntity>
 
     @Query(
+        "SELECT candle_timestamp FROM market_candles WHERE provider = :provider AND symbol = :symbol " +
+            "AND interval IN (:intervals) AND candle_timestamp >= :startIso " +
+            "ORDER BY candle_timestamp ASC LIMIT 1 OFFSET :offset"
+    )
+    suspend fun getNthCandleTimestampSince(
+        provider: String,
+        symbol: String,
+        startIso: String,
+        offset: Int,
+        intervals: List<String> = ONE_MINUTE_INTERVALS
+    ): String?
+
+    @Query(
         "SELECT MIN(candle_timestamp) AS minTs, MAX(candle_timestamp) AS maxTs " +
             "FROM market_candles WHERE provider = :provider AND symbol = :symbol AND interval IN (:intervals)"
     )

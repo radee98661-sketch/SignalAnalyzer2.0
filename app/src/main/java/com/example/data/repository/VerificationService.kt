@@ -78,7 +78,14 @@ data class ProcessSignalOutput(
     val pnlAmount: Double = 0.0,
     val pnlCurrency: String = "INR",
     val tradesCount: Int = 0,
-    val timeline: VerificationTimeline? = null
+    val timeline: VerificationTimeline? = null,
+    val resolvedProvider: String? = null,
+    val resolvedCacheSymbol: String? = null,
+    val resolvedContractSymbol: String? = null,
+    val resolvedTradingSymbol: String? = null,
+    val lotSize: Double? = null,
+    val lotSizeSource: String? = null,
+    val chartCandles: List<Candle>? = null
 )
 
 class VerificationService(
@@ -95,6 +102,7 @@ class VerificationService(
     private var lastMasterError: String? = null
     private var lastSearchScripSample: List<String> = emptyList()
     private val inFlightFetches = ConcurrentHashMap<String, Deferred<Int>>()
+    private val emptyRangeCache = ConcurrentHashMap<String, Instant>()
     private val fyersAuthMutex = Mutex()
     private val startupReconcileRan = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile
@@ -192,16 +200,17 @@ class VerificationService(
     private fun isProviderConfiguredAndReady(provider: String): Boolean =
         isProviderConfigured(provider) && activeProviderCooldown(provider).first == null
 
-    suspend fun resolveBreakevenConfig(): BreakevenConfig {
-        val core = db.coreDao()
-        val enabled = core.getSetting("breakeven_enabled")?.trim()?.equals("true", ignoreCase = true) ?: false
+    suspend fun resolveBreakevenConfig(preloadedSettings: Map<String, String>? = null): BreakevenConfig {
+        val enabledRaw = if (preloadedSettings != null) preloadedSettings["breakeven_enabled"] else db.coreDao().getSetting("breakeven_enabled")
+        val enabled = enabledRaw?.trim()?.equals("true", ignoreCase = true) ?: false
         if (!enabled) return BreakevenConfig(enabled = false)
-        val triggerMode = core.getSetting("breakeven_trigger_mode")?.trim()?.lowercase(Locale.US)?.ifBlank { "tp1_ratio" } ?: "tp1_ratio"
-        val rawVal = core.getSetting("breakeven_threshold_value")?.trim()?.toDoubleOrNull() ?: 50.0
+        val settingsMap = preloadedSettings ?: db.coreDao().getAllSettings().associate { it.key to it.value }
+        val triggerMode = settingsMap["breakeven_trigger_mode"]?.trim()?.lowercase(Locale.US)?.ifBlank { "tp1_ratio" } ?: "tp1_ratio"
+        val rawVal = settingsMap["breakeven_threshold_value"]?.trim()?.toDoubleOrNull() ?: 50.0
         val thresholdPct = if (triggerMode == "points") 50.0 else rawVal.coerceAtLeast(0.01)
         val thresholdPoints = if (triggerMode == "points") rawVal.coerceAtLeast(0.0001) else 0.0
-        val strictManual = core.getSetting("breakeven_strict_manual")?.trim()?.equals("true", ignoreCase = true) ?: false
-        val minConf = core.getSetting("breakeven_min_confidence")?.trim()?.toIntOrNull()?.coerceIn(0, 100) ?: 60
+        val strictManual = settingsMap["breakeven_strict_manual"]?.trim()?.equals("true", ignoreCase = true) ?: false
+        val minConf = settingsMap["breakeven_min_confidence"]?.trim()?.toIntOrNull()?.coerceIn(0, 100) ?: 60
         return BreakevenConfig(
             enabled = true,
             triggerMode = triggerMode,
@@ -214,13 +223,13 @@ class VerificationService(
         )
     }
 
-    private suspend fun resolveBreakevenSimConfig(): BreakevenConfig {
-        val core = db.coreDao()
-        val triggerMode = core.getSetting("breakeven_trigger_mode")?.trim()?.lowercase(Locale.US)?.ifBlank { "tp1_ratio" } ?: "tp1_ratio"
-        val rawVal = core.getSetting("breakeven_threshold_value")?.trim()?.toDoubleOrNull() ?: 50.0
+    private suspend fun resolveBreakevenSimConfig(preloadedSettings: Map<String, String>? = null): BreakevenConfig {
+        val settingsMap = preloadedSettings ?: db.coreDao().getAllSettings().associate { it.key to it.value }
+        val triggerMode = settingsMap["breakeven_trigger_mode"]?.trim()?.lowercase(Locale.US)?.ifBlank { "tp1_ratio" } ?: "tp1_ratio"
+        val rawVal = settingsMap["breakeven_threshold_value"]?.trim()?.toDoubleOrNull() ?: 50.0
         val thresholdPct = if (triggerMode == "points") 50.0 else rawVal.coerceAtLeast(0.01)
         val thresholdPoints = if (triggerMode == "points") rawVal.coerceAtLeast(0.0001) else 0.0
-        val minConf = core.getSetting("breakeven_min_confidence")?.trim()?.toIntOrNull()?.coerceIn(0, 100) ?: 60
+        val minConf = settingsMap["breakeven_min_confidence"]?.trim()?.toIntOrNull()?.coerceIn(0, 100) ?: 60
         return BreakevenConfig(
             enabled = true,
             triggerMode = triggerMode,
@@ -1002,6 +1011,8 @@ class VerificationService(
         }
         if (storedCount > 0) {
             val firstNorm = normalizeCacheSymbol(candles.first().provider, candles.first().symbol)
+            val prefix = "${candles.first().provider}|$firstNorm|"
+            emptyRangeCache.keys.removeIf { it.startsWith(prefix) }
             eventBus.emit(AppEvent("market.cache.changed", null, "stored", "${candles.first().provider}:$firstNorm", nowIso))
         }
         return storedCount
@@ -1412,6 +1423,17 @@ class VerificationService(
             "fyers" -> "1"
             else -> "ONE_MINUTE"
         }
+        val normStart = TimeUtils.truncateToMinute(fetchStart)
+        val normEnd = TimeUtils.truncateToMinute(fetchEnd)
+        val emptyKey = "$provider|$cacheSym|$intervalLabel|$normStart|$normEnd"
+        val nowInstant = Instant.now()
+        emptyRangeCache[emptyKey]?.let { expiry ->
+            if (nowInstant.isBefore(expiry)) {
+                return 0
+            } else {
+                emptyRangeCache.remove(emptyKey, expiry)
+            }
+        }
         return runDeduplicatedFetch(provider, resolvedSym, intervalLabel, fetchStart, fetchEnd) {
             val integration = db.coreDao().getIntegration(provider)
             val configMap = integration?.let { jsonObjectToMap(it.configJson) } ?: emptyMap()
@@ -1483,8 +1505,25 @@ class VerificationService(
                     collected
                 }
             }
-            storeCandles(candles)
-            candles.size
+            if (candles.isEmpty()) {
+                val nowDone = Instant.now()
+                if (normEnd.isBefore(nowDone.minus(Duration.ofMinutes(10)))) {
+                    if (emptyRangeCache.size >= EMPTY_RANGE_CACHE_MAX) {
+                        emptyRangeCache.entries.removeIf { !nowDone.isBefore(it.value) }
+                        if (emptyRangeCache.size >= EMPTY_RANGE_CACHE_MAX) emptyRangeCache.clear()
+                    }
+                    val ttlMins = if (normEnd.isBefore(nowDone.minus(Duration.ofHours(2)))) {
+                        EMPTY_RANGE_HIST_TTL_MINS
+                    } else {
+                        EMPTY_RANGE_RECENT_TTL_MINS
+                    }
+                    emptyRangeCache[emptyKey] = nowDone.plus(Duration.ofMinutes(ttlMins))
+                }
+                0
+            } else {
+                storeCandles(candles)
+                candles.size
+            }
         }
     }
 
@@ -1591,6 +1630,22 @@ class VerificationService(
         return false
     }
 
+    /**
+     * Daily COMEX/Forex spot rollover break (~60m between ~20:45 UTC and ~23:15 UTC)
+     * where Twelve Data & Yahoo Futures naturally produce no 1m bars.
+     */
+    internal fun isTwelveDataDailyRolloverBreak(start: Instant, end: Instant): Boolean {
+        val gapMins = Duration.between(start, end).toMinutes()
+        if (gapMins !in 40L..95L) return false
+        val sUtc = start.atZone(ZoneOffset.UTC)
+        val eUtc = end.atZone(ZoneOffset.UTC)
+        if (sUtc.toLocalDate() != eUtc.toLocalDate()) return false
+        val sMin = sUtc.hour * 60 + sUtc.minute
+        val eMin = eUtc.hour * 60 + eUtc.minute
+        return sMin in (20 * 60 + 45)..(22 * 60 + 15) &&
+            eMin in (21 * 60 + 45)..(23 * 60 + 15)
+    }
+
     private fun isSameSessionInteriorGap(provider: String, start: Instant, end: Instant, exchange: String = ""): Boolean {
         val gapMins = Duration.between(start, end).toMinutes()
         if (gapMins <= 2) return false
@@ -1605,8 +1660,9 @@ class VerificationService(
             }
             "twelve_data" -> {
                 // Twelve Data Forex/Spot Metals trade 24x5 across 00:00 UTC midnight;
-                // only skip weekend closures (Friday night -> Sunday night UTC).
+                // skip weekend closures (Friday night -> Sunday night UTC) and daily ~1h rollover breaks.
                 if (gapMins > TWELVE_DATA_CHUNK_MINUTES) return false
+                if (isTwelveDataDailyRolloverBreak(start, end)) return false
                 !spansTwelveDataWeekendClose(start, end) &&
                     isWithinTradingSession(provider, start, exchange) &&
                     isWithinTradingSession(provider, end, exchange)
@@ -1791,7 +1847,13 @@ class VerificationService(
 
         if (futuresFallback != null) {
             try {
-                val yfCandles = providers.fetchYahooFinanceCandles(futuresFallback, "1m", fetchStart, fetchEnd)
+                var yfCandles = providers.fetchYahooFinanceCandles(futuresFallback, "1m", fetchStart, fetchEnd)
+                if (yfCandles.isEmpty() && fetchStart.isBefore(Instant.now().minus(Duration.ofDays(6)))) {
+                    val fiveMin = providers.fetchYahooFinanceCandles(futuresFallback, "5m", fetchStart, fetchEnd)
+                    if (fiveMin.isNotEmpty()) {
+                        yfCandles = fiveMin.map { it.copy(interval = "1m") }
+                    }
+                }
                 if (yfCandles.isNotEmpty()) {
                     val reasonCat = lastErr?.category ?: "empty_candles"
                     val reasonMsg = lastErr?.message ?: "Twelve Data returned 0 candles for ${tdCandidates.firstOrNull() ?: cacheSym}"
@@ -2527,7 +2589,19 @@ class VerificationService(
                     overlapEnd.toString(),
                     MarketDao.ONE_MINUTE_INTERVALS
                 )
-                val gapWindows = findInteriorGapWindows(provider, existingTs, overlapStart, overlapEnd, exchangeHint)
+                val rawGapWindows = findInteriorGapWindows(provider, existingTs, overlapStart, overlapEnd, exchangeHint)
+                // If Twelve Data is paused/cooled down and we're falling back to Yahoo Finance futures,
+                // collapse multiple small interior gaps into 1 single Yahoo chart range request.
+                val gapWindows = if (
+                    rawGapWindows.size > 1 &&
+                    provider == "twelve_data" &&
+                    activeProviderCooldown("twelve_data").first != null &&
+                    OkHttpMarketDataProviders.twelveDataFuturesFallbackSymbol(cacheSym) != null
+                ) {
+                    listOf(rawGapWindows.first().first to rawGapWindows.last().second)
+                } else {
+                    rawGapWindows
+                }
                 for ((gStart, gEnd) in gapWindows) {
                     fetchedTotal += fetchProviderRange(provider, resolvedSym, cacheSym, gStart, gEnd, sampleItem)
                 }
@@ -2539,7 +2613,8 @@ class VerificationService(
                     if (firstInOverlap != null &&
                         Duration.between(overlapStart, firstInOverlap).toMinutes() > 2 &&
                         isWithinTradingSession(provider, overlapStart, exchangeHint) &&
-                        gapWindows.none { !it.first.isAfter(overlapStart.plusSeconds(60)) }
+                        gapWindows.none { !it.first.isAfter(overlapStart.plusSeconds(60)) } &&
+                        (provider != "twelve_data" || !isTwelveDataDailyRolloverBreak(overlapStart, firstInOverlap))
                     ) {
                         val headSpanOk = provider != "twelve_data" || !spansTwelveDataWeekendClose(overlapStart, firstInOverlap)
                         val sameDayIndian = provider == "twelve_data" ||
@@ -2583,7 +2658,6 @@ class VerificationService(
         val core = db.coreDao()
         val market = db.marketDao()
         val verDao = db.verificationDao()
-        val rules = DefaultRulesEngine.rulesFromJson(core.getSetting("default_sl_rules"))
 
         val record = core.getSignalJoinedById(signalId)
             ?: return ProcessSignalOutput(signalId, "missing", "Signal not found.", null)
@@ -2602,6 +2676,10 @@ class VerificationService(
                 null
             )
         }
+
+        val allSettings = core.getAllSettings().associate { it.key to it.value }
+        val rules = DefaultRulesEngine.rulesFromJson(allSettings["default_sl_rules"])
+        val monitorDays = SignalLifecyclePolicy.resolveTradeMonitorDays(allSettings["verification_expiry_days"])
 
         val runId = verDao.insertVerificationRun(
             VerificationRunEntity(
@@ -2633,13 +2711,39 @@ class VerificationService(
         val candleStart = if (refSigStart != null && refSigStart.isBefore(fullSigStart)) refSigStart else fullSigStart
 
         var resolvedLabel = resolvedSym
+        var resolvedTradingSym: String? = null
         if (provider == "angel_one" && ":" in resolvedSym) {
             val (exchPart, tokPart) = resolvedSym.split(":", limit = 2)
             val instRow = market.getInstrumentByTokenAndExchange(tokPart, exchPart)
                 ?: market.getInstrumentByToken(tokPart)
             if (instRow != null && instRow.tradingSymbol.isNotBlank()) {
+                resolvedTradingSym = instRow.tradingSymbol
                 resolvedLabel = "$exchPart:${instRow.tradingSymbol} (token $tokPart)"
             }
+        }
+        if (resolvedTradingSym == null) {
+            resolvedTradingSym = oilFeedDisplayLabel(cacheSym)
+        }
+
+        val fetchNow = Instant.now()
+        val monitorEnd = SignalLifecyclePolicy.tradeMonitorUntil(fullSigStart, monitorDays)
+        val boundedFetchEnd = if (fetchNow.isAfter(monitorEnd)) {
+            val nthChartTs = if (cacheSym.isNotBlank()) {
+                market.getNthCandleTimestampSince(
+                    provider = provider,
+                    symbol = cacheSym,
+                    startIso = candleStart.toString(),
+                    offset = CHART_CANDLE_LIMIT - 1,
+                    intervals = MarketDao.ONE_MINUTE_INTERVALS
+                )?.let { TimeUtils.parseUtcInstant(it) }
+            } else null
+            if (nthChartTs != null && (!nthChartTs.isBefore(monitorEnd) || record.verificationStatus in TERMINAL_STATUSES || record.allTargetsHit == 1 || record.closedBySlAfterTp == 1)) {
+                minOf(fetchNow, maxOf(monitorEnd, nthChartTs))
+            } else {
+                fetchNow
+            }
+        } else {
+            fetchNow
         }
 
         var fetchError: String? = preFetchError
@@ -2654,7 +2758,7 @@ class VerificationService(
                     provider = provider,
                     resolvedSym = resolvedSym,
                     start = candleStart,
-                    end = Instant.now(),
+                    end = boundedFetchEnd,
                     sampleItem = record,
                     bypassEmptyCooldown = runType.equals("manual", ignoreCase = true)
                 )
@@ -2664,7 +2768,7 @@ class VerificationService(
                     error = e,
                     record = record,
                     start = candleStart,
-                    end = Instant.now(),
+                    end = boundedFetchEnd,
                     bypassEmptyCooldown = runType.equals("manual", ignoreCase = true)
                 )
                 if (crossFallback != null) {
@@ -2675,6 +2779,7 @@ class VerificationService(
                         if (":" in resolvedSym) resolvedSym.substringAfter(":") else resolvedSym
                     )
                     resolvedLabel = resolvedSym
+                    resolvedTradingSym = oilFeedDisplayLabel(cacheSym) ?: resolvedTradingSym
                     fetchError = null
                 } else {
                     fetchError = e.message?.take(400) ?: "provider fetch error"
@@ -2707,9 +2812,7 @@ class VerificationService(
             if (note !in expl) {
                 expl = (expl.trimEnd('.') + " | $note.").trim()
             }
-            val forexRrConfig = DefaultRulesEngine.resolveForexRrConfig(
-                core.getAllSettings().associate { it.key to it.value }
-            )
+            val forexRrConfig = DefaultRulesEngine.resolveForexRrConfig(allSettings)
             var tempParsed = ParsedSignal(
                 category = record.category.orEmpty(),
                 symbol = record.symbol,
@@ -2736,8 +2839,8 @@ class VerificationService(
             )
         }
 
-        val tolerance = core.getSetting("entry_tolerance")?.toDoubleOrNull() ?: 0.0
-        val entryExpiryHours = core.getSetting("verification_entry_expiry_hours")?.toLongOrNull()
+        val tolerance = allSettings["entry_tolerance"]?.toDoubleOrNull() ?: 0.0
+        val entryExpiryHours = allSettings["verification_entry_expiry_hours"]?.toLongOrNull()
             ?: SignalLifecyclePolicy.DEFAULT_ENTRY_EXPIRY_HOURS
         val entryValidUntil = SignalLifecyclePolicy.entryValidUntil(
             signalStart = fullSigStart,
@@ -2830,7 +2933,7 @@ class VerificationService(
                 if (isRefLeg) refStartIso else fullStartIso
             }
         }
-        val beConfig = resolveBreakevenConfig()
+        val beConfig = resolveBreakevenConfig(allSettings)
         val vRes = VerificationEngine.verifyDetailed(
             signal = VerifiableSignal(
                 direction = record.direction,
@@ -3023,7 +3126,7 @@ class VerificationService(
             entryStartTimesIso = entryStartTimesIso
         )
         val (simBeLegs, simBeAvg) = if (candles.isNotEmpty() && !isManualReviewHold && (entryPrice != null || entryMode == "market_now")) {
-            val baseSimCfg = resolveBreakevenSimConfig()
+            val baseSimCfg = resolveBreakevenSimConfig(allSettings)
             val beRes = VerificationEngine.verifyDetailed(
                 signal = simVerifiableSig,
                 candles = candles,
@@ -3036,7 +3139,7 @@ class VerificationService(
         } else emptyList<LegResult>() to null
 
         val (simStrictLegs, simStrictAvg) = if (candles.isNotEmpty() && !isManualReviewHold && (entryPrice != null || entryMode == "market_now")) {
-            val baseSimCfg = resolveBreakevenSimConfig()
+            val baseSimCfg = resolveBreakevenSimConfig(allSettings)
             val strictRes = VerificationEngine.verifyDetailed(
                 signal = simVerifiableSig,
                 candles = candles,
@@ -3119,7 +3222,7 @@ class VerificationService(
         // Headline realized P&L reflects standard combined entries while Average Entry stays available for analysis
         val totalPnl = tp1RealizedTotal
 
-        val initialWait = core.getSetting("verification_initial_wait_minutes")?.toIntOrNull() ?: 15
+        val initialWait = allSettings["verification_initial_wait_minutes"]?.toIntOrNull() ?: 15
         if (status == "awaiting_market_data") {
             if (fetchError != null) detail = "Awaiting market data ($fetchError)"
             if (runType == "manual" && fullSigStart.isBefore(Instant.now().minus(Duration.ofMinutes(initialWait.toLong())))) {
@@ -3183,7 +3286,6 @@ class VerificationService(
                 val isDone = status in TERMINAL_STATUSES ||
                     (status == "target_hit" && enrichedTimeline.allTargetsHit) ||
                     (status == "target_hit" && enrichedTimeline.closedBySlAfterTp)
-                val monitorDays = SignalLifecyclePolicy.resolveTradeMonitorDays(core.getSetting("verification_expiry_days"))
                 val expDt = SignalLifecyclePolicy.effectiveExpiresAt(fullSigStart, TimeUtils.parseUtcInstant(sched.expiresAt), monitorDays)
                 val expired = !expDt.isAfter(evalNow)
                 val eligibleForAuto = SignalLifecyclePolicy.isEligibleForAutoMonitoring(
@@ -3237,7 +3339,14 @@ class VerificationService(
             pnlAmount = totalPnl,
             pnlCurrency = pnlCurrency,
             tradesCount = enteredCount,
-            timeline = enrichedTimeline
+            timeline = enrichedTimeline,
+            resolvedProvider = provider,
+            resolvedCacheSymbol = cacheSym,
+            resolvedContractSymbol = resolvedSym.takeIf { !it.startsWith(FYERS_UNRESOLVED_PREFIX) },
+            resolvedTradingSymbol = resolvedTradingSym,
+            lotSize = effectiveLotSize,
+            lotSizeSource = lotSource,
+            chartCandles = if (candles.size > CHART_CANDLE_LIMIT) candles.subList(0, CHART_CANDLE_LIMIT) else candles
         )
     }
 
@@ -4642,6 +4751,9 @@ class VerificationService(
         const val ANGEL_ONE_1M_CHUNK_DAYS = 25L
         const val FYERS_1M_CHUNK_DAYS = 100L
         const val TWELVE_DATA_CHUNK_MINUTES = 4500L
+        const val EMPTY_RANGE_HIST_TTL_MINS = 60L
+        const val EMPTY_RANGE_RECENT_TTL_MINS = 3L
+        const val EMPTY_RANGE_CACHE_MAX = 600
         const val FYERS_UNRESOLVED_PREFIX = "UNRESOLVED|"
         const val OIL_FEED_PREFIX = "OIL_"
 

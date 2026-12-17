@@ -27,6 +27,7 @@ import com.example.data.repository.PlaygroundFilterSpec
 import com.example.domain.playground.PlaygroundRuleConfig
 import com.example.service.BackgroundHealthTracker
 import com.example.util.JsonUtils
+import com.example.util.TimeUtils
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -845,7 +846,7 @@ class LanDashboardServer(
             )
         }
 
-        fun signalChartToJson(chart: SignalChartData): JSONObject = JSONObject().apply {
+        fun signalChartToJson(chart: SignalChartData, compact: Boolean = false): JSONObject = JSONObject().apply {
             put("signal_id", chart.signalId)
             put("symbol", chart.symbol ?: JSONObject.NULL)
             put("resolved_symbol", chart.resolvedSymbol)
@@ -879,16 +880,32 @@ class LanDashboardServer(
             put("lot_size", chart.lotSize ?: JSONObject.NULL)
             put("lot_size_source", chart.lotSizeSource ?: JSONObject.NULL)
             put("events", JSONArray(JsonUtils.eventsToJson(chart.events)))
-            put("candles", JSONArray(chart.candles.map { c ->
-                JSONObject().apply {
-                    put("candle_timestamp", c.candleTimestamp)
-                    put("open", c.open)
-                    put("high", c.high)
-                    put("low", c.low)
-                    put("close", c.close)
-                    put("volume", c.volume)
+            if (compact) {
+                val compactArr = JSONArray()
+                for (c in chart.candles) {
+                    val row = JSONArray()
+                    val tsMs = TimeUtils.parseUtcInstant(c.candleTimestamp)?.toEpochMilli()
+                    if (tsMs != null) row.put(tsMs) else row.put(c.candleTimestamp)
+                    row.put(c.open)
+                    row.put(c.high)
+                    row.put(c.low)
+                    row.put(c.close)
+                    row.put(c.volume)
+                    compactArr.put(row)
                 }
-            }))
+                put("candles_compact", compactArr)
+            } else {
+                put("candles", JSONArray(chart.candles.map { c ->
+                    JSONObject().apply {
+                        put("candle_timestamp", c.candleTimestamp)
+                        put("open", c.open)
+                        put("high", c.high)
+                        put("low", c.low)
+                        put("close", c.close)
+                        put("volume", c.volume)
+                    }
+                }))
+            }
         }
 
         fun expiryOptionToJson(opt: ContractExpiryOption): JSONObject = JSONObject().apply {
@@ -909,10 +926,42 @@ class LanDashboardServer(
             if (!call.requireAuth()) return@get
             val id = call.parameters["id"]?.toLongOrNull()
                 ?: return@get call.respondJsonError(HttpStatusCode.BadRequest, "Invalid signal id.")
-            val refresh = call.request.queryParameters["refresh"]?.equals("true", ignoreCase = true) == true
+            val qp = call.request.queryParameters
+            val refresh = qp["refresh"]?.equals("true", ignoreCase = true) == true
+            val compact = qp["compact"]?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
             val chart = repository.getSignalChart(id, refresh = refresh)
                 ?: return@get call.respondJsonError(HttpStatusCode.NotFound, "Signal not found.")
-            call.respondJson(signalChartToJson(chart))
+            call.respondJson(signalChartToJson(chart, compact = compact))
+        }
+
+        post("/signals/{id}/verify-and-chart") {
+            if (!call.requireAuth()) return@post
+            val id = call.parameters["id"]?.toLongOrNull()
+                ?: return@post call.respondJsonError(HttpStatusCode.BadRequest, "Invalid signal id.")
+            val qp = call.request.queryParameters
+            val basis = qp["pnl_basis"].orEmpty().ifBlank { "tp1" }
+            val entryMode = repository.normalizeEntryMode(qp["entry_mode"].orEmpty())
+            val executionMode = repository.normalizeExecutionMode(qp["execution_mode"])
+            val compact = qp["compact"]?.let { it != "0" && !it.equals("false", ignoreCase = true) } ?: true
+            val result = repository.verifySignalAndGetChart(id)
+                ?: return@post call.respondJsonError(HttpStatusCode.NotFound, "Signal not found.")
+            val v = result.verify
+            call.respondJson(
+                JSONObject().apply {
+                    put("ok", true)
+                    put("verify", JSONObject().apply {
+                        put("signal_id", v.signalId)
+                        put("status", v.status)
+                        put("detail", v.detail)
+                        put("candle_time", v.candleTime ?: JSONObject.NULL)
+                        put("pnl_amount", v.pnlAmount)
+                        put("pnl_currency", v.pnlCurrency)
+                        put("trades_count", v.tradesCount)
+                    })
+                    put("signal", enrichedSignalToJson(result.signal, basis, entryMode, executionMode, lean = false))
+                    put("chart", signalChartToJson(result.chart, compact = compact))
+                }
+            )
         }
 
         get("/signals/{id}/expiries") {

@@ -553,6 +553,12 @@ data class SignalChartData(
     val lotSizeSource: String? = null
 )
 
+data class VerifyAndChartResult(
+    val verify: ProcessSignalOutput,
+    val signal: EnrichedSignal,
+    val chart: SignalChartData
+)
+
 data class MultiStrikeComparisonSetup(
     val signalId: Long,
     val channel: String,
@@ -3253,6 +3259,81 @@ class SignalRepository(
                 updatedAt = nowIso
             )
         )
+    }
+
+    suspend fun verifySignalAndGetChart(signalId: Long): VerifyAndChartResult? {
+        val verifyOut = verificationService.processSignal(signalId, "manual")
+        if (verifyOut.status == "missing") return null
+        val enriched = getSignalEnriched(signalId, leanListMode = false) ?: return null
+        val candles = verifyOut.chartCandles
+        if (candles == null) {
+            val fallbackChart = getSignalChart(signalId, refresh = false) ?: return null
+            return VerifyAndChartResult(verify = verifyOut, signal = enriched, chart = fallbackChart)
+        }
+        val record = enriched.row
+        val sigDt = TimeUtils.notificationInstant(record.notificationTime, record.receivedAt)
+        val sigDateIst = sigDt.atZone(SignalLifecyclePolicy.IST_ZONE).toLocalDate()
+        val provider = verifyOut.resolvedProvider ?: record.resolvedProvider ?: "twelve_data"
+        val cacheSym = verifyOut.resolvedCacheSymbol
+            ?: VerificationService.normalizeCacheSymbol(provider, record.resolvedContractSymbol ?: record.symbol.orEmpty())
+        val dte = OptionsContractHelper.computeDte(
+            record.resolvedExpiryDate?.takeIf { it.isNotBlank() } ?: record.expiryDate,
+            refDate = sigDateIst
+        )
+        val resolvedContractSym = verifyOut.resolvedContractSymbol
+            ?: record.resolvedContractSymbol
+            ?: cacheSym.takeIf { it.isNotBlank() && !it.startsWith(VerificationService.FYERS_UNRESOLVED_PREFIX) }
+        val expiredNotice = if (dte.isExpired) {
+            OptionsContractHelper.buildExpiredContractMessage(
+                underlying = record.symbol,
+                contractSymbol = resolvedContractSym,
+                expiryIso = dte.expiryIso,
+                signalDateIso = sigDateIst.toString(),
+                hasPreservedCache = candles.isNotEmpty()
+            )
+        } else null
+        val allEntriesChart = buildList {
+            record.entryPrice?.let { add(it) }
+            for (ex in JsonUtils.jsonToDoubleList(record.additionalEntries)) if (ex !in this) add(ex)
+        }
+        val avgEntryChart = allEntriesChart.takeIf { it.isNotEmpty() }?.average()?.let { DefaultRulesEngine.roundValue(it, 6) }
+        val chart = SignalChartData(
+            signalId = signalId,
+            symbol = record.symbol,
+            resolvedSymbol = cacheSym,
+            tradingSymbol = verifyOut.resolvedTradingSymbol ?: VerificationService.oilFeedDisplayLabel(cacheSym),
+            provider = provider,
+            direction = record.direction,
+            notificationTime = sigDt.toString(),
+            entryPrice = record.entryPrice,
+            additionalEntries = JsonUtils.jsonToDoubleList(record.additionalEntries),
+            entryMode = record.entryMode.ifBlank { "limit" },
+            stopLoss = record.stopLoss,
+            targets = JsonUtils.jsonToDoubleList(record.targets),
+            verificationStatus = record.verificationStatus,
+            detail = record.tradeDetail,
+            entryHitAt = record.entryHitAt,
+            targetHitAt = record.targetHitAt,
+            stopLossHitAt = record.stopLossHitAt,
+            events = JsonUtils.jsonToEvents(record.eventsJson),
+            candles = candles,
+            referenceSignalTime = record.referenceSignalTime,
+            referenceEntryPrice = record.referenceEntryPrice,
+            priceScaleFactor = record.priceScaleFactor,
+            rawLevelsJson = record.rawLevelsJson,
+            averageEntryPrice = avgEntryChart,
+            averageLeg = JsonUtils.jsonToAverageLeg(record.legsJson),
+            expiryDate = record.expiryDate,
+            resolvedExpiryDate = dte.expiryIso,
+            resolvedContractSymbol = resolvedContractSym,
+            dteDays = dte.dteDays,
+            dteLabel = dte.label,
+            isExpiredContract = dte.isExpired,
+            expiredNotice = expiredNotice,
+            lotSize = verifyOut.lotSize,
+            lotSizeSource = verifyOut.lotSizeSource
+        )
+        return VerifyAndChartResult(verify = verifyOut, signal = enriched, chart = chart)
     }
 
     suspend fun getSignalChart(signalId: Long, refresh: Boolean = false): SignalChartData? {

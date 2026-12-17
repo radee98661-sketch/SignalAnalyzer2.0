@@ -613,4 +613,163 @@ class MarketDataCacheAndFetchTest {
             context.deleteDatabase(AppDatabase.DB_NAME)
         }
     }
+
+    @Test
+    fun `MIGRATION_13_14 adds composite candle index and getNthCandleTimestampSince returns Nth bar`() = runBlocking {
+        val dbFile = File(context.cacheDir, "mig1314_test_${System.nanoTime()}.db")
+        try {
+            val helper = FrameworkSQLiteOpenHelperFactory().create(
+                SupportSQLiteOpenHelper.Configuration.builder(context)
+                    .name(dbFile.absolutePath)
+                    .callback(object : SupportSQLiteOpenHelper.Callback(13) {
+                        override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                            db.execSQL(
+                                """
+                                CREATE TABLE market_candles (
+                                  id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                                  provider TEXT NOT NULL,
+                                  symbol TEXT NOT NULL,
+                                  exchange TEXT NOT NULL,
+                                  interval TEXT NOT NULL,
+                                  candle_timestamp TEXT NOT NULL,
+                                  timeframe TEXT NOT NULL,
+                                  candle_time TEXT NOT NULL,
+                                  open REAL NOT NULL,
+                                  high REAL NOT NULL,
+                                  low REAL NOT NULL,
+                                  close REAL NOT NULL,
+                                  volume REAL,
+                                  retrieved_at TEXT
+                                )
+                                """.trimIndent()
+                            )
+                        }
+                        override fun onUpgrade(db: androidx.sqlite.db.SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+                    })
+                    .build()
+            )
+            val wdb = helper.writableDatabase
+            AppDatabase.MIGRATION_13_14.migrate(wdb)
+            var foundIndex = false
+            wdb.query("PRAGMA index_list('market_candles')").use { c ->
+                val nameCol = c.getColumnIndex("name")
+                while (c.moveToNext()) {
+                    if (nameCol >= 0 && c.getString(nameCol) == "idx_candles_prov_sym_int_ts") {
+                        foundIndex = true
+                    }
+                }
+            }
+            assertTrue("Expected idx_candles_prov_sym_int_ts after MIGRATION_13_14", foundIndex)
+            helper.close()
+        } finally {
+            dbFile.delete()
+        }
+
+        val t0 = Instant.parse("2026-12-10T10:00:00Z")
+        verificationService.storeCandles(
+            listOf(
+                Candle("twelve_data", "XAU/USD", "FOREX", "1min", t0.toString(), 2650.0, 2651.0, 2649.0, 2650.5, 0.0),
+                Candle("twelve_data", "XAU/USD", "FOREX", "1min", t0.plusSeconds(60).toString(), 2650.5, 2652.0, 2650.0, 2651.5, 0.0),
+                Candle("twelve_data", "XAU/USD", "FOREX", "1min", t0.plusSeconds(120).toString(), 2651.5, 2653.0, 2651.0, 2652.5, 0.0)
+            ),
+            nowInstant = t0.plus(Duration.ofHours(1))
+        )
+        assertEquals(
+            t0.plusSeconds(120).toString(),
+            db.marketDao().getNthCandleTimestampSince("twelve_data", "XAUUSD", t0.toString(), 2, MarketDao.ONE_MINUTE_INTERVALS)
+        )
+        assertEquals(
+            null,
+            db.marketDao().getNthCandleTimestampSince("twelve_data", "XAUUSD", t0.toString(), 5, MarketDao.ONE_MINUTE_INTERVALS)
+        )
+    }
+
+    @Test
+    fun `twelve_data rollover break skipped empty historical gap cached and 3000-bar chart bounds old signal fetch`() = runBlocking {
+        secretStore.putProviderSecrets("twelve_data", mapOf("api_key" to "td-test-key"))
+
+        // 1. Daily COMEX/Forex rollover break (~60m between 20:45Z..23:15Z) is NOT flagged as an interior gap
+        assertTrue(
+            verificationService.isTwelveDataDailyRolloverBreak(
+                Instant.parse("2026-12-10T21:59:00Z"),
+                Instant.parse("2026-12-10T23:00:00Z")
+            )
+        )
+        val rolloverGaps = verificationService.findInteriorGapWindows(
+            provider = "twelve_data",
+            cachedTimestamps = listOf("2026-12-10T21:59:00Z", "2026-12-10T23:00:00Z"),
+            rangeStart = Instant.parse("2026-12-10T21:59:00Z"),
+            rangeEnd = Instant.parse("2026-12-10T23:00:00Z")
+        )
+        assertTrue("Daily rollover break should not be flagged as interior gap", rolloverGaps.isEmpty())
+
+        // 2. Historical empty gap is negatively cached across immediate repeat manual runs, and invalidated on new storeCandles
+        val histStart = Instant.now().minus(Duration.ofDays(2))
+        val histEnd = histStart.plus(Duration.ofMinutes(30))
+        val (histSigId, _) = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = histStart.toString(),
+                notificationTime = histStart.toString(),
+                channel = "ForexVIP",
+                category = "Forex",
+                message = "XAUUSD BUY NOW\nENTRY: 2650\nTP: 2670\nSL: 2640",
+                notificationId = "xau-hist-neg-cache"
+            )
+        )
+        val histRow = db.coreDao().getSignalJoinedById(histSigId!!)!!
+        var tdCallCount = 0
+        twelveDataHandler = { _, _, _, _ ->
+            tdCallCount++
+            emptyList<Candle>() to 0.0
+        }
+        verificationService.fetchCandlesForSignal(histRow, histStart, histEnd, bypassEmptyCooldown = true)
+        val callsAfterFirst = tdCallCount
+        assertTrue("Expected at least 1 provider call on first empty historical fetch", callsAfterFirst >= 1)
+
+        verificationService.fetchCandlesForSignal(histRow, histStart, histEnd, bypassEmptyCooldown = true)
+        assertEquals("Immediate repeat manual fetch of same empty historical range should hit negative cache", callsAfterFirst, tdCallCount)
+
+        // Storing a candle for (twelve_data, XAUUSD) invalidates the negative cache
+        verificationService.storeCandles(
+            listOf(Candle("twelve_data", "XAUUSD", "FOREX", "1min", histStart.minus(Duration.ofDays(10)).toString(), 2600.0, 2601.0, 2599.0, 2600.5, 0.0)),
+            nowInstant = Instant.now()
+        )
+        verificationService.fetchCandlesForSignal(histRow, histStart, histEnd, bypassEmptyCooldown = true)
+        assertTrue("Negative cache should be cleared after storeCandles", tdCallCount > callsAfterFirst)
+
+        // 3. Old signal (>= 6 days old) with 3000 cached bars already covering past monitorEnd bounds fetch end to 3000th bar
+        val oldSigTime = Instant.now().minus(Duration.ofDays(6))
+        val oldSigMinute = TimeUtils.truncateToMinute(oldSigTime)
+        val (oldSigId, _) = ingestion.ingest(
+            SourceNotificationRow(
+                receivedAt = oldSigTime.toString(),
+                notificationTime = oldSigTime.toString(),
+                channel = "ForexVIP",
+                category = "Forex",
+                message = "EURUSD BUY NOW\nENTRY: 1.0850\nTP: 1.0950\nSL: 1.0800",
+                notificationId = "eur-bound-3k"
+            )
+        )
+        // Seed 3000 bars at 2-minute spacing starting at oldSigMinute (~6000 minutes = ~4.17 days, past 3d monitorEnd but well before now=6d)
+        val seeded3k = (0 until VerificationService.CHART_CANDLE_LIMIT).map { idx ->
+            val ts = oldSigMinute.plus(Duration.ofMinutes((idx * 2).toLong())).toString()
+            Candle("twelve_data", "EURUSD", "FOREX", "1min", ts, 1.0845, 1.0860, 1.0840, 1.0855, 0.0)
+        }
+        verificationService.storeCandles(seeded3k, nowInstant = Instant.now())
+        val fetchedEnds = mutableListOf<Instant?>()
+        twelveDataHandler = { _, _, _, end ->
+            fetchedEnds += end
+            emptyList<Candle>() to 0.0
+        }
+        val boundOut = verificationService.processSignal(oldSigId!!, runType = "manual")
+        assertNotNull(boundOut.chartCandles)
+        val maxFetchedEnd = fetchedEnds.filterNotNull().maxOrNull()
+        val lastSeededTs = oldSigMinute.plus(Duration.ofMinutes(((VerificationService.CHART_CANDLE_LIMIT - 1) * 2).toLong()))
+        if (maxFetchedEnd != null) {
+            assertTrue(
+                "Expected bounded fetch end <= lastSeededTs ($lastSeededTs + 1m), got $maxFetchedEnd",
+                !maxFetchedEnd.isAfter(lastSeededTs.plus(Duration.ofMinutes(2)))
+            )
+        }
+    }
 }

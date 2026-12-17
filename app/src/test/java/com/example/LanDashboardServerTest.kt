@@ -221,11 +221,50 @@ class LanDashboardServerTest {
         sigResp.close()
         assertEquals(1, sigArr.length())
         val sig0 = sigArr.getJSONObject(0)
+        val sigId = sig0.getLong("id")
         assertEquals("ETHUSDT", sig0.getString("symbol"))
         assertTrue(sig0.has("tp1_pnl_amount"))
         assertTrue(sig0.has("sl_pnl_amount"))
         assertTrue(sig0.has("monitoring_phase"))
         assertTrue(sig0.getJSONArray("tp_levels").length() >= 1)
+
+        // 6a2. Compact chart & combined verify-and-chart single-roundtrip endpoints
+        repository.verificationService.storeCandles(
+            listOf(
+                Candle("binance", "ETHUSDT", "USD-M", "1m", nowIso, 3195.0, 3360.0, 3190.0, 3355.0, 25.0)
+            ),
+            nowInstant = Instant.now()
+        )
+        val compactChartResp = client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/v1/signals/$sigId/chart?compact=1")
+                .header("Authorization", "Bearer $sessionToken")
+                .get().build()
+        ).execute()
+        assertEquals(200, compactChartResp.code)
+        val compactChartJson = JSONObject(compactChartResp.body!!.string())
+        compactChartResp.close()
+        assertTrue(compactChartJson.has("candles_compact"))
+        assertFalse(compactChartJson.has("candles"))
+        assertTrue(compactChartJson.getJSONArray("candles_compact").length() >= 1)
+        assertEquals(6, compactChartJson.getJSONArray("candles_compact").getJSONArray(0).length())
+
+        val verifyChartResp = client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/v1/signals/$sigId/verify-and-chart?pnl_basis=tp1&compact=1")
+                .header("Authorization", "Bearer $sessionToken")
+                .header("X-Requested-With", "SignalAnalyzer")
+                .post("{}".toRequestBody(jsonMedia))
+                .build()
+        ).execute()
+        assertEquals(200, verifyChartResp.code)
+        val verifyChartJson = JSONObject(verifyChartResp.body!!.string())
+        verifyChartResp.close()
+        assertTrue(verifyChartJson.getBoolean("ok"))
+        assertEquals(sigId, verifyChartJson.getJSONObject("verify").getLong("signal_id"))
+        assertEquals(sigId, verifyChartJson.getJSONObject("signal").getLong("id"))
+        assertTrue(verifyChartJson.getJSONObject("chart").has("candles_compact"))
+        assertTrue(verifyChartJson.getJSONObject("chart").getJSONArray("candles_compact").length() >= 1)
 
         // 6b. Signals P&L summary endpoint
         val sumResp = client.newCall(

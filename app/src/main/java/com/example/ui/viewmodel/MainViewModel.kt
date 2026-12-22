@@ -31,6 +31,7 @@ import com.example.domain.parser.ExpectedSignalFields
 import com.example.domain.parser.FormatTemplateRuleSpec
 import com.example.domain.parser.LearnedTemplateDraft
 import com.example.domain.parser.SignalParser
+import com.example.domain.parser.TemplateAnchorHints
 import com.example.domain.verification.SignalLifecyclePolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
@@ -99,7 +100,8 @@ sealed interface FormatAiUiState {
 data class QuickFixLearnRequest(
     val templateName: String,
     val scope: String = "channel",
-    val offsetMode: String = "absolute"
+    val offsetMode: String = "absolute",
+    val aiHints: TemplateAnchorHints? = null
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -795,7 +797,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         var learnedTemplateId: Long? = null
         var learnedTemplateName: String? = null
         try {
-            repo.updateSignal(id, edit)
+            val outcome = repo.updateSignalWithResult(id, edit)
             if (learnFormat != null) {
                 val learned = repo.learnFormatFromQuickFix(
                     signalId = id,
@@ -803,18 +805,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     templateName = learnFormat.templateName,
                     scope = learnFormat.scope,
                     offsetMode = learnFormat.offsetMode,
-                    reparseMatchingNow = false
+                    reparseMatchingNow = false,
+                    aiHints = learnFormat.aiHints
                 )
                 if (learned != null) {
                     learnedTemplateId = learned.template.id
                     learnedTemplateName = learned.template.name
                 }
             }
+            val rrPart = outcome.forexRrNote?.let { " • $it" } ?: ""
             val learnPart = learnedTemplateName?.let { " • Learned '$it'" } ?: ""
             _statusMessage.value = if (verifyImmediately) {
-                "Saved #$id$learnPart — verifying in background..."
+                "Saved #$id$rrPart$learnPart — verifying in background..."
             } else {
-                "Saved manual correction for signal #$id.$learnPart"
+                "Saved manual correction for signal #$id.$rrPart$learnPart"
             }
             refreshSignals()
             refreshOverview()

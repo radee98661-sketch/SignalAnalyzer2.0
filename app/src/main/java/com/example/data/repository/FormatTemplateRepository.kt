@@ -242,7 +242,8 @@ class FormatTemplateRepository(
         ruleSpec: FormatTemplateRuleSpec,
         explanation: String? = null,
         reparseMatchingNow: Boolean = true,
-        reparseSignalCallback: (suspend (Long, String) -> ParsedSignal?)? = null
+        reparseSignalCallback: (suspend (Long, String) -> ParsedSignal?)? = null,
+        mergeExistingInScope: Boolean = true
     ): SaveFormatTemplateResult {
         val now = TimeUtils.utcNowIso()
         val normScope = when (scope.trim().lowercase(Locale.US)) {
@@ -251,7 +252,7 @@ class FormatTemplateRepository(
             else -> "channel"
         }
         val cleanChannel = if (normScope == "channel") channelName?.trim()?.takeIf { it.isNotEmpty() } else null
-        val cleanCategory = if (normScope == "category") category?.trim()?.takeIf { it.isNotEmpty() } else category?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanCategory = category?.trim()?.takeIf { it.isNotEmpty() }
         val finalScope = if (normScope == "channel" && cleanChannel == null) {
             if (cleanCategory != null) "category" else "global"
         } else if (normScope == "category" && cleanCategory == null) {
@@ -260,19 +261,43 @@ class FormatTemplateRepository(
             normScope
         }
 
-        val existing = if (id != null && id > 0) db.formatTemplateDao().getTemplateById(id) else null
+        val explicitExisting = if (id != null && id > 0) db.formatTemplateDao().getTemplateById(id) else null
+        val scopeMatchedExisting = if (explicitExisting == null && mergeExistingInScope) {
+            findMatchingActiveTemplate(finalScope, cleanChannel, cleanCategory)
+        } else null
+        val existing = explicitExisting ?: scopeMatchedExisting
+        val mergedSpec = if (scopeMatchedExisting != null) {
+            val prevSpec = FormatTemplateRuleSpec.fromJsonString(scopeMatchedExisting.templateJson)
+            CustomFormatTemplateEngine.mergeRuleSpecs(prevSpec, ruleSpec)
+        } else {
+            ruleSpec
+        }
+        val mergedSample = if (scopeMatchedExisting != null && sampleMessage.isNotBlank() &&
+            !scopeMatchedExisting.sampleMessage.contains(sampleMessage.trim())
+        ) {
+            "${scopeMatchedExisting.sampleMessage.trim()}\n---\n${sampleMessage.trim()}".take(4000)
+        } else {
+            sampleMessage.ifBlank { existing?.sampleMessage.orEmpty() }
+        }
+        val mergedExplanation = if (scopeMatchedExisting != null && !explanation.isNullOrBlank()) {
+            val base = existing?.explanation.orEmpty().trim()
+            if (base.isBlank() || explanation == base) explanation else "$base | Merged: $explanation".take(1000)
+        } else {
+            explanation ?: existing?.explanation
+        }
+
         val entity = if (existing != null) {
             existing.copy(
-                name = name.trim().ifBlank { existing.name },
+                name = if (explicitExisting != null) name.trim().ifBlank { existing.name } else existing.name.ifBlank { name.trim() },
                 scope = finalScope,
                 channelName = if (finalScope == "channel") cleanChannel else null,
-                category = if (finalScope == "category") cleanCategory else cleanCategory,
-                priority = priority.coerceIn(1, 1000),
+                category = cleanCategory ?: existing.category,
+                priority = if (explicitExisting != null) priority.coerceIn(1, 1000) else maxOf(existing.priority, priority.coerceIn(1, 1000)),
                 enabled = if (enabled) 1 else 0,
                 source = source.ifBlank { existing.source },
-                sampleMessage = sampleMessage.ifBlank { existing.sampleMessage },
-                templateJson = ruleSpec.toJsonString(),
-                explanation = explanation ?: existing.explanation,
+                sampleMessage = mergedSample,
+                templateJson = mergedSpec.toJsonString(),
+                explanation = mergedExplanation,
                 updatedAt = now
             )
         } else {
@@ -285,7 +310,7 @@ class FormatTemplateRepository(
                 enabled = if (enabled) 1 else 0,
                 source = source.ifBlank { "local_learned" },
                 sampleMessage = sampleMessage,
-                templateJson = ruleSpec.toJsonString(),
+                templateJson = mergedSpec.toJsonString(),
                 explanation = explanation,
                 matchCount = 0,
                 lastMatchedAt = null,
@@ -323,6 +348,25 @@ class FormatTemplateRepository(
             eventBus.emit(AppEvent("signal.changed", null, "template_reparsed", "fixed=$fixedCount", now))
         }
         return SaveFormatTemplateResult(saved, reparsedCount, fixedCount)
+    }
+
+    suspend fun findMatchingActiveTemplate(
+        scope: String,
+        channelName: String?,
+        category: String?
+    ): SignalFormatTemplateEntity? {
+        val normScope = scope.trim().lowercase(Locale.US)
+        val normChannel = channelName.orEmpty().trim().lowercase(Locale.US)
+        val normCategory = category.orEmpty().trim().lowercase(Locale.US)
+        return db.formatTemplateDao().getEnabledTemplates().firstOrNull { tpl ->
+            if (!tpl.scope.equals(normScope, ignoreCase = true)) return@firstOrNull false
+            when (normScope) {
+                "channel" -> normChannel.isNotEmpty() && tpl.channelName.orEmpty().trim().lowercase(Locale.US) == normChannel
+                "category" -> normCategory.isNotEmpty() && tpl.category.orEmpty().trim().lowercase(Locale.US) == normCategory
+                "global" -> true
+                else -> false
+            }
+        }
     }
 
     /**

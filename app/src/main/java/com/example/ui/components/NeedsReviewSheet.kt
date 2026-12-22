@@ -59,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.repository.EnrichedSignal
 import com.example.data.repository.SignalEditPayload
+import com.example.domain.parser.TemplateAnchorHints
 import com.example.ui.viewmodel.FormatAiUiState
 import com.example.ui.viewmodel.QuickFixLearnRequest
 import com.example.ui.theme.AmberContainer
@@ -226,14 +227,17 @@ fun NeedsReviewQuickFixSheet(
             }
             var learnScope by remember(r.id) { mutableStateOf("channel") }
             var learnOffsetMode by remember(r.id) { mutableStateOf("absolute") }
+            var learnAiHints by remember(r.id) { mutableStateOf<TemplateAnchorHints?>(null) }
             var aiProvider by remember(r.id, defaultAiProvider) { mutableStateOf(defaultAiProvider) }
 
             LaunchedEffect(r.id) {
+                learnAiHints = null
                 onClearAiState()
             }
 
             LaunchedEffect(aiState) {
                 val ok = aiState as? FormatAiUiState.Success ?: return@LaunchedEffect
+                learnAiHints = ok.result.anchorHints
                 val exp = ok.result.expectedFields
                 if (!exp.symbol.isNullOrBlank()) symbol = exp.symbol
                 if (!exp.direction.isNullOrBlank()) direction = exp.direction
@@ -672,7 +676,8 @@ fun NeedsReviewQuickFixSheet(
                             QuickFixLearnRequest(
                                 templateName = learnTemplateName.trim(),
                                 scope = learnScope,
-                                offsetMode = learnOffsetMode
+                                offsetMode = learnOffsetMode,
+                                aiHints = learnAiHints
                             )
                         } else null
                         onSave(r.id, payload, true, learnReq)

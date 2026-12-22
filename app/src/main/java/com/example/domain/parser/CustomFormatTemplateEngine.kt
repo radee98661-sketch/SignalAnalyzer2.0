@@ -14,22 +14,38 @@ import kotlin.math.round
  */
 data class FieldExtractorRule(
     val anchorLabel: String? = null,
+    val anchorSynonyms: List<String> = emptyList(),
     val lineIndex: Int? = null,
     val tokenIndex: Int? = null,
     val numberStartIndex: Int? = null,
     val numberMaxCount: Int? = null,
     val regex: String? = null,
+    val alternateRegexes: List<String> = emptyList(),
     val fixedValue: String? = null,
     val valueMap: Map<String, String> = emptyMap(),
     val multiValue: Boolean = false
 ) {
+    fun allAnchors(): List<String> =
+        (listOfNotNull(anchorLabel) + anchorSynonyms)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.uppercase(Locale.US) }
+
+    fun allRegexes(): List<String> =
+        (listOfNotNull(regex) + alternateRegexes)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
     fun toJson(): JSONObject = JSONObject().apply {
         if (!anchorLabel.isNullOrBlank()) put("anchor_label", anchorLabel)
+        if (anchorSynonyms.isNotEmpty()) put("anchor_synonyms", JSONArray(anchorSynonyms))
         if (lineIndex != null) put("line_index", lineIndex)
         if (tokenIndex != null) put("token_index", tokenIndex)
         if (numberStartIndex != null) put("number_start_index", numberStartIndex)
         if (numberMaxCount != null) put("number_max_count", numberMaxCount)
         if (!regex.isNullOrBlank()) put("regex", regex)
+        if (alternateRegexes.isNotEmpty()) put("alternate_regexes", JSONArray(alternateRegexes))
         if (!fixedValue.isNullOrBlank()) put("fixed_value", fixedValue)
         if (valueMap.isNotEmpty()) {
             val vm = JSONObject()
@@ -50,13 +66,29 @@ data class FieldExtractorRule(
                     vm[k] = mapObj.optString(k, "")
                 }
             }
+            val synonyms = mutableListOf<String>()
+            obj.optJSONArray("anchor_synonyms")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i, "").trim()
+                    if (s.isNotEmpty()) synonyms += s
+                }
+            }
+            val altRegexes = mutableListOf<String>()
+            obj.optJSONArray("alternate_regexes")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i, "").trim()
+                    if (s.isNotEmpty()) altRegexes += s
+                }
+            }
             return FieldExtractorRule(
                 anchorLabel = obj.optString("anchor_label", "").trim().takeIf { it.isNotEmpty() },
+                anchorSynonyms = synonyms.distinct(),
                 lineIndex = if (obj.has("line_index") && !obj.isNull("line_index")) obj.optInt("line_index") else null,
                 tokenIndex = if (obj.has("token_index") && !obj.isNull("token_index")) obj.optInt("token_index") else null,
                 numberStartIndex = if (obj.has("number_start_index") && !obj.isNull("number_start_index")) obj.optInt("number_start_index") else null,
                 numberMaxCount = if (obj.has("number_max_count") && !obj.isNull("number_max_count")) obj.optInt("number_max_count") else null,
                 regex = obj.optString("regex", "").trim().takeIf { it.isNotEmpty() },
+                alternateRegexes = altRegexes.distinct(),
                 fixedValue = obj.optString("fixed_value", "").trim().takeIf { it.isNotEmpty() },
                 valueMap = vm,
                 multiValue = obj.optBoolean("multi_value", false)
@@ -171,7 +203,52 @@ data class TemplateAnchorHints(
     val strikeAnchor: String? = null,
     val expiryAnchor: String? = null,
     val requiredKeywords: List<String> = emptyList()
-)
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        if (!symbolAnchor.isNullOrBlank()) put("symbol_anchor", symbolAnchor)
+        if (!directionAnchor.isNullOrBlank()) put("direction_anchor", directionAnchor)
+        if (!entryAnchor.isNullOrBlank()) put("entry_anchor", entryAnchor)
+        if (!stopLossAnchor.isNullOrBlank()) put("stop_loss_anchor", stopLossAnchor)
+        if (!targetsAnchor.isNullOrBlank()) put("targets_anchor", targetsAnchor)
+        if (!optionTypeAnchor.isNullOrBlank()) put("option_type_anchor", optionTypeAnchor)
+        if (!strikeAnchor.isNullOrBlank()) put("strike_anchor", strikeAnchor)
+        if (!expiryAnchor.isNullOrBlank()) put("expiry_anchor", expiryAnchor)
+        if (requiredKeywords.isNotEmpty()) put("required_keywords", JSONArray(requiredKeywords))
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject?): TemplateAnchorHints? {
+            if (obj == null) return null
+            fun optStr(k: String): String? =
+                if (!obj.has(k) || obj.isNull(k)) null else obj.optString(k, "").trim().takeIf { it.isNotEmpty() }
+            val kws = mutableListOf<String>()
+            obj.optJSONArray("required_keywords")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i, "").trim()
+                    if (s.isNotEmpty()) kws += s
+                }
+            }
+            val hints = TemplateAnchorHints(
+                symbolAnchor = optStr("symbol_anchor"),
+                directionAnchor = optStr("direction_anchor"),
+                entryAnchor = optStr("entry_anchor"),
+                stopLossAnchor = optStr("stop_loss_anchor"),
+                targetsAnchor = optStr("targets_anchor"),
+                optionTypeAnchor = optStr("option_type_anchor"),
+                strikeAnchor = optStr("strike_anchor"),
+                expiryAnchor = optStr("expiry_anchor"),
+                requiredKeywords = kws.distinct()
+            )
+            return if (
+                hints.symbolAnchor == null && hints.directionAnchor == null &&
+                hints.entryAnchor == null && hints.stopLossAnchor == null &&
+                hints.targetsAnchor == null && hints.optionTypeAnchor == null &&
+                hints.strikeAnchor == null && hints.expiryAnchor == null &&
+                hints.requiredKeywords.isEmpty()
+            ) null else hints
+        }
+    }
+}
 
 data class TemplateVerificationReport(
     val verified: Boolean,
@@ -670,6 +747,75 @@ object CustomFormatTemplateEngine {
         )
     }
 
+    fun mergeRuleSpecs(
+        existing: FormatTemplateRuleSpec,
+        incoming: FormatTemplateRuleSpec
+    ): FormatTemplateRuleSpec {
+        fun mergeRule(a: FieldExtractorRule?, b: FieldExtractorRule?): FieldExtractorRule? {
+            if (a == null) return b
+            if (b == null) return a
+            val anchors = (a.allAnchors() + b.allAnchors()).distinctBy { it.uppercase(Locale.US) }
+            val regexes = (a.allRegexes() + b.allRegexes()).distinct()
+            val mergedFixed = if (
+                !a.fixedValue.isNullOrBlank() &&
+                !b.fixedValue.isNullOrBlank() &&
+                a.fixedValue.equals(b.fixedValue, ignoreCase = true)
+            ) a.fixedValue else null
+            val mergedMax = when {
+                a.multiValue || b.multiValue -> if (a.numberMaxCount == b.numberMaxCount) a.numberMaxCount else null
+                else -> a.numberMaxCount ?: b.numberMaxCount
+            }
+            return FieldExtractorRule(
+                anchorLabel = anchors.firstOrNull(),
+                anchorSynonyms = anchors.drop(1),
+                lineIndex = a.lineIndex ?: b.lineIndex,
+                tokenIndex = a.tokenIndex ?: b.tokenIndex,
+                numberStartIndex = minOf(a.numberStartIndex ?: 0, b.numberStartIndex ?: 0)
+                    .takeIf { a.numberStartIndex != null || b.numberStartIndex != null },
+                numberMaxCount = mergedMax,
+                regex = regexes.firstOrNull(),
+                alternateRegexes = regexes.drop(1),
+                fixedValue = mergedFixed,
+                valueMap = a.valueMap + b.valueMap,
+                multiValue = a.multiValue || b.multiValue
+            )
+        }
+
+        val incomingUpper = incoming.requiredKeywords
+            .map { normalizeForKeywordMatch(it) }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        // Keep only keywords present across BOTH examples; if anchors diverged cleanly (e.g. TP1 vs Target),
+        // relaxing to empty avoids rejecting valid variations while field/anchor rules carry discrimination.
+        val mergedKeywords = if (existing.requiredKeywords.isEmpty() || incomingUpper.isEmpty()) {
+            emptyList()
+        } else {
+            existing.requiredKeywords
+                .filter { normalizeForKeywordMatch(it) in incomingUpper }
+                .distinctBy { normalizeForKeywordMatch(it) }
+                .take(4)
+        }
+
+        return FormatTemplateRuleSpec(
+            version = maxOf(existing.version, incoming.version),
+            preferOverBuiltin = existing.preferOverBuiltin || incoming.preferOverBuiltin,
+            requiredKeywords = mergedKeywords,
+            lineCountHint = if (existing.lineCountHint == incoming.lineCountHint) existing.lineCountHint else 0,
+            blockDelimiterRegex = existing.blockDelimiterRegex ?: incoming.blockDelimiterRegex,
+            offsetMode = if (incoming.offsetMode != "absolute") incoming.offsetMode else existing.offsetMode,
+            slOffsetMode = if (incoming.slOffsetMode != "absolute") incoming.slOffsetMode else existing.slOffsetMode,
+            defaultEntryMode = if (incoming.defaultEntryMode != "limit") incoming.defaultEntryMode else existing.defaultEntryMode,
+            symbolRule = mergeRule(existing.symbolRule, incoming.symbolRule),
+            directionRule = mergeRule(existing.directionRule, incoming.directionRule),
+            entryRule = mergeRule(existing.entryRule, incoming.entryRule),
+            stopLossRule = mergeRule(existing.stopLossRule, incoming.stopLossRule),
+            targetsRule = mergeRule(existing.targetsRule, incoming.targetsRule),
+            optionTypeRule = mergeRule(existing.optionTypeRule, incoming.optionTypeRule),
+            strikePriceRule = mergeRule(existing.strikePriceRule, incoming.strikePriceRule),
+            expiryDateRule = mergeRule(existing.expiryDateRule, incoming.expiryDateRule)
+        )
+    }
+
     /**
      * Executes custom templates in strict specificity order: Channel -> Category -> Global.
      * Returns the winning match or null if no template applies cleanly.
@@ -868,12 +1014,16 @@ object CustomFormatTemplateEngine {
             return null
         }
 
+        val optionType = extractOptionType(block, lines, spec.optionTypeRule)
         val direction = extractDirection(block, lines, spec.directionRule)
-        val symbol = extractSymbol(block, lines, spec.symbolRule, direction, category)
+        val symbol = normalizeExtractedSymbolForCategory(
+            extractSymbol(block, lines, spec.symbolRule, direction, category),
+            category,
+            optionType
+        )
         val entryNums = extractNumbers(block, lines, spec.entryRule)
         val rawSl = extractNumbers(block, lines, spec.stopLossRule).firstOrNull()
         val rawTargets = extractNumbers(block, lines, spec.targetsRule)
-        val optionType = extractOptionType(block, lines, spec.optionTypeRule)
         val strikePrice = extractNumbers(block, lines, spec.strikePriceRule).firstOrNull()
         val expiryDate = extractExpiry(block, lines, spec.expiryDateRule)
 
@@ -1023,18 +1173,26 @@ object CustomFormatTemplateEngine {
                         uw == variant || variant.startsWith("$uw ") || canonicalCompareSymbol(uw) == canonicalCompareSymbol(expectedSymbol)
                     }.takeIf { it >= 0 }
 
+                    val buyThenSymRegex =
+                        """(?im)\b(?:BUY|SELL|LONG|SHORT)\s+(?:ONLY\s+)?([A-Za-z][A-Za-z0-9/ &._-]{1,28}?)(?=\s*(?:[:=|\-@$\u20B9]|\b(?:NOW|CMP|ABOVE|BELOW|AT|NEAR|AROUND|CE|PE|CALL|PUT|FUT)\b|\d|$))"""
+                    val symThenBuyRegex =
+                        """(?im)^[^\p{L}\p{N}]*([A-Za-z][A-Za-z0-9/ &._-]{1,28}?)\s+\b(?:BUY|SELL|LONG|SHORT)\b"""
+
                     // Build a generalized regex so ANY future symbol in the same slot is captured!
+                    var altRegexes: List<String> = emptyList()
                     val genRegex = when {
                         !anchor.isNullOrBlank() && anchor.uppercase(Locale.US) !in BUY_TOKENS && anchor.uppercase(Locale.US) !in SELL_TOKENS -> {
                             """(?im)${Regex.escape(anchor)}[\s:=->•|\-]*([A-Za-z][A-Za-z0-9/ &._-]{1,28}?)(?=\s*(?:[:=|\-@$\u20B9]|\b(?:BUY|SELL|LONG|SHORT|NOW|CMP|ABOVE|BELOW|AT|CE|PE|CALL|PUT|FUT)\b|\d|$))"""
                         }
                         expectedDir != null && Regex("""\b(BUY|SELL|LONG|SHORT)\b""", RegexOption.IGNORE_CASE).find(line)?.range?.last?.let { it < pos } == true -> {
-                            // Pattern: BUY <SYMBOL> <PRICE>
-                            """(?im)\b(?:BUY|SELL|LONG|SHORT)\s+(?:ONLY\s+)?([A-Za-z][A-Za-z0-9/ &._-]{1,28}?)(?=\s*(?:[:=|\-@$\u20B9]|\b(?:NOW|CMP|ABOVE|BELOW|AT|NEAR|AROUND|CE|PE|CALL|PUT|FUT)\b|\d|$))"""
+                            // Pattern: BUY <SYMBOL> <PRICE> (plus fallback <SYMBOL> BUY)
+                            altRegexes = listOf(symThenBuyRegex)
+                            buyThenSymRegex
                         }
                         expectedDir != null && Regex("""\b(BUY|SELL|LONG|SHORT)\b""", RegexOption.IGNORE_CASE).find(line)?.range?.first?.let { it > pos } == true -> {
-                            // Pattern: <SYMBOL> BUY <PRICE>
-                            """(?im)^[^\p{L}\p{N}]*([A-Za-z][A-Za-z0-9/ &._-]{1,28}?)\s+\b(?:BUY|SELL|LONG|SHORT)\b"""
+                            // Pattern: <SYMBOL> BUY <PRICE> (plus fallback BUY <SYMBOL>)
+                            altRegexes = listOf(buyThenSymRegex)
+                            symThenBuyRegex
                         }
                         else -> null
                     }
@@ -1043,7 +1201,8 @@ object CustomFormatTemplateEngine {
                         anchorLabel = anchor?.takeIf { it.uppercase(Locale.US) !in BUY_TOKENS && it.uppercase(Locale.US) !in SELL_TOKENS },
                         lineIndex = idx,
                         tokenIndex = tokenIdx,
-                        regex = genRegex
+                        regex = genRegex,
+                        alternateRegexes = altRegexes
                     )
                 }
             }
@@ -1183,15 +1342,15 @@ object CustomFormatTemplateEngine {
         if (rule == null) return null
         if (!rule.fixedValue.isNullOrBlank()) return normalizeDirection(rule.fixedValue)
 
-        rule.regex?.let { pattern ->
+        for (pattern in rule.allRegexes()) {
             runCatching { Regex(pattern) }.getOrNull()?.find(block)?.let { m ->
                 val raw = m.groupValues.getOrNull(1)?.takeIf { it.isNotBlank() } ?: m.value
                 normalizeDirection(rule.valueMap[raw.uppercase(Locale.US)] ?: raw)?.let { return it }
             }
         }
 
-        if (!rule.anchorLabel.isNullOrBlank()) {
-            findSegmentAfterAnchor(lines, rule.anchorLabel)?.let { seg ->
+        for (anchor in rule.allAnchors()) {
+            findSegmentAfterAnchor(lines, anchor)?.let { seg ->
                 findDirectionInText(seg, rule.valueMap)?.let { return it }
             }
         }
@@ -1215,7 +1374,7 @@ object CustomFormatTemplateEngine {
         if (rule == null) return null
         if (!rule.fixedValue.isNullOrBlank()) return cleanExtractedSymbol(rule.fixedValue, category)
 
-        rule.regex?.let { pattern ->
+        for (pattern in rule.allRegexes()) {
             runCatching { Regex(pattern) }.getOrNull()?.find(block)?.let { m ->
                 val raw = m.groupValues.getOrNull(1)?.takeIf { it.isNotBlank() } ?: m.value
                 val cleaned = cleanExtractedSymbol(rule.valueMap[raw.uppercase(Locale.US)] ?: raw, category)
@@ -1223,8 +1382,8 @@ object CustomFormatTemplateEngine {
             }
         }
 
-        if (!rule.anchorLabel.isNullOrBlank()) {
-            findSegmentAfterAnchor(lines, rule.anchorLabel)?.let { seg ->
+        for (anchor in rule.allAnchors()) {
+            findSegmentAfterAnchor(lines, anchor)?.let { seg ->
                 val cand = seg.split(Regex("""\s*(?:[:=|\-@$\u20B9]|\b(?:BUY|SELL|LONG|SHORT|NOW|CMP|ABOVE|BELOW|AT)\b|\d)"""), limit = 2)
                     .firstOrNull().orEmpty()
                 val cleaned = cleanExtractedSymbol(cand, category)
@@ -1269,7 +1428,7 @@ object CustomFormatTemplateEngine {
             return parseAllNumbers(rule.fixedValue)
         }
 
-        rule.regex?.let { pattern ->
+        for (pattern in rule.allRegexes()) {
             val rx = runCatching { Regex(pattern) }.getOrNull()
             if (rx != null) {
                 val m = rx.find(block)
@@ -1281,13 +1440,13 @@ object CustomFormatTemplateEngine {
             }
         }
 
-        if (!rule.anchorLabel.isNullOrBlank()) {
-            val anchorSegments = findAllSegmentsAfterAnchor(lines, rule.anchorLabel)
+        for (anchor in rule.allAnchors()) {
+            val anchorSegments = findAllSegmentsAfterAnchor(lines, anchor)
             if (anchorSegments.isNotEmpty()) {
                 val collected = mutableListOf<Double>()
                 for (seg in anchorSegments) {
                     // Stop at another known label if multiple fields share a line (e.g. "ENTRY 100 SL 90 TP 120")
-                    val clipped = clipSegmentAtNextLabel(seg, rule.anchorLabel)
+                    val clipped = clipSegmentAtNextLabel(seg, anchor)
                     collected += parseAllNumbers(clipped)
                     if (!rule.multiValue && collected.isNotEmpty()) break
                 }
@@ -1324,7 +1483,7 @@ object CustomFormatTemplateEngine {
     private fun extractExpiry(block: String, lines: List<String>, rule: FieldExtractorRule?): String? {
         if (rule == null) return null
         if (!rule.fixedValue.isNullOrBlank()) return rule.fixedValue
-        val seg = rule.anchorLabel?.let { findSegmentAfterAnchor(lines, it) }
+        val seg = rule.allAnchors().firstNotNullOfOrNull { findSegmentAfterAnchor(lines, it) }
             ?: rule.lineIndex?.let { lines.getOrNull(it) }
             ?: block
         return EXPIRY_REGEX.find(seg)?.value?.trim() ?: EXPIRY_REGEX.find(block)?.value?.trim()
@@ -1572,6 +1731,20 @@ object CustomFormatTemplateEngine {
         return if (m != null && m.range.first > 0) seg.substring(0, m.range.first) else seg
     }
 
+    private fun normalizeExtractedSymbolForCategory(
+        symbol: String?,
+        category: String,
+        optionType: String?
+    ): String? {
+        val clean = symbol?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return null
+        val normCat = DefaultRulesEngine.normalizeSlCategory(category, clean, optionType)
+        if (normCat == "FOREX") {
+            val compact = clean.replace("/", "").replace(" ", "")
+            return ParserConstants.FOREX_SYMBOL_ALIASES[compact] ?: compact
+        }
+        return clean
+    }
+
     private fun cleanExtractedSymbol(raw: String, category: String): String? {
         val cleaned = raw
             .replace(NOISE_PREFIX_CHARS, "")
@@ -1580,18 +1753,23 @@ object CustomFormatTemplateEngine {
             .trim()
             .uppercase(Locale.US)
         if (cleaned.length < 2) return null
-        val noSpace = cleaned.replace(" ", "")
+        val noSpace = cleaned.replace(" ", "").replace("/", "")
         if (noSpace in BUY_TOKENS || noSpace in SELL_TOKENS) return null
-        // Preserve COMEX qualifiers if present, otherwise return clean uppercase ticker
+        val normCat = DefaultRulesEngine.normalizeSlCategory(category, noSpace, null)
+        // Preserve COMEX qualifiers if present; normalize Forex aliases (e.g. plain "GOLD"/"XAU" -> "XAUUSD")
         return when {
             cleaned.contains("CRUDE OIL COMEX") || cleaned.contains("CRUDEOIL COMEX") -> "USOIL"
             cleaned.contains("GOLD COMEX") -> "XAUUSD"
             cleaned.contains("SILVER COMEX") -> "XAGUSD"
+            normCat == "FOREX" && ParserConstants.FOREX_SYMBOL_ALIASES.containsKey(cleaned) ->
+                ParserConstants.FOREX_SYMBOL_ALIASES[cleaned]
+            normCat == "FOREX" && ParserConstants.FOREX_SYMBOL_ALIASES.containsKey(noSpace) ->
+                ParserConstants.FOREX_SYMBOL_ALIASES[noSpace]
             cleaned.contains("NATURAL GAS") -> "NATURALGAS"
             cleaned.contains("CRUDE OIL") -> "CRUDEOIL"
             cleaned.contains("BANK NIFTY") -> "BANKNIFTY"
             cleaned.contains("FIN NIFTY") -> "FINNIFTY"
-            else -> cleaned.replace("/", "").replace(" ", "")
+            else -> noSpace
         }
     }
 

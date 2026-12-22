@@ -98,6 +98,8 @@
             <span class="muted">Select a channel to open message history</span>
           </div>
         </div>
+        <div id="inbox-stats-popover" class="inbox-stats-popover" style="display:none"></div>
+        <div id="inbox-date-filter-strip" class="inbox-date-filter-strip" style="display:none"></div>
         <div id="inbox-messages" class="inbox-messages">
           <div class="inbox-empty-state">
             <div class="inbox-empty-icon">&#128172;</div>
@@ -106,7 +108,13 @@
           </div>
         </div>
       </div>
+
+      <aside id="inbox-preview-pane" class="inbox-preview-pane" aria-hidden="true">
+        <div id="inbox-preview-head" class="inbox-preview-head"></div>
+        <div id="inbox-preview-body" class="inbox-preview-body"></div>
+      </aside>
     </div>
+    <div id="inbox-hm-tooltip" class="inbox-hm-tooltip" style="display:none" role="tooltip"></div>
   </section>
 
   <section id="notifications" class="view">

@@ -16,7 +16,9 @@ import com.example.domain.parser.CustomFormatTemplateEngine
 import com.example.domain.parser.DefaultRulesEngine
 import com.example.domain.parser.ExpectedSignalFields
 import com.example.domain.parser.FormatTemplateRuleSpec
+import com.example.domain.parser.ParserConstants
 import com.example.domain.parser.SignalParser
+import com.example.domain.parser.TemplateAnchorHints
 import com.example.domain.verification.BucketStrikeSlot
 import com.example.domain.verification.MultiStrikeComparisonRow
 import com.example.domain.verification.OptionsContractHelper
@@ -501,6 +503,9 @@ data class InboxChannelItem(
     val todayMessages: Int,
     val parsedCount: Int,
     val needsReviewCount: Int,
+    val winsCount: Int = 0,
+    val lossesCount: Int = 0,
+    val winRate: Double? = null,
     val lastMessage: String,
     val lastTime: String,
     val lastRawId: Long
@@ -608,6 +613,13 @@ data class SignalEditPayload(
     val revertToRawScale: Boolean = false
 )
 
+data class SignalUpdateOutcome(
+    val updated: Boolean,
+    val normalizedSymbol: String? = null,
+    val forexRrApplied: Boolean = false,
+    val forexRrNote: String? = null
+)
+
 class SignalRepository(
     private val context: Context?,
     val db: AppDatabase,
@@ -677,6 +689,7 @@ class SignalRepository(
     private val sqlSummaryCache = ConcurrentHashMap<String, CachedEntry<Pair<Int, FilteredPnlSummary>>>()
     private val inboxChannelsCache = ConcurrentHashMap<String, CachedEntry<List<InboxChannelItem>>>()
     private val inboxMessagesCache = ConcurrentHashMap<String, CachedEntry<InboxChannelHistory>>()
+    private val inboxChannelStatsCache = ConcurrentHashMap<String, CachedEntry<InboxChannelStats>>()
 
     fun invalidateCaches(bumpVersion: Boolean = false) {
         if (bumpVersion) eventBus.bumpMutationVersion()
@@ -689,6 +702,7 @@ class SignalRepository(
         sqlSummaryCache.clear()
         inboxChannelsCache.clear()
         inboxMessagesCache.clear()
+        inboxChannelStatsCache.clear()
     }
 
     private suspend fun getCachedSettingsBundle(): CachedSettingsBundle {
@@ -762,19 +776,31 @@ class SignalRepository(
         templateName: String,
         scope: String,
         offsetMode: String = "absolute",
-        reparseMatchingNow: Boolean = true
+        reparseMatchingNow: Boolean = true,
+        aiHints: TemplateAnchorHints? = null
     ): SaveFormatTemplateResult? {
         val joined = db.coreDao().getSignalJoinedById(signalId) ?: return null
         val rawMessage = joined.message.orEmpty().trim()
         if (rawMessage.isEmpty()) return null
+        val effCat = joined.signalCategory?.takeIf { it.isNotBlank() } ?: joined.category.orEmpty()
+        val rawSymbol = (edit.symbol ?: joined.symbol)?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() }
+        val optType = edit.optionType ?: joined.optionType
+        val normalizedSym = if (rawSymbol != null &&
+            DefaultRulesEngine.normalizeSlCategory(effCat, rawSymbol, optType) == "FOREX"
+        ) {
+            val compact = rawSymbol.replace("/", "").replace(" ", "")
+            ParserConstants.FOREX_SYMBOL_ALIASES[compact] ?: compact
+        } else {
+            rawSymbol
+        }
         val expected = ExpectedSignalFields(
-            symbol = edit.symbol ?: joined.symbol,
+            symbol = normalizedSym,
             direction = edit.direction ?: joined.direction,
             entryPrice = edit.entryPrice ?: joined.entryPrice,
             additionalEntries = edit.additionalEntries.orEmpty(),
             stopLoss = edit.stopLoss,
             targets = edit.targets.orEmpty(),
-            optionType = edit.optionType,
+            optionType = optType,
             strikePrice = edit.strikePrice,
             expiryDate = edit.expiryDate,
             entryMode = edit.entryMode.orEmpty().ifBlank { "limit" },
@@ -783,16 +809,17 @@ class SignalRepository(
         val draft = CustomFormatTemplateEngine.learnFromExample(
             rawMessage = rawMessage,
             expected = expected,
-            category = joined.category.orEmpty(),
+            category = effCat,
             channel = joined.channel.orEmpty(),
-            preferOverBuiltin = true
+            preferOverBuiltin = true,
+            aiHints = aiHints
         )
         return saveFormatTemplateAndReparse(
             name = templateName.trim().ifBlank { draft.suggestedName },
             scope = scope,
             channelName = joined.channel,
             category = joined.category,
-            source = "quick_fix_learned",
+            source = if (aiHints != null) "ai_quick_fix_learned" else "quick_fix_learned",
             sampleMessage = rawMessage,
             ruleSpec = draft.ruleSpec,
             explanation = draft.explanation,
@@ -2641,9 +2668,16 @@ class SignalRepository(
         return cats to chans
     }
 
-    suspend fun updateSignal(signalId: Long, edit: SignalEditPayload): Boolean {
-        val existing = db.coreDao().getSignalById(signalId) ?: return false
+    suspend fun updateSignal(signalId: Long, edit: SignalEditPayload): Boolean =
+        updateSignalWithResult(signalId, edit).updated
+
+    suspend fun updateSignalWithResult(signalId: Long, edit: SignalEditPayload): SignalUpdateOutcome {
+        val existing = db.coreDao().getSignalById(signalId) ?: return SignalUpdateOutcome(false)
         val now = TimeUtils.utcNowIso()
+        var finalNormSymbol: String? = null
+        var forexRrApplied = false
+        var forexRrNote: String? = null
+
         db.withTransaction {
             val core = db.coreDao()
             val verDao = db.verificationDao()
@@ -2687,21 +2721,80 @@ class SignalRepository(
                     explanation = revertNote,
                     updatedAt = now
                 )
+                finalNormSymbol = existing.symbol
             } else {
-                val cleanExpl = com.example.domain.verification.PriceScaleNormalizer.stripScaleNote(existing.parsingExplanation)
+                val joinedNow = core.getSignalJoinedById(signalId)
+                val effCatSource = existing.signalCategory?.takeIf { it.isNotBlank() }
+                    ?: joinedNow?.category.orEmpty()
+                val rawSymInput = if (edit.hasSymbol) edit.symbol else existing.symbol
+                val updDir = (if (edit.hasDirection) edit.direction else existing.direction)?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() }
+                val updEntry = if (edit.hasEntryPrice) edit.entryPrice else existing.entryPrice
+                val updExtras = edit.additionalEntries ?: JsonUtils.jsonToDoubleList(existing.additionalEntries)
+                var updSl = if (edit.hasStopLoss) edit.stopLoss else existing.stopLoss
+                var updTargets = edit.targets ?: JsonUtils.jsonToDoubleList(existing.targets)
+                val updOptType = if (edit.hasOptionType) edit.optionType else existing.optionType
+                val updStrike = if (edit.hasStrikePrice) edit.strikePrice else existing.strikePrice
+                val updExp = if (edit.hasExpiryDate) edit.expiryDate else existing.expiryDate
+                val updEntryMode = (edit.entryMode ?: existing.entryMode).ifBlank { "limit" }
+
+                val effSlCat = DefaultRulesEngine.normalizeSlCategory(effCatSource, rawSymInput, updOptType)
+                val updSym = if (effSlCat == "FOREX" && !rawSymInput.isNullOrBlank()) {
+                    val compact = rawSymInput.trim().uppercase(Locale.US).replace("/", "").replace(" ", "")
+                    ParserConstants.FOREX_SYMBOL_ALIASES[compact] ?: rawSymInput.trim().uppercase(Locale.US)
+                } else {
+                    rawSymInput
+                }
+                finalNormSymbol = updSym
+
+                var cleanExpl = com.example.domain.verification.PriceScaleNormalizer.stripScaleNote(existing.parsingExplanation)
                     .ifBlank { existing.parsingExplanation.orEmpty() }
+
+                val settingsMap = core.getAllSettings().associate { it.key to it.value }
+                val forexRrConfig = DefaultRulesEngine.resolveForexRrConfig(settingsMap)
+                if (effSlCat == "FOREX" && forexRrConfig.enabled && !updSym.isNullOrBlank() && updDir in setOf("BUY", "SELL")) {
+                    val candidateParsed = ParsedSignal(
+                        category = effCatSource,
+                        symbol = updSym,
+                        direction = updDir,
+                        entryPrice = updEntry,
+                        additionalEntries = updExtras,
+                        stopLoss = updSl,
+                        targets = updTargets,
+                        optionType = updOptType,
+                        strikePrice = updStrike,
+                        expiryDate = updExp,
+                        entryMode = updEntryMode,
+                        status = "parsed",
+                        explanation = cleanExpl
+                    )
+                    val rrApplied = DefaultRulesEngine.applyForexOneToOneRule(candidateParsed, effCatSource, forexRrConfig)
+                    val slAdjusted = updSl == null && rrApplied.stopLoss != null
+                    val tpAdjusted = rrApplied.targets != updTargets
+                    if (slAdjusted || tpAdjusted) {
+                        updSl = rrApplied.stopLoss
+                        updTargets = rrApplied.targets
+                        cleanExpl = rrApplied.explanation
+                        forexRrApplied = true
+                        val parts = buildList {
+                            if (slAdjusted && updSl != null) add("SL=${DefaultRulesEngine.formatG(updSl)}")
+                            if (tpAdjusted && updTargets.isNotEmpty()) add("TP1=${DefaultRulesEngine.formatG(updTargets.first())}")
+                        }
+                        forexRrNote = "Forex 1:1 RR adjusted ${parts.joinToString(", ")}"
+                    }
+                }
+
                 core.updateSignalParsedFields(
                     id = signalId,
-                    symbol = if (edit.hasSymbol) edit.symbol else existing.symbol,
-                    direction = if (edit.hasDirection) edit.direction else existing.direction,
-                    entryPrice = if (edit.hasEntryPrice) edit.entryPrice else existing.entryPrice,
-                    additionalEntries = edit.additionalEntries?.let { JsonUtils.doubleListToJson(it) } ?: existing.additionalEntries,
-                    stopLoss = if (edit.hasStopLoss) edit.stopLoss else existing.stopLoss,
-                    targets = edit.targets?.let { JsonUtils.doubleListToJson(it) } ?: existing.targets,
-                    optionType = if (edit.hasOptionType) edit.optionType else existing.optionType,
-                    strikePrice = if (edit.hasStrikePrice) edit.strikePrice else existing.strikePrice,
-                    expiryDate = if (edit.hasExpiryDate) edit.expiryDate else existing.expiryDate,
-                    entryMode = edit.entryMode ?: existing.entryMode,
+                    symbol = updSym,
+                    direction = updDir,
+                    entryPrice = updEntry,
+                    additionalEntries = JsonUtils.doubleListToJson(updExtras),
+                    stopLoss = updSl,
+                    targets = JsonUtils.doubleListToJson(updTargets),
+                    optionType = updOptType,
+                    strikePrice = updStrike,
+                    expiryDate = updExp,
+                    entryMode = updEntryMode,
                     parsingStatus = "manually_corrected",
                     parsingConfidence = existing.parsingConfidence,
                     manualReviewStatus = edit.manualReviewStatus ?: existing.manualReviewStatus,
@@ -2711,9 +2804,6 @@ class SignalRepository(
                 )
                 core.clearSignalScaleMetadata(signalId, now)
                 core.clearSignalResolvedContract(signalId, now)
-                val updSym = if (edit.hasSymbol) edit.symbol else existing.symbol
-                val updExp = if (edit.hasExpiryDate) edit.expiryDate else existing.expiryDate
-                val joinedNow = core.getSignalJoinedById(signalId)
                 val sigEditDate = TimeUtils.notificationInstant(
                     edit.notificationTime ?: joinedNow?.notificationTime,
                     joinedNow?.receivedAt
@@ -2752,10 +2842,15 @@ class SignalRepository(
                     verDao.rescheduleSignal(signalId, start.toString(), first, first, now)
                 }
             }
-            core.insertSystemLog(SystemLogEntity(createdAt = now, severity = "INFO", source = "signals", message = "Manual correction for signal $signalId"))
+            core.insertSystemLog(SystemLogEntity(createdAt = now, severity = "INFO", source = "signals", message = "Manual correction for signal $signalId${forexRrNote?.let { " ($it)" } ?: ""}"))
         }
         eventBus.emit(AppEvent("signal.changed", signalId, "updated", null, now))
-        return true
+        return SignalUpdateOutcome(
+            updated = true,
+            normalizedSymbol = finalNormSymbol,
+            forexRrApplied = forexRrApplied,
+            forexRrNote = forexRrNote
+        )
     }
 
     suspend fun deleteSignal(signalId: Long): Int {
@@ -4037,7 +4132,7 @@ class SignalRepository(
         val sql = buildString {
             append(
                 "SELECT agg.channel, agg.category, agg.total_messages, agg.today_messages, " +
-                    "agg.parsed_count, agg.needs_review_count, " +
+                    "agg.parsed_count, agg.needs_review_count, agg.wins_count, agg.losses_count, " +
                     "r2.message AS last_message, agg.last_time, agg.last_raw_id " +
                     "FROM (" +
                     "SELECT COALESCE(NULLIF(TRIM(r.channel),''), 'Unknown') AS channel, " +
@@ -4046,6 +4141,8 @@ class SignalRepository(
                     "COALESCE(SUM(CASE WHEN substr(COALESCE(r.notification_time, r.received_at), 1, 10) = ? THEN 1 ELSE 0 END), 0) AS today_messages, " +
                     "COALESCE(SUM(CASE WHEN s.parsing_status IN ('parsed','manually_corrected') THEN 1 ELSE 0 END), 0) AS parsed_count, " +
                     "COALESCE(SUM(CASE WHEN s.parsing_status = 'needs_review' OR s.manual_review_status = 'required' THEN 1 ELSE 0 END), 0) AS needs_review_count, " +
+                    "COALESCE(SUM(CASE WHEN r.is_duplicate = 0 AND s.parsing_status IN ('parsed','manually_corrected') AND (s.verification_status = 'target_hit' OR s.final_result = 'target_hit') THEN 1 ELSE 0 END), 0) AS wins_count, " +
+                    "COALESCE(SUM(CASE WHEN r.is_duplicate = 0 AND s.parsing_status IN ('parsed','manually_corrected') AND (s.verification_status = 'stop_loss_hit' OR s.final_result = 'stop_loss_hit') THEN 1 ELSE 0 END), 0) AS losses_count, " +
                     "MAX(COALESCE(r.notification_time, r.received_at)) AS last_time, " +
                     "MAX(r.id) AS last_raw_id " +
                     "FROM raw_notifications r LEFT JOIN signals s ON s.raw_notification_id = r.id"
@@ -4065,6 +4162,8 @@ class SignalRepository(
             val key = ch to canonCat
             val prev = merged[key]
             if (prev == null) {
+                val decided = row.winsCount + row.lossesCount
+                val wr = if (decided > 0) DefaultRulesEngine.roundValue(100.0 * row.winsCount / decided.toDouble(), 1) else null
                 merged[key] = InboxChannelItem(
                     channel = ch,
                     category = canonCat,
@@ -4072,17 +4171,27 @@ class SignalRepository(
                     todayMessages = row.todayMessages,
                     parsedCount = row.parsedCount,
                     needsReviewCount = row.needsReviewCount,
+                    winsCount = row.winsCount,
+                    lossesCount = row.lossesCount,
+                    winRate = wr,
                     lastMessage = row.lastMessage.orEmpty(),
                     lastTime = row.lastTime.orEmpty(),
                     lastRawId = row.lastRawId
                 )
             } else {
                 val useNew = row.lastRawId > prev.lastRawId
+                val nextWins = prev.winsCount + row.winsCount
+                val nextLosses = prev.lossesCount + row.lossesCount
+                val decided = nextWins + nextLosses
+                val wr = if (decided > 0) DefaultRulesEngine.roundValue(100.0 * nextWins / decided.toDouble(), 1) else null
                 merged[key] = prev.copy(
                     totalMessages = prev.totalMessages + row.totalMessages,
                     todayMessages = prev.todayMessages + row.todayMessages,
                     parsedCount = prev.parsedCount + row.parsedCount,
                     needsReviewCount = prev.needsReviewCount + row.needsReviewCount,
+                    winsCount = nextWins,
+                    lossesCount = nextLosses,
+                    winRate = wr,
                     lastMessage = if (useNew) row.lastMessage.orEmpty() else prev.lastMessage,
                     lastTime = if (useNew) row.lastTime.orEmpty() else prev.lastTime,
                     lastRawId = maxOf(prev.lastRawId, row.lastRawId)
@@ -4099,16 +4208,20 @@ class SignalRepository(
         channel: String,
         category: String = "",
         search: String = "",
-        limit: Int = 200
+        limit: Int = 200,
+        date: String = ""
     ): InboxChannelHistory {
         val core = db.coreDao()
         val clampedLimit = limit.coerceIn(1, 1000)
         val cleanChannel = channel.trim().ifEmpty { "Unknown" }
         val canonCat = if (category.isNotBlank()) canonicalCategory(category) else ""
         val q = search.trim()
+        val cleanDate = date.trim()
+        val parsedDate = cleanDate.takeIf { it.isNotEmpty() }?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+        val dateBounds = parsedDate?.let { SignalLifecyclePolicy.istDayBoundsUtc(it) }
         val ver = eventBus.inboxVersion
 
-        val msgCacheKey = "$cleanChannel|$canonCat|${q.lowercase(Locale.US)}|$clampedLimit"
+        val msgCacheKey = "$cleanChannel|$canonCat|${q.lowercase(Locale.US)}|${parsedDate?.toString().orEmpty()}|$clampedLimit"
         inboxMessagesCache[msgCacheKey]?.let { cached ->
             if (cached.version == ver) return cached.value
         }
@@ -4138,6 +4251,11 @@ class SignalRepository(
                 args += pat
                 args += pat
             }
+            if (dateBounds != null) {
+                where += "COALESCE(r.notification_time, r.received_at) >= ? AND COALESCE(r.notification_time, r.received_at) < ?"
+                args += dateBounds.first.toString()
+                args += dateBounds.second.toString()
+            }
             val msgSql = "SELECT r.*, s.id AS signal_id, s.symbol, s.direction, s.entry_price, s.additional_entries, " +
                 "s.stop_loss, s.targets, s.option_type, s.strike_price, s.expiry_date, s.entry_mode, " +
                 "s.parsing_status, s.manual_review_status, s.parsing_confidence, s.parsing_explanation, s.verification_status " +
@@ -4150,7 +4268,7 @@ class SignalRepository(
 
         var usedDirect = useDirectIndex
         var fetchedDesc = queryRows(useDirectIndex)
-        if (useDirectIndex && fetchedDesc.isEmpty() && q.isEmpty()) {
+        if (useDirectIndex && fetchedDesc.isEmpty() && q.isEmpty() && dateBounds == null) {
             // Fallback only if legacy rows have leading/trailing whitespace in r.channel
             usedDirect = false
             fetchedDesc = queryRows(false)
@@ -4161,12 +4279,14 @@ class SignalRepository(
 
         // Reuse exact channel counts from inboxChannelsCache when available so we avoid a second SQL scan
         val todayDate = LocalDate.now().toString()
-        val cachedChannelSummary = inboxChannelsCache["|$todayDate"]
-            ?.takeIf { it.version == ver }
-            ?.value
-            ?.firstOrNull { ch ->
-                ch.channel == cleanChannel && (canonCat.isBlank() || ch.category.equals(canonCat, ignoreCase = true))
-            }
+        val cachedChannelSummary = if (q.isEmpty() && dateBounds == null) {
+            inboxChannelsCache["|$todayDate"]
+                ?.takeIf { it.version == ver }
+                ?.value
+                ?.firstOrNull { ch ->
+                    ch.channel == cleanChannel && (canonCat.isBlank() || ch.category.equals(canonCat, ignoreCase = true))
+                }
+        } else null
 
         val totalCount: Int
         val parsedCount: Int
@@ -4175,7 +4295,7 @@ class SignalRepository(
             totalCount = cachedChannelSummary.totalMessages
             parsedCount = cachedChannelSummary.parsedCount
             needsReviewCount = cachedChannelSummary.needsReviewCount
-        } else if (!hasMore && q.isEmpty()) {
+        } else if (!hasMore && q.isEmpty() && dateBounds == null) {
             // All messages for this channel are already in trimmedChrono — count in memory in 0ms
             totalCount = trimmedChrono.size
             parsedCount = trimmedChrono.count { it.parsingStatus == "parsed" || it.parsingStatus == "manually_corrected" }
@@ -4194,6 +4314,11 @@ class SignalRepository(
                 val aliases = categoryAliasesFor(canonCat)
                 baseWhere += "LOWER(COALESCE(r.category,'')) IN (${aliases.joinToString(",") { "?" }})"
                 baseArgs.addAll(aliases)
+            }
+            if (dateBounds != null) {
+                baseWhere += "COALESCE(r.notification_time, r.received_at) >= ? AND COALESCE(r.notification_time, r.received_at) < ?"
+                baseArgs += dateBounds.first.toString()
+                baseArgs += dateBounds.second.toString()
             }
             val countsRow = core.queryInboxMessageCounts(
                 SimpleSQLiteQuery(
@@ -4221,6 +4346,68 @@ class SignalRepository(
         if (inboxMessagesCache.size >= 40) inboxMessagesCache.clear()
         inboxMessagesCache[msgCacheKey] = CachedEntry(ver, System.currentTimeMillis(), result)
         return result
+    }
+
+    suspend fun getInboxChannelStats(
+        channel: String,
+        category: String = "",
+        days: Int = 90
+    ): InboxChannelStats {
+        val core = db.coreDao()
+        val cleanChannel = channel.trim().ifEmpty { "Unknown" }
+        val canonCat = if (category.isNotBlank()) canonicalCategory(category) else ""
+        val clampedDays = days.coerceIn(7, 365)
+        val ver = eventBus.mutationVersion
+        val todayIst = SignalLifecyclePolicy.todayIst()
+        val cacheKey = "$cleanChannel|$canonCat|$clampedDays|$todayIst"
+        inboxChannelStatsCache[cacheKey]?.let { cached ->
+            if (cached.version == ver) return cached.value
+        }
+
+        suspend fun queryStats(directIndex: Boolean): List<InboxStatsRawRow> {
+            val where = mutableListOf<String>()
+            val args = mutableListOf<Any>()
+            if (directIndex) {
+                where += "r.channel = ?"
+                args += cleanChannel
+            } else {
+                where += "COALESCE(NULLIF(TRIM(r.channel),''), 'Unknown') = ?"
+                args += cleanChannel
+            }
+            if (canonCat.isNotBlank()) {
+                val aliases = categoryAliasesFor(canonCat)
+                where += "LOWER(COALESCE(r.category,'')) IN (${aliases.joinToString(",") { "?" }})"
+                args.addAll(aliases)
+            }
+            val sql = "SELECT r.notification_time, r.received_at, r.is_duplicate, r.duplicate_reason, " +
+                "s.parsing_status, s.manual_review_status, s.verification_status, s.final_result, " +
+                "tr.entry_hit_at, COALESCE(tr.max_tp_hit, 0) AS max_tp_hit, " +
+                "COALESCE(tr.closed_by_sl_after_tp, 0) AS closed_by_sl_after_tp, " +
+                "COALESCE(tr.tp1_pnl_amount, 0.0) AS tp1_pnl_amount, " +
+                "COALESCE(tr.sl_pnl_amount, 0.0) AS sl_pnl_amount, " +
+                "COALESCE(tr.pnl_amount, 0.0) AS pnl_amount, " +
+                "tr.pnl_currency " +
+                "FROM raw_notifications r " +
+                "LEFT JOIN signals s ON s.raw_notification_id = r.id " +
+                "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
+                "WHERE ${where.joinToString(" AND ")}"
+            return core.queryInboxStatsRows(SimpleSQLiteQuery(sql, args.toTypedArray()))
+        }
+
+        var rows = queryStats(cleanChannel != "Unknown")
+        if (rows.isEmpty() && cleanChannel != "Unknown") {
+            rows = queryStats(false)
+        }
+        val computed = InboxStatsAggregator.computeChannelStats(
+            channel = cleanChannel,
+            category = canonCat,
+            rows = rows,
+            days = clampedDays,
+            todayIst = todayIst
+        )
+        if (inboxChannelStatsCache.size >= 32) inboxChannelStatsCache.clear()
+        inboxChannelStatsCache[cacheKey] = CachedEntry(ver, System.currentTimeMillis(), computed)
+        return computed
     }
 
     suspend fun saveIntegration(

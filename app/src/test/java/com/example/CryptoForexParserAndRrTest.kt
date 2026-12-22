@@ -8,16 +8,21 @@ import com.example.data.local.InMemorySecretStore
 import com.example.data.provider.GoogleSheetsSyncClient
 import com.example.data.provider.MarketDataProviders
 import com.example.data.repository.EventBus
+import com.example.data.repository.InboxStatsAggregator
 import com.example.data.repository.ProviderFailoverManager
 import com.example.data.repository.ProviderRateLimiter
+import com.example.data.repository.SignalEditPayload
 import com.example.data.repository.SignalIngestionService
 import com.example.data.repository.SignalRepository
 import com.example.data.repository.VerificationService
 import com.example.domain.model.Candle
 import com.example.domain.model.SourceNotificationRow
+import com.example.domain.parser.CustomFormatTemplateEngine
 import com.example.domain.parser.DefaultRulesEngine
+import com.example.domain.parser.ExpectedSignalFields
 import com.example.domain.parser.ParserConstants
 import com.example.domain.parser.SignalParser
+import com.example.domain.verification.SignalLifecyclePolicy
 import com.example.util.TimeUtils
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
@@ -848,5 +853,236 @@ class CryptoForexParserAndRrTest {
         val parsedTs = SignalParser.parseSignal(msgWithTimestamp, category = "MCX")
         assertEquals(8200.0, parsedTs.entryPrice!!, 1e-6)
         assertEquals(listOf(8220.0), parsedTs.additionalEntries)
+    }
+
+    @Test
+    fun `GOLD normalizes to XAUUSD across custom templates, Quick Fix updateSignal, and Forex routing while MCX GOLD stays GOLD`() = runBlocking {
+        // 1) Custom template under Forex must normalize plain "GOLD" -> "XAUUSD"
+        val fxCustomMsg = """
+            PAIR: GOLD
+            SIDE: BUY
+            ENTRY: 3650
+            RISK: 3640
+            GOAL: 3670
+        """.trimIndent()
+        val fxDraft = CustomFormatTemplateEngine.learnFromExample(
+            rawMessage = fxCustomMsg,
+            expected = ExpectedSignalFields(
+                symbol = "XAUUSD",
+                direction = "BUY",
+                entryPrice = 3650.0,
+                stopLoss = 3640.0,
+                targets = listOf(3670.0)
+            ),
+            category = "Forex",
+            channel = "FX Desk"
+        )
+        assertTrue(fxDraft.verification.verified)
+        assertEquals("XAUUSD", fxDraft.verification.previewSignal?.symbol)
+
+        // MCX template with plain "GOLD" must preserve "GOLD"
+        val mcxDraft = CustomFormatTemplateEngine.learnFromExample(
+            rawMessage = fxCustomMsg.replace("3650", "75000").replace("3640", "74500").replace("3670", "75800"),
+            expected = ExpectedSignalFields(
+                symbol = "GOLD",
+                direction = "BUY",
+                entryPrice = 75000.0,
+                stopLoss = 74500.0,
+                targets = listOf(75800.0)
+            ),
+            category = "MCX",
+            channel = "MCX Desk"
+        )
+        assertEquals("GOLD", mcxDraft.verification.previewSignal?.symbol)
+
+        // 2) Quick Fix updateSignal saving "GOLD" in a Forex channel stores "XAUUSD" and routes to twelve_data
+        val now = TimeUtils.utcNowIso()
+        val (sigId, _) = ingestion.ingest(
+            SourceNotificationRow(receivedAt = now, notificationTime = now, channel = "FX Desk", category = "Forex", message = "GOLD BUY", notificationId = "fx-gold-qf")
+        )
+        requireNotNull(sigId)
+        val outcome = repo.updateSignalWithResult(
+            sigId,
+            SignalEditPayload(
+                symbol = "GOLD",
+                hasSymbol = true,
+                direction = "BUY",
+                hasDirection = true,
+                entryPrice = 3650.0,
+                hasEntryPrice = true,
+                stopLoss = 3640.0,
+                hasStopLoss = true,
+                targets = listOf(3670.0),
+                manualReviewStatus = "resolved"
+            )
+        )
+        assertTrue(outcome.updated)
+        assertEquals("XAUUSD", outcome.normalizedSymbol)
+        val savedRow = db.coreDao().getSignalById(sigId)!!
+        assertEquals("XAUUSD", savedRow.symbol)
+
+        val joined = db.coreDao().getSignalJoinedById(sigId)!!
+        val (prov, resolvedSym) = verificationService.resolveSignalProvider(joined, allowNetworkResolution = false)
+        assertEquals("twelve_data", prov)
+        assertEquals("XAUUSD", resolvedSym)
+    }
+
+    @Test
+    fun `forex_rr_1to1_enabled applies on Quick Fix and AI Fill saves and respects toggle off`() = runBlocking {
+        val now = TimeUtils.utcNowIso()
+        repo.saveSettings(
+            mapOf(
+                "forex_rr_1to1_enabled" to "true",
+                "forex_default_sl_points" to "10",
+                "forex_default_sl_pips" to "100"
+            )
+        )
+        val (id1, _) = ingestion.ingest(
+            SourceNotificationRow(receivedAt = now, notificationTime = now, channel = "AI FX", category = "Forex", message = "Need AI fix GOLD", notificationId = "fx-rr-qf-1")
+        )
+        requireNotNull(id1)
+        // Missing SL + targets [3655, 3680] -> SL defaults to 3640 (10 pts), TP1 aligned to 3660, 3655 filtered, 3680 becomes TP2
+        val outEnabled = repo.updateSignalWithResult(
+            id1,
+            SignalEditPayload(
+                symbol = "GOLD",
+                hasSymbol = true,
+                direction = "BUY",
+                hasDirection = true,
+                entryPrice = 3650.0,
+                hasEntryPrice = true,
+                stopLoss = null,
+                hasStopLoss = true,
+                targets = listOf(3655.0, 3680.0),
+                manualReviewStatus = "resolved"
+            )
+        )
+        assertTrue(outEnabled.forexRrApplied)
+        assertTrue(outEnabled.forexRrNote.orEmpty().contains("SL=3640"))
+        assertTrue(outEnabled.forexRrNote.orEmpty().contains("TP1=3660"))
+        val rowEnabled = db.coreDao().getSignalById(id1)!!
+        assertEquals("XAUUSD", rowEnabled.symbol)
+        assertEquals(3640.0, rowEnabled.stopLoss!!, 1e-6)
+        assertEquals(listOf(3660.0, 3680.0), com.example.util.JsonUtils.jsonToDoubleList(rowEnabled.targets))
+
+        // With toggle OFF, explicit manual SL and TP edits are preserved untouched
+        repo.saveSettings(mapOf("forex_rr_1to1_enabled" to "false"))
+        val (id2, _) = ingestion.ingest(
+            SourceNotificationRow(receivedAt = now, notificationTime = now, channel = "AI FX", category = "Forex", message = "Manual EURUSD", notificationId = "fx-rr-qf-2")
+        )
+        requireNotNull(id2)
+        val outDisabled = repo.updateSignalWithResult(
+            id2,
+            SignalEditPayload(
+                symbol = "EURUSD",
+                hasSymbol = true,
+                direction = "BUY",
+                hasDirection = true,
+                entryPrice = 1.1000,
+                hasEntryPrice = true,
+                stopLoss = 1.0950,
+                hasStopLoss = true,
+                targets = listOf(1.1020),
+                manualReviewStatus = "resolved"
+            )
+        )
+        assertFalse(outDisabled.forexRrApplied)
+        val rowDisabled = db.coreDao().getSignalById(id2)!!
+        assertEquals(1.0950, rowDisabled.stopLoss!!, 1e-6)
+        assertEquals("[1.102]", rowDisabled.targets)
+    }
+
+    @Test
+    fun `InboxStatsAggregator and getInboxChannelStats compute Win rate, Valid, Entry Not Hit, and daily heatmap buckets`() = runBlocking {
+        assertEquals("empty", InboxStatsAggregator.classifyHeatmapBucket(0, 0, 0))
+        assertEquals("win_light", InboxStatsAggregator.classifyHeatmapBucket(1, 0, 0))
+        assertEquals("win_heavy", InboxStatsAggregator.classifyHeatmapBucket(2, 0, 0))
+        assertEquals("mixed", InboxStatsAggregator.classifyHeatmapBucket(1, 1, 0))
+        assertEquals("loss_light", InboxStatsAggregator.classifyHeatmapBucket(0, 1, 0))
+        assertEquals("loss_heavy", InboxStatsAggregator.classifyHeatmapBucket(0, 2, 0))
+
+        val todayIst = SignalLifecyclePolicy.todayIst()
+        val yesterdayIst = todayIst.minusDays(1)
+        val todayNoon = SignalLifecyclePolicy.istDayBoundsUtc(todayIst).first.plus(6, ChronoUnit.HOURS).toString()
+        val yestNoon = SignalLifecyclePolicy.istDayBoundsUtc(yesterdayIst).first.plus(6, ChronoUnit.HOURS).toString()
+        val ch = "Heatmap FX"
+
+        // Day Today: 2 wins (TP3 & TP1) -> win_heavy
+        val (sWin1, _) = ingestion.ingest(SourceNotificationRow(receivedAt = todayNoon, notificationTime = todayNoon, channel = ch, category = "Forex", message = "BUY XAUUSD 3650\nSL 3640\nTP 3660 3670 3680", notificationId = "hm-w1"))
+        val (sWin2, _) = ingestion.ingest(SourceNotificationRow(receivedAt = todayNoon, notificationTime = todayNoon, channel = ch, category = "Forex", message = "BUY EURUSD 1.1000\nSL 1.0950\nTP 1.1050", notificationId = "hm-w2"))
+        // Day Today: 1 pending (entry not hit)
+        val (sPend, _) = ingestion.ingest(SourceNotificationRow(receivedAt = todayNoon, notificationTime = todayNoon, channel = ch, category = "Forex", message = "SELL GBPUSD 1.2900\nSL 1.2950\nTP 1.2850", notificationId = "hm-p1"))
+        // Day Yesterday: 1 loss (SL) + 1 entry_not_hit + 1 needs_review
+        val (sLoss, _) = ingestion.ingest(SourceNotificationRow(receivedAt = yestNoon, notificationTime = yestNoon, channel = ch, category = "Forex", message = "BUY US30 43000\nSL 42900\nTP 43100", notificationId = "hm-l1"))
+        val (sMiss, _) = ingestion.ingest(SourceNotificationRow(receivedAt = yestNoon, notificationTime = yestNoon, channel = ch, category = "Forex", message = "BUY NAS100 20000\nSL 19950\nTP 20050", notificationId = "hm-m1"))
+        ingestion.ingest(SourceNotificationRow(receivedAt = yestNoon, notificationTime = yestNoon, channel = ch, category = "Forex", message = "Just commentary text", notificationId = "hm-rev"))
+
+        val verDao = db.verificationDao()
+        val coreDao = db.coreDao()
+        coreDao.updateSignalVerificationStatus(sWin1!!, "target_hit", "target_hit", todayNoon)
+        verDao.upsertTradeResult(
+            signalId = sWin1, entryHitAt = todayNoon, targetHitAt = todayNoon, stopLossHitAt = null,
+            eventsJson = "[]", result = "target_hit", detail = "TP3",
+            pnlAmount = 300.0, pnlCurrency = "USD", tradesCount = 1, legsJson = "[]",
+            maxTpHit = 3, allTargetsHit = 1, closedBySlAfterTp = 0,
+            tp1PnlAmount = 100.0, tp2PnlAmount = 200.0, tp3PnlAmount = 300.0, highestTpPnlAmount = 300.0,
+            slPnlAmount = 0.0, tpLevelsJson = "[]", updatedAt = todayNoon
+        )
+        coreDao.updateSignalVerificationStatus(sWin2!!, "target_hit", "target_hit", todayNoon)
+        verDao.upsertTradeResult(
+            signalId = sWin2, entryHitAt = todayNoon, targetHitAt = todayNoon, stopLossHitAt = null,
+            eventsJson = "[]", result = "target_hit", detail = "TP1",
+            pnlAmount = 50.0, pnlCurrency = "USD", tradesCount = 1, legsJson = "[]",
+            maxTpHit = 1, allTargetsHit = 1, closedBySlAfterTp = 0,
+            tp1PnlAmount = 50.0, tp2PnlAmount = 0.0, tp3PnlAmount = 0.0, highestTpPnlAmount = 50.0,
+            slPnlAmount = 0.0, tpLevelsJson = "[]", updatedAt = todayNoon
+        )
+        coreDao.updateSignalVerificationStatus(sLoss!!, "stop_loss_hit", "stop_loss_hit", yestNoon)
+        verDao.upsertTradeResult(
+            signalId = sLoss, entryHitAt = yestNoon, targetHitAt = null, stopLossHitAt = yestNoon,
+            eventsJson = "[]", result = "stop_loss_hit", detail = "SL",
+            pnlAmount = -100.0, pnlCurrency = "USD", tradesCount = 1, legsJson = "[]",
+            maxTpHit = 0, allTargetsHit = 0, closedBySlAfterTp = 0,
+            tp1PnlAmount = 0.0, tp2PnlAmount = 0.0, tp3PnlAmount = 0.0, highestTpPnlAmount = 0.0,
+            slPnlAmount = -100.0, tpLevelsJson = "[]", updatedAt = yestNoon
+        )
+        coreDao.updateSignalVerificationStatus(sMiss!!, "entry_not_hit", "entry_not_hit", yestNoon)
+        verDao.upsertTradeResult(
+            signalId = sMiss, entryHitAt = null, targetHitAt = null, stopLossHitAt = null,
+            eventsJson = "[]", result = "entry_not_hit", detail = "Missed",
+            pnlAmount = 0.0, pnlCurrency = "USD", tradesCount = 0, legsJson = "[]",
+            maxTpHit = 0, allTargetsHit = 0, closedBySlAfterTp = 0,
+            tp1PnlAmount = 0.0, tp2PnlAmount = 0.0, tp3PnlAmount = 0.0, highestTpPnlAmount = 0.0,
+            slPnlAmount = 0.0, tpLevelsJson = "[]", updatedAt = yestNoon
+        )
+        requireNotNull(sPend)
+
+        val stats = repo.getInboxChannelStats(ch, "Forex", days = 30)
+        assertEquals(6, stats.totalMessages)
+        assertEquals(5, stats.validSignals)
+        assertEquals(1, stats.needsReviewCount)
+        assertEquals(3, stats.entryHitCount)
+        assertEquals(2, stats.entryNotHitCount)
+        assertEquals(2, stats.tp1Hits)
+        assertEquals(1, stats.tp2Hits)
+        assertEquals(1, stats.tp3Hits)
+        assertEquals(1, stats.slHits)
+        assertEquals(2, stats.winsCount)
+        assertEquals(1, stats.lossesCount)
+        assertEquals(66.7, stats.winRate, 0.1) // 2 / 3 = 66.7%
+        assertEquals(50.0, stats.netPnlUsd, 0.01) // 100 + 50 - 100
+
+        val todayBucket = stats.dailyHeatmap.first { it.date == todayIst.toString() }
+        assertEquals("win_heavy", todayBucket.bucket)
+        assertEquals(2, todayBucket.wins)
+        assertEquals(1, todayBucket.entryNotHit)
+
+        val yestBucket = stats.dailyHeatmap.first { it.date == yesterdayIst.toString() }
+        assertEquals("loss_light", yestBucket.bucket)
+        assertEquals(1, yestBucket.losses)
+
+        // Verify date filtering on getInboxMessages
+        val yestMsgs = repo.getInboxMessages(channel = ch, category = "Forex", date = yesterdayIst.toString())
+        assertEquals(3, yestMsgs.messages.size)
     }
 }

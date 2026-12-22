@@ -37,9 +37,29 @@ data class InboxChannelSummaryRow(
     @ColumnInfo(name = "today_messages") val todayMessages: Int,
     @ColumnInfo(name = "parsed_count") val parsedCount: Int,
     @ColumnInfo(name = "needs_review_count") val needsReviewCount: Int,
+    @ColumnInfo(name = "wins_count") val winsCount: Int = 0,
+    @ColumnInfo(name = "losses_count") val lossesCount: Int = 0,
     @ColumnInfo(name = "last_message") val lastMessage: String?,
     @ColumnInfo(name = "last_time") val lastTime: String?,
     @ColumnInfo(name = "last_raw_id") val lastRawId: Long
+)
+
+data class InboxStatsRawRow(
+    @ColumnInfo(name = "notification_time") val notificationTime: String?,
+    @ColumnInfo(name = "received_at") val receivedAt: String?,
+    @ColumnInfo(name = "is_duplicate") val isDuplicate: Int,
+    @ColumnInfo(name = "duplicate_reason") val duplicateReason: String?,
+    @ColumnInfo(name = "parsing_status") val parsingStatus: String?,
+    @ColumnInfo(name = "manual_review_status") val manualReviewStatus: String?,
+    @ColumnInfo(name = "verification_status") val verificationStatus: String?,
+    @ColumnInfo(name = "final_result") val finalResult: String?,
+    @ColumnInfo(name = "entry_hit_at") val entryHitAt: String?,
+    @ColumnInfo(name = "max_tp_hit") val maxTpHit: Int,
+    @ColumnInfo(name = "closed_by_sl_after_tp") val closedBySlAfterTp: Int,
+    @ColumnInfo(name = "tp1_pnl_amount") val tp1PnlAmount: Double,
+    @ColumnInfo(name = "sl_pnl_amount") val slPnlAmount: Double,
+    @ColumnInfo(name = "pnl_amount") val pnlAmount: Double,
+    @ColumnInfo(name = "pnl_currency") val pnlCurrency: String?
 )
 
 data class InboxMessageCountsRow(
@@ -650,6 +670,9 @@ interface CoreDao {
 
     @RawQuery
     suspend fun queryInboxChannelSummaries(query: SupportSQLiteQuery): List<InboxChannelSummaryRow>
+
+    @RawQuery
+    suspend fun queryInboxStatsRows(query: SupportSQLiteQuery): List<InboxStatsRawRow>
 
     @RawQuery
     suspend fun querySignalsSummaryAggregate(query: SupportSQLiteQuery): SqlSignalsSummaryRow?

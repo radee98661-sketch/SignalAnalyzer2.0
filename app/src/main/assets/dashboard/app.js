@@ -1388,15 +1388,16 @@ function syncAllOpenOilFeedPickers() {
     const curVal = String(sel.value || '');
     sel.innerHTML = buildOilFeedOptionsHtml(curVal);
     sel.value = curVal;
-    const card = sel.closest('.signal-card');
+    const card = sel.closest('.signal-card') || sel.closest('.inbox-preview-body') || sel.parentElement;
     syncOilFeedDefaultButton(card, id, curVal);
   });
 }
 
-function renderSignalExpiryPicker(signalId, payload) {
-  const row = document.querySelector(`#expiry-picker-${signalId}`);
-  const sel = document.querySelector(`#expiry-select-${signalId}`);
-  const statusEl = document.querySelector(`#expiry-status-${signalId}`);
+function renderSignalExpiryPicker(signalId, payload, rootEl = null, prefix = '') {
+  const scope = rootEl || document;
+  const row = scope.querySelector(`#${prefix}expiry-picker-${signalId}`) || document.querySelector(`#${prefix}expiry-picker-${signalId}`);
+  const sel = scope.querySelector(`#${prefix}expiry-select-${signalId}`) || document.querySelector(`#${prefix}expiry-select-${signalId}`);
+  const statusEl = scope.querySelector(`#${prefix}expiry-status-${signalId}`) || document.querySelector(`#${prefix}expiry-status-${signalId}`);
   if (!row || !sel) return;
   if (!payload || !payload.eligible) {
     row.style.display = 'none';
@@ -1424,18 +1425,19 @@ function renderSignalExpiryPicker(signalId, payload) {
   if (statusEl) statusEl.textContent = `${expiries.length} expiry${expiries.length > 1 ? ' options' : ''}`;
 }
 
-async function loadSignalExpiries(signalId, force = false) {
-  const row = document.querySelector(`#expiry-picker-${signalId}`);
+async function loadSignalExpiries(signalId, force = false, rootEl = null, prefix = '') {
+  const scope = rootEl || document;
+  const row = scope.querySelector(`#${prefix}expiry-picker-${signalId}`) || document.querySelector(`#${prefix}expiry-picker-${signalId}`);
   if (!row) return;
   if (!force && signalExpiriesCache.has(signalId)) {
-    renderSignalExpiryPicker(signalId, signalExpiriesCache.get(signalId));
+    renderSignalExpiryPicker(signalId, signalExpiriesCache.get(signalId), rootEl, prefix);
   }
   try {
     const data = await api(`/api/v1/signals/${signalId}/expiries`);
     signalExpiriesCache.set(signalId, data);
-    renderSignalExpiryPicker(signalId, data);
+    renderSignalExpiryPicker(signalId, data, rootEl, prefix);
   } catch (err) {
-    const statusEl = document.querySelector(`#expiry-status-${signalId}`);
+    const statusEl = scope.querySelector(`#${prefix}expiry-status-${signalId}`) || document.querySelector(`#${prefix}expiry-status-${signalId}`);
     if (statusEl) statusEl.textContent = 'Expiry load error';
   }
 }
@@ -1496,14 +1498,18 @@ async function loadCardChart(signalId, forceRefreshOrOpts = false) {
     ? { forceRefresh: forceRefreshOrOpts, silent: false, preserveViewport: true }
     : { forceRefresh: false, silent: false, preserveViewport: true, ...forceRefreshOrOpts };
 
-  const wrap = document.querySelector(`#chart-wrap-${signalId}`);
-  const info = document.querySelector(`#chart-hover-${signalId}`);
+  const prefix = opts.idPrefix || '';
+  const instKey = opts.instanceKey !== undefined ? opts.instanceKey : signalId;
+  const scope = opts.rootCardEl || document;
+  const wrap = opts.containerEl || scope.querySelector(`#${prefix}chart-wrap-${signalId}`) || document.querySelector(`#${prefix}chart-wrap-${signalId}`);
+  const info = opts.hoverEl || scope.querySelector(`#${prefix}chart-hover-${signalId}`) || document.querySelector(`#${prefix}chart-hover-${signalId}`);
   if (!wrap) return;
 
-  const ctrl = getOrCreateChartInstance(signalId, wrap, info);
-  const sigObj = lastSignalsData.find(x => x.id === signalId) || null;
+  const isStillOpen = () => (typeof opts.isOpenCheck === 'function' ? opts.isOpenCheck() : expandedSignals.has(signalId));
+  const ctrl = getOrCreateChartInstance(instKey, wrap, info);
+  const sigObj = opts.signalObj || signalFullCache.get(signalId) || lastSignalsData.find(x => x.id === signalId) || null;
   if (isIndianContractSignal(sigObj)) {
-    loadSignalExpiries(signalId, opts.forceRefresh);
+    loadSignalExpiries(signalId, opts.forceRefresh, opts.rootCardEl || null, prefix);
   }
 
   // Immediately render cached chart on first mount so expanding feels instant
@@ -1513,7 +1519,12 @@ async function loadCardChart(signalId, forceRefreshOrOpts = false) {
 
   // Coalesce duplicate in-flight fetches for the same signal (unless forceRefresh)
   if (chartInFlight.has(signalId) && !opts.forceRefresh) {
-    return chartInFlight.get(signalId);
+    const shared = await chartInFlight.get(signalId);
+    if (!ctrl.destroyed && isStillOpen() && shared?.data) {
+      ctrl.updateData(shared.data, shared.freshSigObj || sigObj, { preserveViewport: opts.preserveViewport !== false });
+      ctrl.setLoading(false);
+    }
+    return shared;
   }
 
   if (!opts.silent || !ctrl.mounted) {
@@ -1543,16 +1554,21 @@ async function loadCardChart(signalId, forceRefreshOrOpts = false) {
             cardSignatures.set(signalId, computeCardSignature(freshSigObj, sf.pnl_basis));
             cardChartSignatures.set(signalId, computeCardChartSignature(freshSigObj));
           }
+          if (typeof opts.onSignalUpdated === 'function') {
+            opts.onSignalUpdated(freshSigObj);
+          }
         }
       } else {
         data = normalizeChartData(await api(`/api/v1/signals/${signalId}/chart?compact=1`));
-        freshSigObj = lastSignalsData.find(x => x.id === signalId) || sigObj;
+        freshSigObj = signalFullCache.get(signalId) || lastSignalsData.find(x => x.id === signalId) || sigObj;
       }
       if (data) chartCache.set(signalId, data);
-      if (ctrl.destroyed || !expandedSignals.has(signalId)) return;
+      if (ctrl.destroyed || !isStillOpen()) return { data, freshSigObj };
       ctrl.updateData(data, freshSigObj, { preserveViewport: opts.preserveViewport !== false });
+      return { data, freshSigObj };
     } catch (e) {
       if (!ctrl.destroyed) ctrl.setError(e.message);
+      return null;
     } finally {
       if (!ctrl.destroyed) ctrl.setLoading(false);
       chartInFlight.delete(signalId);
@@ -1715,7 +1731,13 @@ function buildCardRawHtml(r) {
           <pre class="raw-msg-box">${esc(r.message)}</pre>`;
 }
 
-function buildCardBodyHtml(r) {
+function buildCardBodyHtml(r, opts = {}) {
+  const prefix = opts.prefix || '';
+  const chartPlaceholder = opts.chartPlaceholder || null;
+  const chartPanelInner = chartPlaceholder
+    ? `<div class="inbox-preview-empty-chart">${chartPlaceholder}</div>`
+    : `<div id="${prefix}chart-hover-${r.id}" class="muted" style="font-size:11px;margin-bottom:6px">Expand to load 1m OHLC chart...</div>
+       <div id="${prefix}chart-wrap-${r.id}" class="chart-box"></div>`;
   return `
       <div class="card-status-slot">${buildCardStatusHtml(r)}</div>
       <div class="card-legs-slot">${buildLegsHtml(r)}</div>
@@ -1730,24 +1752,23 @@ function buildCardBodyHtml(r) {
               <button type="button" class="chart-refresh-btn btn-danger" data-delete-id="${r.id}">Delete</button>
             </div>
           </div>
-          <div id="expiry-picker-${r.id}" class="expiry-picker-row" style="display:${isIndianContractSignal(r) ? 'flex' : 'none'}">
-            <label class="expiry-picker-label" for="expiry-select-${r.id}">Contract Expiry</label>
-            <select id="expiry-select-${r.id}" class="expiry-select" data-expiry-select="${r.id}" disabled>
+          <div id="${prefix}expiry-picker-${r.id}" class="expiry-picker-row" style="display:${isIndianContractSignal(r) ? 'flex' : 'none'}">
+            <label class="expiry-picker-label" for="${prefix}expiry-select-${r.id}">Contract Expiry</label>
+            <select id="${prefix}expiry-select-${r.id}" class="expiry-select" data-expiry-select="${r.id}" disabled>
               <option value="">Loading expiries...</option>
             </select>
             <button type="button" class="chart-refresh-btn" data-expiry-reload="${r.id}" title="Reload available expiries from master">&#x21bb;</button>
-            <span id="expiry-status-${r.id}" class="expiry-picker-status"></span>
+            <span id="${prefix}expiry-status-${r.id}" class="expiry-picker-status"></span>
           </div>
-          <div id="oil-feed-picker-${r.id}" class="expiry-picker-row" style="display:${isOilFeedSignal(r) ? 'flex' : 'none'}">
-            <label class="expiry-picker-label" for="oil-feed-select-${r.id}">Crude Oil Feed</label>
-            <select id="oil-feed-select-${r.id}" class="expiry-select" data-oil-feed-select="${r.id}">
+          <div id="${prefix}oil-feed-picker-${r.id}" class="expiry-picker-row" style="display:${isOilFeedSignal(r) ? 'flex' : 'none'}">
+            <label class="expiry-picker-label" for="${prefix}oil-feed-select-${r.id}">Crude Oil Feed</label>
+            <select id="${prefix}oil-feed-select-${r.id}" class="expiry-select" data-oil-feed-select="${r.id}">
               ${buildOilFeedOptionsHtml(currentOilFeedId(r))}
             </select>
             <button type="button" class="chart-refresh-btn" data-oil-feed-default="${r.id}" ${currentOilFeedId(r) === defaultOilFeed ? 'disabled' : ''} title="${currentOilFeedId(r) === defaultOilFeed ? 'This crude oil feed is the default for future oil signals' : 'Save this crude oil feed as default for all future oil signals'}">${currentOilFeedId(r) === defaultOilFeed ? 'Default ✓' : 'Set Default'}</button>
-            <span id="oil-feed-status-${r.id}" class="expiry-picker-status"></span>
+            <span id="${prefix}oil-feed-status-${r.id}" class="expiry-picker-status"></span>
           </div>
-          <div id="chart-hover-${r.id}" class="muted" style="font-size:11px;margin-bottom:6px">Expand to load 1m OHLC chart...</div>
-          <div id="chart-wrap-${r.id}" class="chart-box"></div>
+          ${chartPanelInner}
         </div>
       </div>
       <div class="dropdown-grid" style="margin-top:12px">
@@ -1873,7 +1894,10 @@ function bindSignalCardEvents(card, id) {
   }
 }
 
-function bindCardBodyEvents(card, id) {
+function bindCardBodyEvents(card, id, opts = {}) {
+  const prefix = opts.prefix || '';
+  const instKey = opts.instanceKey !== undefined ? opts.instanceKey : id;
+  const chartOptsBase = opts.chartOpts || { idPrefix: prefix, instanceKey: instKey, rootCardEl: card };
   const revBtn = card.querySelector('[data-review-card]');
   if (revBtn) revBtn.onclick = e => { e.stopPropagation(); reviewParse(id, null); };
 
@@ -1882,8 +1906,9 @@ function bindCardBodyEvents(card, id) {
     refreshBtn.onclick = e => {
       e.stopPropagation();
       busy(refreshBtn, 'Fetching...', async () => {
-        await loadCardChart(id, { forceRefresh: true, silent: false, preserveViewport: true });
-        refreshSignalsSummaryInBackground();
+        await loadCardChart(id, { ...chartOptsBase, forceRefresh: true, silent: false, preserveViewport: true });
+        if (typeof opts.onAfterRefresh === 'function') opts.onAfterRefresh();
+        else refreshSignalsSummaryInBackground();
       });
     };
   }
@@ -1892,7 +1917,7 @@ function bindCardBodyEvents(card, id) {
   if (expiryReloadBtn) {
     expiryReloadBtn.onclick = e => {
       e.stopPropagation();
-      loadSignalExpiries(id, true);
+      loadSignalExpiries(id, true, card, prefix);
     };
   }
 
@@ -1904,7 +1929,7 @@ function bindCardBodyEvents(card, id) {
       const rawVal = String(expirySel.value || '');
       if (!rawVal) return;
       const [expiryDate, contractSymbol, provider] = rawVal.split('|');
-      const statusEl = card.querySelector(`#expiry-status-${id}`);
+      const statusEl = card.querySelector(`#${prefix}expiry-status-${id}`);
       expirySel.disabled = true;
       if (statusEl) statusEl.textContent = 'Switching & verifying...';
       try {
@@ -1919,25 +1944,27 @@ function bindCardBodyEvents(card, id) {
         });
         if (res?.chart) {
           chartCache.set(id, res.chart);
-          const wrap = card.querySelector(`#chart-wrap-${id}`);
-          const info = card.querySelector(`#chart-hover-${id}`);
+          const wrap = card.querySelector(`#${prefix}chart-wrap-${id}`);
+          const info = card.querySelector(`#${prefix}chart-hover-${id}`);
           if (wrap) {
-            const ctrl = getOrCreateChartInstance(id, wrap, info);
-            ctrl.updateData(res.chart, res.signal || lastSignalsData.find(x => x.id === id) || null, { preserveViewport: false });
+            const ctrl = getOrCreateChartInstance(instKey, wrap, info);
+            ctrl.updateData(res.chart, res.signal || signalFullCache.get(id) || lastSignalsData.find(x => x.id === id) || null, { preserveViewport: false });
           }
         }
         if (Array.isArray(res?.expiries)) {
           const payload = { eligible: true, expiries: res.expiries };
           signalExpiriesCache.set(id, payload);
-          renderSignalExpiryPicker(id, payload);
+          renderSignalExpiryPicker(id, payload, card, prefix);
         }
         if (res?.signal) {
           signalFullCache.set(id, res.signal);
           const idx = lastSignalsData.findIndex(x => x.id === id);
           if (idx >= 0) lastSignalsData[idx] = res.signal;
-          patchSignalCardInPlace(card, res.signal);
+          if (typeof opts.onSignalUpdated === 'function') opts.onSignalUpdated(res.signal);
+          else patchSignalCardInPlace(card, res.signal);
         }
-        await loadSignals({ skipChartRefresh: true });
+        if (typeof opts.onAfterMutate === 'function') await opts.onAfterMutate();
+        else await loadSignals({ skipChartRefresh: true });
       } catch (err) {
         if (statusEl) statusEl.textContent = err?.message || 'Switch failed';
         expirySel.disabled = false;
@@ -1952,7 +1979,7 @@ function bindCardBodyEvents(card, id) {
     oilSel.onchange = async e => {
       e.stopPropagation();
       const feedId = String(oilSel.value || '');
-      const statusEl = card.querySelector(`#oil-feed-status-${id}`);
+      const statusEl = card.querySelector(`#${prefix}oil-feed-status-${id}`);
       oilSel.disabled = true;
       if (oilDefBtn) oilDefBtn.disabled = true;
       if (statusEl) statusEl.textContent = 'Fetching & verifying...';
@@ -1966,24 +1993,26 @@ function bindCardBodyEvents(card, id) {
         }
         if (res?.chart) {
           chartCache.set(id, res.chart);
-          const wrap = card.querySelector(`#chart-wrap-${id}`);
-          const info = card.querySelector(`#chart-hover-${id}`);
+          const wrap = card.querySelector(`#${prefix}chart-wrap-${id}`);
+          const info = card.querySelector(`#${prefix}chart-hover-${id}`);
           if (wrap) {
-            const ctrl = getOrCreateChartInstance(id, wrap, info);
-            ctrl.updateData(res.chart, res.signal || lastSignalsData.find(x => x.id === id) || null, { preserveViewport: false });
+            const ctrl = getOrCreateChartInstance(instKey, wrap, info);
+            ctrl.updateData(res.chart, res.signal || signalFullCache.get(id) || lastSignalsData.find(x => x.id === id) || null, { preserveViewport: false });
           }
         }
         if (res?.signal) {
           signalFullCache.set(id, res.signal);
           const idx = lastSignalsData.findIndex(x => x.id === id);
           if (idx >= 0) lastSignalsData[idx] = res.signal;
-          patchSignalCardInPlace(card, res.signal);
+          if (typeof opts.onSignalUpdated === 'function') opts.onSignalUpdated(res.signal);
+          else patchSignalCardInPlace(card, res.signal);
         }
         if (statusEl) {
           const bars = Array.isArray(res?.chart?.candles) ? res.chart.candles.length : 0;
           statusEl.textContent = bars > 0 ? `Loaded ${bars} bars` : 'No candles returned';
         }
-        await loadSignals({ skipChartRefresh: true });
+        if (typeof opts.onAfterMutate === 'function') await opts.onAfterMutate();
+        else await loadSignals({ skipChartRefresh: true });
       } catch (err) {
         if (statusEl) statusEl.textContent = err?.message || 'Oil feed switch failed';
       } finally {
@@ -1997,7 +2026,7 @@ function bindCardBodyEvents(card, id) {
     oilDefBtn.onclick = async e => {
       e.stopPropagation();
       const feedId = String(oilSel.value || '');
-      const statusEl = card.querySelector(`#oil-feed-status-${id}`);
+      const statusEl = card.querySelector(`#${prefix}oil-feed-status-${id}`);
       oilDefBtn.disabled = true;
       oilDefBtn.textContent = 'Saving...';
       try {
@@ -2025,10 +2054,12 @@ function bindCardBodyEvents(card, id) {
         selectedSignals.delete(id);
         expandedSignals.delete(id);
         destroyChartInstance(id);
+        destroyChartInstance('inbox');
         chartCache.delete(id);
         signalFullCache.delete(id);
         signalExpiriesCache.delete(id);
-        await loadSignals();
+        if (typeof opts.onDeleted === 'function') await opts.onDeleted(id);
+        else await loadSignals();
       });
     };
   }
@@ -2395,6 +2426,7 @@ async function reviewParse(id, queueIds = null) {
     let curDir = (s.direction || '').toUpperCase();
     let curOptType = (s.option_type || '').toUpperCase();
     let useMarketNow = s.entry_mode === 'market_now' && s.entry_price == null;
+    let lastAiHints = null;
 
     if (badge) {
       badge.className = `pill ${s.parsing_status === 'needs_review' ? 'badge-orange' : 'badge-blue'}`;
@@ -2570,6 +2602,7 @@ async function reviewParse(id, queueIds = null) {
           }
           if ($('#qf-learn-offset') && f.offset_mode) $('#qf-learn-offset').value = f.offset_mode;
           if ($('#qf-learn-name') && aiRes.suggested_name) $('#qf-learn-name').value = aiRes.suggested_name;
+          lastAiHints = aiRes.anchor_hints || null;
           const provLabel = formatAiProviderLabel(aiRes.provider_used);
           if (msgEl) {
             msgEl.className = 'green';
@@ -2652,7 +2685,8 @@ async function reviewParse(id, queueIds = null) {
             name: $('#qf-learn-name')?.value || '',
             scope: $('#qf-learn-scope')?.value || 'channel',
             offset_mode: $('#qf-learn-offset')?.value || 'absolute',
-            async_reparse: true
+            async_reparse: true,
+            ai_hints: lastAiHints
           };
         }
         const updRes = await api(`/api/v1/signals/${s.id}`, { method: 'PUT', body: JSON.stringify(payload) });
@@ -2661,10 +2695,17 @@ async function reviewParse(id, queueIds = null) {
         signalFullCache.delete(s.id);
         signalsPageCache.clear();
         inboxState.messagesCache.clear();
-        setViewSyncing(true, updRes?.learned_template ? 'Saved & learning in background...' : 'Saved • Verifying in background...');
+        inboxState.statsCache.clear();
+        const rrMsg = updRes?.forex_rr_note ? ` • ${updRes.forex_rr_note}` : '';
+        setViewSyncing(true, (updRes?.learned_template ? 'Saved & learning in background' : 'Saved • Verifying in background') + rrMsg + '...');
         setTimeout(() => setViewSyncing(false), 2600);
         // Refresh the active view asynchronously without blocking closing the drawer
-        Promise.resolve().then(() => refreshActiveView());
+        Promise.resolve().then(() => {
+          refreshActiveView();
+          if (currentView === 'inbox' && inboxState.previewSignalId === s.id) {
+            openInboxPreview(s.id, { forceRefresh: true });
+          }
+        });
         if (reviewQueueMode) {
           reviewQueueIds = reviewQueueIds.filter(qId => qId !== s.id);
           if (!reviewQueueIds.length) {
@@ -2869,12 +2910,13 @@ async function overview() {
 }
 
 // =========================================================================
-// Telegram-Web-Style Channel Inbox
+// Telegram-Web-Style Channel Inbox + Inline Preview Pane + Stats Heatmap
 // =========================================================================
 const inboxState = {
   category: '',
   channelSearch: '',
   messageSearch: '',
+  selectedDate: '', // 'YYYY-MM-DD' optional IST date filter from heatmap click
   allChannels: [],
   channels: [],
   categories: [],
@@ -2882,7 +2924,17 @@ const inboxState = {
   limit: 50,
   lastHistory: null,
   rawMessagesById: new Map(),
+  rawRowsById: new Map(),
   messagesCache: new Map(),
+  statsCache: new Map(),
+  statsOpen: false,
+  statsDays: 90,
+  statsAbort: null,
+  lastStats: null,
+  previewSignalId: null,
+  previewRawId: null,
+  previewSignalObj: null,
+  previewAbort: null,
   channelsAbort: null,
   messagesAbort: null,
   inFlightUserSwitch: false,
@@ -2925,6 +2977,411 @@ function fmtInboxClock(iso) {
   return d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
+function hideInboxHeatmapTooltip() {
+  const tt = $('#inbox-hm-tooltip');
+  if (tt) tt.style.display = 'none';
+}
+
+function showInboxHeatmapTooltip(targetEl, dayObj) {
+  const tt = $('#inbox-hm-tooltip');
+  if (!tt || !targetEl || !dayObj) return;
+  const pnlParts = [];
+  if (Number(dayObj.net_pnl_inr || 0) !== 0) pnlParts.push(`${Number(dayObj.net_pnl_inr) > 0 ? '+' : ''}₹${Number(dayObj.net_pnl_inr).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`);
+  if (Number(dayObj.net_pnl_usd || 0) !== 0) pnlParts.push(`${Number(dayObj.net_pnl_usd) > 0 ? '+' : ''}$${Number(dayObj.net_pnl_usd).toFixed(2)}`);
+  const pnlStr = pnlParts.length ? pnlParts.join(' • ') : '₹0';
+  const wrStr = dayObj.win_rate != null ? `${dayObj.win_rate}% Win` : 'No resolved trades';
+  tt.innerHTML = `
+    <div style="font-weight:800;color:#fff">${esc(dayObj.date)}</div>
+    <div style="font-family:var(--mono);font-size:10.5px;color:${dayObj.wins > dayObj.losses ? '#62d6a5' : dayObj.losses > dayObj.wins ? '#ff7285' : '#ffbb66'}">
+      ${dayObj.wins}W / ${dayObj.losses}L${dayObj.breakeven ? ` / ${dayObj.breakeven}BE` : ''} &bull; ${esc(wrStr)}
+    </div>
+    <div style="font-family:var(--mono);font-size:10.5px;color:#cbd5e1">Net P&amp;L: ${esc(pnlStr)}</div>
+    <div style="font-size:10px;color:#94a3bd">Valid: ${dayObj.valid_signals} &bull; Entry Not Hit: ${dayObj.entry_not_hit}</div>
+  `;
+  tt.style.display = 'grid';
+  const rect = targetEl.getBoundingClientRect();
+  const ttRect = tt.getBoundingClientRect();
+  const left = Math.max(8, Math.min(window.innerWidth - ttRect.width - 8, rect.left + (rect.width / 2) - (ttRect.width / 2)));
+  const top = rect.top - ttRect.height - 8 >= 8 ? rect.top - ttRect.height - 8 : rect.bottom + 8;
+  tt.style.left = `${Math.round(left)}px`;
+  tt.style.top = `${Math.round(top)}px`;
+}
+
+function renderInboxDateFilterStrip() {
+  const strip = $('#inbox-date-filter-strip');
+  if (!strip) return;
+  if (!inboxState.selectedDate) {
+    strip.style.display = 'none';
+    strip.innerHTML = '';
+    return;
+  }
+  strip.style.display = 'flex';
+  strip.innerHTML = `
+    <span class="muted">Filtered to day:</span>
+    <button type="button" id="inbox-clear-date-filter" class="inbox-date-pill" title="Clear date filter">Showing ${esc(inboxState.selectedDate)} &times;</button>
+  `;
+  $('#inbox-clear-date-filter')?.addEventListener('click', () => {
+    inboxState.selectedDate = '';
+    renderInboxDateFilterStrip();
+    if (inboxState.lastStats) renderInboxStatsPopover(inboxState.lastStats);
+    loadInboxMessages(false, true, { userInitiated: true }).catch(() => {});
+  });
+}
+
+function renderInboxStatsPopover(stats, loading = false) {
+  const host = $('#inbox-stats-popover');
+  if (!host) return;
+  if (!inboxState.statsOpen || !inboxState.selectedChannel) {
+    host.style.display = 'none';
+    hideInboxHeatmapTooltip();
+    return;
+  }
+  host.style.display = 'grid';
+  if (loading && !stats) {
+    host.innerHTML = '<div class="muted" style="font-size:12px">Computing channel stats &amp; daily heatmap...</div>';
+    return;
+  }
+  if (!stats) {
+    host.innerHTML = '<div class="red" style="font-size:12px">Unable to load channel statistics.</div>';
+    return;
+  }
+  inboxState.lastStats = stats;
+
+  const pnlParts = [];
+  if (Number(stats.net_pnl_inr || 0) !== 0) pnlParts.push(`${Number(stats.net_pnl_inr) > 0 ? '+' : ''}₹${Number(stats.net_pnl_inr).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`);
+  if (Number(stats.net_pnl_usd || 0) !== 0) pnlParts.push(`${Number(stats.net_pnl_usd) > 0 ? '+' : ''}$${Number(stats.net_pnl_usd).toFixed(2)}`);
+  const pnlText = pnlParts.length ? pnlParts.join(' • ') : '₹0';
+  const wrColor = stats.win_rate >= 50 ? 'color:#62d6a5' : (stats.resolved_count > 0 ? 'color:#ff7285' : 'color:#94a3bd');
+  const daysArr = Array.isArray(stats.daily_heatmap) ? stats.daily_heatmap : [];
+
+  host.innerHTML = `
+    <div class="inbox-stats-top">
+      <div>
+        <strong style="font-size:13px">${esc(stats.channel)} Performance</strong>
+        <span class="muted" style="font-size:11px;margin-left:6px">Last ${stats.days} days (IST)</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px">
+        <button type="button" id="inbox-stats-refresh" class="ch-btn" style="font-size:11px">Refresh</button>
+        <button type="button" id="inbox-stats-close" class="ch-btn" style="font-size:11px">&times;</button>
+      </div>
+    </div>
+    <div class="inbox-stats-grid">
+      <div class="inbox-stat-tile">
+        <span class="lbl">Success / Win Rate</span>
+        <span class="val" style="${wrColor}">${Number(stats.win_rate || 0).toFixed(1)}%</span>
+        <span class="sub">${stats.wins_count}W / ${stats.losses_count}L / ${stats.breakeven_count} BE (${stats.resolved_count} res)</span>
+      </div>
+      <div class="inbox-stat-tile">
+        <span class="lbl">Messages vs Valid</span>
+        <span class="val">${stats.valid_signals} <span style="font-size:11px;color:#94a3bd">/ ${stats.total_messages}</span></span>
+        <span class="sub">Review: ${stats.needs_review_count} &bull; Teaser: ${stats.teaser_linked_count}</span>
+      </div>
+      <div class="inbox-stat-tile">
+        <span class="lbl">Entry Execution</span>
+        <span class="val">${stats.entry_hit_count} <span style="font-size:11px;color:#94a3bd">hit</span></span>
+        <span class="sub">Not Hit: ${stats.entry_not_hit_count} (${stats.pending_count} pend / ${stats.missed_expired_count} miss)</span>
+      </div>
+      <div class="inbox-stat-tile">
+        <span class="lbl">Targets vs SL</span>
+        <span class="val" style="font-size:13px">TP1 ${stats.tp1_hits} &bull; TP2 ${stats.tp2_hits} &bull; TP3 ${stats.tp3_hits}</span>
+        <span class="sub">SL Hits: ${stats.sl_hits} &bull; Active: ${stats.active_count}</span>
+      </div>
+      <div class="inbox-stat-tile">
+        <span class="lbl">Net P&amp;L</span>
+        <span class="val" style="font-size:13.5px;${(Number(stats.net_pnl_inr || 0) + Number(stats.net_pnl_usd || 0)) >= 0 ? 'color:#62d6a5' : 'color:#ff7285'}">${esc(pnlText)}</span>
+        <span class="sub">${stats.duplicates_count} dups &bull; ${stats.unparsed_count} unparsed</span>
+      </div>
+    </div>
+    <div class="inbox-hm-card">
+      <div class="inbox-hm-head">
+        <span style="font-size:11.5px;font-weight:700;color:#cbd5e1">Day-Wise Win / Loss Heatmap <span class="muted" style="font-weight:500">(click any day to filter chat)</span></span>
+        <div class="inbox-hm-ranges">
+          ${[30, 60, 90].map(d => `<button type="button" class="inbox-hm-range-btn ${inboxState.statsDays === d ? 'active' : ''}" data-hm-days="${d}">${d}d</button>`).join('')}
+        </div>
+      </div>
+      <div class="inbox-hm-wrap">
+        <div class="inbox-hm-grid" id="inbox-hm-grid">
+          ${daysArr.map((d, idx) => {
+            const col = Math.floor(idx / 7);
+            const selCls = inboxState.selectedDate === d.date ? ' is-selected' : '';
+            return `<button type="button" class="inbox-hm-day hm-${esc(d.bucket)}${selCls}" style="--col:${col}" data-hm-idx="${idx}" aria-label="${esc(d.date)}: ${d.wins} wins, ${d.losses} losses"></button>`;
+          }).join('')}
+        </div>
+      </div>
+      <div class="inbox-hm-legend">
+        <span>${daysArr.length ? `${esc(daysArr[0].date)} → ${esc(daysArr[daysArr.length - 1].date)}` : ''}</span>
+        <div class="inbox-hm-legend-scale">
+          <span>Heavy Loss</span>
+          <span class="inbox-hm-legend-dot" style="background:#a62639;border:1px solid #ff7285"></span>
+          <span class="inbox-hm-legend-dot" style="background:#5c1922;border:1px solid #a62639"></span>
+          <span class="inbox-hm-legend-dot" style="background:#664d2b;border:1px solid #ffbb66"></span>
+          <span class="inbox-hm-legend-dot" style="background:#141c31;border:1px solid #1f2c4a"></span>
+          <span class="inbox-hm-legend-dot" style="background:#1b4d3e;border:1px solid #2e856e"></span>
+          <span class="inbox-hm-legend-dot" style="background:#2e856e;border:1px solid #62d6a5"></span>
+          <span>Strong Win</span>
+        </div>
+      </div>
+    </div>
+  `;
+
+  $('#inbox-stats-close')?.addEventListener('click', () => {
+    inboxState.statsOpen = false;
+    renderInboxStatsPopover(null);
+    $('#inbox-stats-btn')?.classList.remove('active');
+  });
+  $('#inbox-stats-refresh')?.addEventListener('click', () => {
+    inboxState.statsCache.clear();
+    loadInboxChannelStats(true).catch(() => {});
+  });
+  host.querySelectorAll('[data-hm-days]').forEach(btn => {
+    btn.onclick = () => {
+      const nextDays = Number(btn.dataset.hmDays || 90);
+      if (inboxState.statsDays === nextDays) return;
+      inboxState.statsDays = nextDays;
+      loadInboxChannelStats(false).catch(() => {});
+    };
+  });
+  host.querySelectorAll('[data-hm-idx]').forEach(btn => {
+    const dayObj = daysArr[Number(btn.dataset.hmIdx)];
+    if (!dayObj) return;
+    btn.addEventListener('mouseenter', () => showInboxHeatmapTooltip(btn, dayObj));
+    btn.addEventListener('focus', () => showInboxHeatmapTooltip(btn, dayObj));
+    btn.addEventListener('mouseleave', hideInboxHeatmapTooltip);
+    btn.addEventListener('blur', hideInboxHeatmapTooltip);
+    btn.addEventListener('click', () => {
+      showInboxHeatmapTooltip(btn, dayObj);
+      inboxState.selectedDate = inboxState.selectedDate === dayObj.date ? '' : dayObj.date;
+      inboxState.limit = 200;
+      renderInboxDateFilterStrip();
+      renderInboxStatsPopover(stats);
+      loadInboxMessages(false, true, { userInitiated: true }).catch(() => {});
+    });
+  });
+}
+
+async function loadInboxChannelStats(forceFresh = false) {
+  const sel = inboxState.selectedChannel;
+  if (!sel) return null;
+  const cacheKey = `${sel.category || ''}||${sel.channel}||${inboxState.statsDays}`;
+  if (!forceFresh && inboxState.statsCache.has(cacheKey)) {
+    const cached = inboxState.statsCache.get(cacheKey);
+    renderInboxChatHeader(sel, inboxState.lastHistory || { channel: sel.channel, category: sel.category }, cached);
+    if (inboxState.statsOpen) renderInboxStatsPopover(cached, false);
+    return cached;
+  }
+  if (inboxState.statsOpen) renderInboxStatsPopover(inboxState.lastStats, true);
+  if (inboxState.statsAbort) {
+    try { inboxState.statsAbort.abort(); } catch (_) {}
+  }
+  const ctrl = new AbortController();
+  inboxState.statsAbort = ctrl;
+  try {
+    const q = new URLSearchParams({
+      channel: sel.channel,
+      category: sel.category || '',
+      days: String(inboxState.statsDays)
+    });
+    const stats = await api('/api/v1/inbox/channel-stats?' + q.toString(), { signal: ctrl.signal });
+    if (ctrl.signal.aborted) return null;
+    if (inboxState.statsCache.size >= 24) {
+      const oldest = inboxState.statsCache.keys().next().value;
+      if (oldest !== undefined) inboxState.statsCache.delete(oldest);
+    }
+    inboxState.statsCache.set(cacheKey, stats);
+    const cur = inboxState.selectedChannel;
+    if (!cur || cur.channel !== sel.channel || (cur.category || '') !== (sel.category || '')) return null;
+    renderInboxChatHeader(sel, inboxState.lastHistory || { channel: sel.channel, category: sel.category }, stats);
+    if (inboxState.statsOpen) renderInboxStatsPopover(stats, false);
+    return stats;
+  } catch (e) {
+    if (e && e.name === 'AbortError') return null;
+    if (inboxState.statsOpen) renderInboxStatsPopover(null, false);
+    return null;
+  }
+}
+
+function closeInboxPreview() {
+  if (inboxState.previewAbort) {
+    try { inboxState.previewAbort.abort(); } catch (_) {}
+    inboxState.previewAbort = null;
+  }
+  destroyChartInstance('inbox');
+  inboxState.previewSignalId = null;
+  inboxState.previewRawId = null;
+  inboxState.previewSignalObj = null;
+  $('#inbox-shell')?.classList.remove('has-preview');
+  const pane = $('#inbox-preview-pane');
+  if (pane) pane.setAttribute('aria-hidden', 'true');
+  if ($('#inbox-preview-head')) $('#inbox-preview-head').innerHTML = '';
+  if ($('#inbox-preview-body')) $('#inbox-preview-body').innerHTML = '';
+  document.querySelectorAll('#inbox-messages .tg-bubble.preview-active').forEach(el => el.classList.remove('preview-active'));
+}
+
+function buildInboxPreviewHeaderHtml(s, signalId) {
+  const sym = s ? (s.symbol || 'UNPARSED') : `Signal #${signalId}`;
+  const optMeta = s && (s.strike_price || s.option_type) ? ` ${s.strike_price || ''} ${s.option_type || ''}` : '';
+  const dirClass = s?.direction === 'BUY' ? 'dir-buy' : (s?.direction === 'SELL' ? 'dir-sell' : 'dir-none');
+  const dteCls = s?.is_expired_contract ? 'dte-expired' : (s?.is_expiry_day || (s?.dte_days != null && s.dte_days <= 1) ? 'dte-expiry-day' : 'dte-active');
+  const vStatus = s?.verification_status || s?.parsing_status || '';
+  const vCls = vStatus === 'target_hit' ? 'badge-green' : (vStatus === 'stop_loss_hit' ? 'badge-red' : (vStatus === 'needs_review' ? 'badge-orange' : 'badge-blue'));
+  return `
+    <div class="inbox-preview-title">
+      <h4>${esc(sym)}${esc(optMeta)}</h4>
+      ${s?.direction ? `<span class="dir-pill ${dirClass}">${esc(s.direction)}</span>` : ''}
+      ${s?.dte_label ? `<span class="dte-pill ${dteCls}">${esc(s.dte_label)}</span>` : ''}
+      ${s?.category ? `<span class="cat-pill">${esc(s.category)}</span>` : ''}
+      ${vStatus ? `<span class="pill ${vCls}" style="font-size:10.5px;padding:2px 7px">${esc(vStatus)}</span>` : ''}
+    </div>
+    <div style="display:flex;align-items:center;gap:6px">
+      <button type="button" id="inbox-preview-jump" class="ch-btn" title="Open in Signals Management">Jump to Signals &rarr;</button>
+      <button type="button" id="inbox-preview-close" class="ch-btn" aria-label="Close preview">&times;</button>
+    </div>
+  `;
+}
+
+function updateInboxPreviewHeaderAndBody(sigObj) {
+  if (!sigObj || inboxState.previewSignalId !== sigObj.id) return;
+  inboxState.previewSignalObj = sigObj;
+  const headEl = $('#inbox-preview-head');
+  const bodyEl = $('#inbox-preview-body');
+  if (headEl) {
+    headEl.innerHTML = buildInboxPreviewHeaderHtml(sigObj, sigObj.id);
+    $('#inbox-preview-close')?.addEventListener('click', closeInboxPreview);
+    $('#inbox-preview-jump')?.addEventListener('click', () => openSignalInManagement(sigObj.id));
+  }
+  if (bodyEl) {
+    const statusSlot = bodyEl.querySelector('.card-status-slot');
+    if (statusSlot) statusSlot.innerHTML = buildCardStatusHtml(sigObj);
+    const legsSlot = bodyEl.querySelector('.card-legs-slot');
+    if (legsSlot) legsSlot.innerHTML = buildLegsHtml(sigObj);
+    const tlSlot = bodyEl.querySelector('.card-timeline-slot');
+    if (tlSlot) tlSlot.innerHTML = buildTimelineHtml(sigObj);
+    const parsedSlot = bodyEl.querySelector('.card-parsed-slot');
+    if (parsedSlot) parsedSlot.innerHTML = buildCardParsedHtml(sigObj);
+    const rawSlot = bodyEl.querySelector('.card-raw-slot');
+    if (rawSlot) rawSlot.innerHTML = buildCardRawHtml(sigObj);
+  }
+}
+
+async function openInboxPreview(signalId, opts = {}) {
+  const numId = Number(signalId);
+  if (!numId) return;
+  if (inboxState.previewAbort) {
+    try { inboxState.previewAbort.abort(); } catch (_) {}
+  }
+  destroyChartInstance('inbox');
+
+  inboxState.previewSignalId = numId;
+  inboxState.previewRawId = opts.rawId ? Number(opts.rawId) : null;
+  const rawRow = opts.rawRow || (opts.rawId != null ? inboxState.rawRowsById.get(String(opts.rawId)) : null);
+
+  $('#inbox-shell')?.classList.add('has-preview');
+  const pane = $('#inbox-preview-pane');
+  if (pane) pane.setAttribute('aria-hidden', 'false');
+  document.querySelectorAll('#inbox-messages .tg-bubble').forEach(el => {
+    el.classList.toggle('preview-active', Number(el.dataset.sigId) === numId);
+  });
+
+  const headEl = $('#inbox-preview-head');
+  const bodyEl = $('#inbox-preview-body');
+  if (!headEl || !bodyEl) return;
+
+  const warm = !opts.forceRefresh ? (signalFullCache.get(numId) || lastSignalsData.find(x => x.id === numId && !x.is_lean)) : null;
+  headEl.innerHTML = buildInboxPreviewHeaderHtml(warm || rawRow || null, numId);
+  $('#inbox-preview-close')?.addEventListener('click', closeInboxPreview);
+  $('#inbox-preview-jump')?.addEventListener('click', () => openSignalInManagement(numId));
+
+  function mountPreviewSignal(sigObj) {
+    if (inboxState.previewSignalId !== numId || currentView !== 'inbox') return;
+    inboxState.previewSignalObj = sigObj;
+    headEl.innerHTML = buildInboxPreviewHeaderHtml(sigObj, numId);
+    $('#inbox-preview-close')?.addEventListener('click', closeInboxPreview);
+    $('#inbox-preview-jump')?.addEventListener('click', () => openSignalInManagement(numId));
+
+    const isTeaser = sigObj.parsing_status === 'teaser_linked' ||
+      (sigObj.entry_mode === 'teaser_waiting' && sigObj.entry_price == null && sigObj.stop_loss == null && !(sigObj.targets && sigObj.targets.length));
+    const dupReason = String(sigObj.duplicate_reason || rawRow?.duplicate_reason || '');
+    const linkedMatch = dupReason.match(/signal\s*#(\d+)/i);
+    const linkedId = linkedMatch ? Number(linkedMatch[1]) : null;
+    const chartPlaceholder = isTeaser
+      ? `<div><strong>No entry / SL / TP yet</strong><div class="muted" style="margin-top:4px">${linkedId ? `This teaser was linked into Signal #${linkedId}.` : 'Awaiting follow-up setup details.'}</div></div>${linkedId ? `<div><button type="button" class="primary" id="inbox-preview-open-linked" style="font-size:12px">Open Linked Signal #${linkedId}</button></div>` : ''}`
+      : null;
+
+    bodyEl.innerHTML = buildCardBodyHtml(sigObj, { prefix: 'inbox-', chartPlaceholder });
+    if (isTeaser && linkedId) {
+      $('#inbox-preview-open-linked')?.addEventListener('click', () => openInboxPreview(linkedId));
+    }
+    bindCardBodyEvents(bodyEl, numId, {
+      prefix: 'inbox-',
+      instanceKey: 'inbox',
+      chartOpts: {
+        idPrefix: 'inbox-',
+        instanceKey: 'inbox',
+        rootCardEl: bodyEl,
+        signalObj: sigObj,
+        isOpenCheck: () => inboxState.previewSignalId === numId && currentView === 'inbox',
+        onSignalUpdated: updated => updateInboxPreviewHeaderAndBody(updated)
+      },
+      onSignalUpdated: updated => updateInboxPreviewHeaderAndBody(updated),
+      onAfterRefresh: () => {
+        inboxState.statsCache.clear();
+        if (inboxState.statsOpen) loadInboxChannelStats(true).catch(() => {});
+      },
+      onAfterMutate: async () => {
+        inboxState.messagesCache.clear();
+        inboxState.statsCache.clear();
+        await refreshInboxView({ quiet: true });
+      },
+      onDeleted: async () => {
+        closeInboxPreview();
+        inboxState.messagesCache.clear();
+        inboxState.statsCache.clear();
+        await refreshInboxView({ quiet: false });
+      }
+    });
+    if (!isTeaser) {
+      loadCardChart(numId, {
+        idPrefix: 'inbox-',
+        instanceKey: 'inbox',
+        rootCardEl: bodyEl,
+        signalObj: sigObj,
+        forceRefresh: false,
+        silent: false,
+        preserveViewport: true,
+        isOpenCheck: () => inboxState.previewSignalId === numId && currentView === 'inbox',
+        onSignalUpdated: updated => updateInboxPreviewHeaderAndBody(updated)
+      });
+    }
+  }
+
+  if (warm) {
+    mountPreviewSignal(warm);
+    return;
+  }
+
+  bodyEl.innerHTML = '<div class="inbox-preview-empty-chart">Loading signal card &amp; 1m chart...</div>';
+  const ctrl = new AbortController();
+  inboxState.previewAbort = ctrl;
+  try {
+    const qp = new URLSearchParams({
+      pnl_basis: sf.pnl_basis || 'tp1',
+      entry_mode: sf.entry_mode || 'avg',
+      execution_mode: sf.execution_mode || 'standard'
+    });
+    const full = await api(`/api/v1/signals/${numId}?${qp.toString()}`, { signal: ctrl.signal });
+    if (ctrl.signal.aborted || inboxState.previewSignalId !== numId) return;
+    if (full && full.id) {
+      signalFullCache.set(numId, full);
+      mountPreviewSignal(full);
+    } else {
+      bodyEl.innerHTML = '<div class="inbox-preview-empty-chart red">Signal details unavailable.</div>';
+    }
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    bodyEl.innerHTML = `<div class="inbox-preview-empty-chart red">Failed to load preview: ${esc(e.message || String(e))}</div>`;
+  }
+}
+
 function applyInboxCategoryFilter(preserveSelection = true, autoLoadMessages = true) {
   inboxState.channels = inboxState.category
     ? inboxState.allChannels.filter(c => c.category === inboxState.category)
@@ -2945,6 +3402,7 @@ function applyInboxCategoryFilter(preserveSelection = true, autoLoadMessages = t
     inboxState.selectedChannel = { channel: first.channel, category: first.category };
     inboxState.limit = 50;
     inboxState.messageSearch = '';
+    inboxState.selectedDate = '';
     selectionChanged = true;
   } else if (prevSel && !inboxState.selectedChannel) {
     selectionChanged = true;
@@ -2953,6 +3411,10 @@ function applyInboxCategoryFilter(preserveSelection = true, autoLoadMessages = t
   renderInboxChannelList();
 
   if (!inboxState.selectedChannel) {
+    closeInboxPreview();
+    inboxState.statsOpen = false;
+    renderInboxStatsPopover(null);
+    renderInboxDateFilterStrip();
     if ($('#inbox-chat-header')) {
       $('#inbox-chat-header').dataset.channelKey = '';
       $('#inbox-chat-header').innerHTML = '<div class="inbox-chat-empty-head"><span class="muted">Select a channel to open message history</span></div>';
@@ -2967,6 +3429,7 @@ function applyInboxCategoryFilter(preserveSelection = true, autoLoadMessages = t
   if (autoLoadMessages && (selectionChanged || !inboxState.lastHistory ||
       inboxState.lastHistory.channel !== inboxState.selectedChannel.channel ||
       inboxState.lastHistory.category !== inboxState.selectedChannel.category)) {
+    if (selectionChanged) closeInboxPreview();
     const chObj = inboxState.channels.find(c =>
       c.channel === inboxState.selectedChannel.channel && c.category === inboxState.selectedChannel.category
     );
@@ -2977,9 +3440,11 @@ function applyInboxCategoryFilter(preserveSelection = true, autoLoadMessages = t
         total_count: chObj.total_messages,
         parsed_count: chObj.parsed_count,
         needs_review_count: chObj.needs_review_count,
+        win_rate: chObj.win_rate,
       });
     }
     loadInboxMessages(true, false, { userInitiated: true }).catch(() => {});
+    if (inboxState.statsOpen) loadInboxChannelStats(false).catch(() => {});
     return true;
   }
   return false;
@@ -3031,6 +3496,9 @@ function renderInboxChannelList() {
       inboxState.selectedChannel.channel === c.channel &&
       inboxState.selectedChannel.category === c.category;
     const preview = String(c.last_message || '').replace(/\s+/g, ' ').trim().slice(0, 72) || '(empty message)';
+    const wrPill = c.win_rate != null
+      ? `<span class="inbox-wr-pill ${Number(c.win_rate) < 50 ? 'low' : ''}">${Number(c.win_rate).toFixed(0)}% W</span>`
+      : '';
     return `<button type="button" class="inbox-ch-row ${isSel ? 'active' : ''}" data-ib-ch-idx="${idx}">
       <div class="inbox-avatar" style="background:${channelAvatarColor(c.channel)}">${esc(channelInitials(c.channel))}</div>
       <div class="inbox-ch-meta">
@@ -3042,6 +3510,7 @@ function renderInboxChannelList() {
         <div class="inbox-ch-badges">
           <span class="inbox-mini-tag">${esc(c.category)}</span>
           <span class="inbox-cnt-pill">${Number(c.total_messages || 0)} msgs</span>
+          ${wrPill}
           ${c.needs_review_count > 0 ? `<span class="inbox-rev-pill">${c.needs_review_count} review</span>` : ''}
         </div>
       </div>
@@ -3052,9 +3521,12 @@ function renderInboxChannelList() {
     btn.onclick = () => {
       const ch = list[+btn.dataset.ibChIdx];
       if (!ch) return;
+      closeInboxPreview();
       inboxState.selectedChannel = { channel: ch.channel, category: ch.category };
       inboxState.limit = 50;
       inboxState.messageSearch = '';
+      inboxState.selectedDate = '';
+      renderInboxDateFilterStrip();
       renderInboxChannelList();
       renderInboxChatHeader(inboxState.selectedChannel, {
         channel: ch.channel,
@@ -3062,26 +3534,42 @@ function renderInboxChannelList() {
         total_count: ch.total_messages,
         parsed_count: ch.parsed_count,
         needs_review_count: ch.needs_review_count,
+        win_rate: ch.win_rate,
       });
       $('#inbox-shell')?.classList.add('mobile-chat-open');
       loadInboxMessages(true, false, { userInitiated: true }).catch(() => {});
+      if (inboxState.statsOpen) loadInboxChannelStats(false).catch(() => {});
     };
   });
 }
 
-function renderInboxChatHeader(sel, data) {
+function renderInboxChatHeader(sel, data, stats = null) {
   const headHost = $('#inbox-chat-header');
   if (!headHost || !sel) return;
   const chKey = `${sel.category || ''}||${sel.channel}`;
+  const chObj = inboxState.channels.find(c => c.channel === sel.channel && c.category === sel.category);
+  const winRateVal = stats?.win_rate ?? data?.win_rate ?? chObj?.win_rate ?? null;
+  const validVal = stats?.valid_signals ?? data?.parsed_count ?? chObj?.parsed_count ?? 0;
+
   const statsHtml = `
     <span class="inbox-mini-tag">${esc((data && data.category) || sel.category)}</span>
     <span>Total: <b>${Number((data && data.total_count) || 0)}</b></span>
     <span>Parsed: <b class="green">${Number((data && data.parsed_count) || 0)}</b></span>
     ${(data && data.needs_review_count > 0) ? `<span>Review: <b class="amber">${data.needs_review_count}</b></span>` : ''}
   `;
+  const shortcutChipHtml = `
+    <span>&#x1F4CA; Stats</span>
+    <span class="inbox-stats-chip ${winRateVal != null ? (Number(winRateVal) >= 50 ? 'win' : 'loss') : ''}">${winRateVal != null ? `${Number(winRateVal).toFixed(1)}% Win` : '—% Win'}</span>
+    <span class="inbox-stats-chip">${Number(validVal)} Valid</span>
+  `;
 
   if (headHost.dataset.channelKey === chKey && $('#inbox-chat-stats')) {
     $('#inbox-chat-stats').innerHTML = statsHtml;
+    const statsBtn = $('#inbox-stats-btn');
+    if (statsBtn) {
+      statsBtn.innerHTML = shortcutChipHtml;
+      statsBtn.classList.toggle('active', inboxState.statsOpen);
+    }
     return;
   }
 
@@ -3096,6 +3584,7 @@ function renderInboxChatHeader(sel, data) {
       </div>
     </div>
     <div class="inbox-chat-head-right">
+      <button type="button" id="inbox-stats-btn" class="inbox-stats-btn ${inboxState.statsOpen ? 'active' : ''}" title="Channel success metrics &amp; daily heatmap">${shortcutChipHtml}</button>
       <input id="inbox-msg-search" class="inbox-chat-search" type="search" placeholder="Search in chat..." value="${esc(inboxState.messageSearch)}">
       <button type="button" id="inbox-chat-refresh" class="ch-btn">Refresh</button>
     </div>
@@ -3104,7 +3593,19 @@ function renderInboxChatHeader(sel, data) {
   $('#inbox-mobile-back')?.addEventListener('click', () => {
     $('#inbox-shell')?.classList.remove('mobile-chat-open');
   });
-  $('#inbox-chat-refresh')?.addEventListener('click', () => loadInboxMessages(false, true, { userInitiated: true }).catch(() => {}));
+  $('#inbox-stats-btn')?.addEventListener('click', () => {
+    inboxState.statsOpen = !inboxState.statsOpen;
+    $('#inbox-stats-btn')?.classList.toggle('active', inboxState.statsOpen);
+    if (inboxState.statsOpen) {
+      loadInboxChannelStats(false).catch(() => {});
+    } else {
+      renderInboxStatsPopover(null);
+    }
+  });
+  $('#inbox-chat-refresh')?.addEventListener('click', () => {
+    loadInboxMessages(false, true, { userInitiated: true }).catch(() => {});
+    if (inboxState.statsOpen) loadInboxChannelStats(true).catch(() => {});
+  });
   let searchTimer = null;
   $('#inbox-msg-search')?.addEventListener('input', ev => {
     inboxState.messageSearch = ev.target.value;
@@ -3144,6 +3645,9 @@ async function loadInboxChannels(preserveSelection = true, forceNetwork = false,
     if (forceNetwork && inboxState.selectedChannel && !triggeredMessages && !(quiet && inboxState.inFlightUserSwitch)) {
       await loadInboxMessages(false, true, { quiet });
     }
+    if (inboxState.statsOpen && inboxState.selectedChannel) {
+      loadInboxChannelStats(forceNetwork).catch(() => {});
+    }
   } catch (e) {
     if (e && e.name === 'AbortError') return;
     if (!hadCached && listHost) {
@@ -3160,13 +3664,21 @@ function renderInboxMessagesUi(data, sel, scrollToBottom, renderedKey) {
   inboxState.lastHistory = data;
   const msgs = data.messages || [];
   inboxState.rawMessagesById.clear();
-  msgs.forEach(m => inboxState.rawMessagesById.set(String(m.id), m.message || ''));
+  inboxState.rawRowsById.clear();
+  msgs.forEach(m => {
+    inboxState.rawMessagesById.set(String(m.id), m.message || '');
+    inboxState.rawRowsById.set(String(m.id), m);
+  });
 
-  renderInboxChatHeader(sel, data);
+  renderInboxChatHeader(sel, data, inboxState.lastStats);
+  renderInboxDateFilterStrip();
 
   msgHost.dataset.renderedKey = renderedKey;
   if (!msgs.length) {
-    msgHost.innerHTML = `<div class="inbox-empty-state"><p class="muted">${inboxState.messageSearch ? 'No messages match your search in this channel.' : 'No messages recorded for this channel yet.'}</p></div>`;
+    const emptyMsg = inboxState.selectedDate
+      ? `No messages recorded on ${inboxState.selectedDate}.`
+      : (inboxState.messageSearch ? 'No messages match your search in this channel.' : 'No messages recorded for this channel yet.');
+    msgHost.innerHTML = `<div class="inbox-empty-state"><p class="muted">${esc(emptyMsg)}</p></div>`;
     return;
   }
 
@@ -3192,9 +3704,10 @@ function renderInboxMessagesUi(data, sel, scrollToBottom, renderedKey) {
     const vStatus = m.verification_status || '';
     const vCls = vStatus === 'target_hit' ? 'v-tp' : (vStatus === 'stop_loss_hit' ? 'v-sl' : (vStatus === 'pending' ? 'v-pend' : ''));
     const dupTag = m.is_duplicate ? '<span class="inbox-mini-tag">Duplicate</span>' : (String(m.duplicate_reason || '').startsWith('signal_update:') ? '<span class="inbox-mini-tag">Update</span>' : '');
+    const isActivePreview = m.signal_id && Number(inboxState.previewSignalId) === Number(m.signal_id);
 
     html += `
-      <div class="tg-bubble">
+      <div class="tg-bubble${isActivePreview ? ' preview-active' : ''}" data-sig-id="${esc(m.signal_id || '')}">
         <div class="tg-bubble-head">
           <div class="tg-bubble-meta">
             <span>#${esc(m.id)}</span>
@@ -3212,7 +3725,7 @@ function renderInboxMessagesUi(data, sel, scrollToBottom, renderedKey) {
               ${vStatus ? `<span class="tg-ver-pill ${vCls}">${esc(vStatus)}</span>` : ''}
             </div>
             <div class="tg-parsed-actions">
-              ${m.signal_id ? `<button type="button" class="ch-btn" data-ib-review="${m.signal_id}">Quick Review</button><button type="button" class="ch-btn" data-ib-sig="${m.signal_id}">#${m.signal_id}</button>` : ''}
+              ${m.signal_id ? `<button type="button" class="ch-btn" data-ib-preview="${m.signal_id}" data-ib-raw="${m.id}">Preview</button><button type="button" class="ch-btn" data-ib-review="${m.signal_id}">Quick Review</button><button type="button" class="ch-btn" data-ib-sig="${m.signal_id}">#${m.signal_id}</button>` : ''}
             </div>
           </div>
           <div class="tg-parsed-summary">${esc(summary)}</div>
@@ -3241,6 +3754,16 @@ function renderInboxMessagesUi(data, sel, scrollToBottom, renderedKey) {
     };
   });
 
+  msgHost.querySelectorAll('[data-ib-preview]').forEach(btn => {
+    btn.onclick = () => {
+      const sid = +btn.dataset.ibPreview;
+      if (inboxState.previewSignalId === sid) {
+        closeInboxPreview();
+      } else {
+        openInboxPreview(sid, { rawId: btn.dataset.ibRaw });
+      }
+    };
+  });
   msgHost.querySelectorAll('[data-ib-review]').forEach(btn => {
     btn.onclick = () => reviewParse(+btn.dataset.ibReview);
   });
@@ -3266,7 +3789,8 @@ async function loadInboxMessages(scrollToBottom = false, forceFresh = false, opt
   if (quiet && inboxState.inFlightUserSwitch) return;
 
   const trimmedSearch = inboxState.messageSearch.trim();
-  const cacheKey = `${sel.category || ''}||${sel.channel}||${inboxState.limit}||${trimmedSearch}`;
+  const dateFilter = inboxState.selectedDate || '';
+  const cacheKey = `${sel.category || ''}||${sel.channel}||${inboxState.limit}||${trimmedSearch}||${dateFilter}`;
   const cached = inboxState.messagesCache.get(cacheKey) || null;
 
   if (cached && (!forceFresh || quiet)) {
@@ -3288,6 +3812,7 @@ async function loadInboxMessages(scrollToBottom = false, forceFresh = false, opt
     limit: String(inboxState.limit)
   });
   if (trimmedSearch) q.set('search', trimmedSearch);
+  if (dateFilter) q.set('date', dateFilter);
 
   let data;
   try {
@@ -3328,6 +3853,9 @@ async function refreshInboxView(opts = {}) {
   const quiet = Boolean(opts.quiet);
   if (!quiet) {
     inboxState.messagesCache.clear();
+    inboxState.statsCache.clear();
+  } else {
+    inboxState.statsCache.clear();
   }
   await loadInboxChannels(true, true, { quiet });
 }
@@ -4763,6 +5291,10 @@ function show(view) {
       signalsAbortController = null;
     }
   }
+  if (view !== 'inbox') {
+    closeInboxPreview();
+    hideInboxHeatmapTooltip();
+  }
   currentView = view;
   document.querySelectorAll('nav button,.view').forEach(x => x.classList.remove('active'));
   document.querySelector(`[data-view="${view}"]`).classList.add('active');
@@ -4820,7 +5352,13 @@ window.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     const fsChart = document.querySelector('.chart-box.chart-fullscreen');
     if (fsChart && typeof fsChart._exitFullscreen === 'function') { fsChart._exitFullscreen(); return; }
-    if ($('#review-drawer-backdrop')?.classList.contains('open')) closeReviewDrawer();
+    if ($('#review-drawer-backdrop')?.classList.contains('open')) { closeReviewDrawer(); return; }
+    if (currentView === 'inbox' && inboxState.previewSignalId != null) { closeInboxPreview(); return; }
+    if (currentView === 'inbox' && inboxState.statsOpen) {
+      inboxState.statsOpen = false;
+      renderInboxStatsPopover(null);
+      $('#inbox-stats-btn')?.classList.remove('active');
+    }
   }
 });
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => show(b.dataset.view));

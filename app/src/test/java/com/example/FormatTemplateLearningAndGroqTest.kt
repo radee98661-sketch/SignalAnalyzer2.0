@@ -13,6 +13,7 @@ import com.example.data.provider.MarketDataProviders
 import com.example.data.repository.EventBus
 import com.example.data.repository.ProviderFailoverManager
 import com.example.data.repository.ProviderRateLimiter
+import com.example.data.repository.SignalEditPayload
 import com.example.data.repository.SignalIngestionService
 import com.example.data.repository.SignalRepository
 import com.example.data.repository.VerificationService
@@ -21,6 +22,7 @@ import com.example.domain.model.SourceNotificationRow
 import com.example.domain.parser.CustomFormatTemplateEngine
 import com.example.domain.parser.ExpectedSignalFields
 import com.example.domain.parser.FormatTemplateRuleSpec
+import com.example.domain.parser.TemplateAnchorHints
 import com.example.util.TimeUtils
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
@@ -905,5 +907,119 @@ class FormatTemplateLearningAndGroqTest {
         assertEquals(listOf("Agility Forex"), forexChannels)
         val mcxChannels = repo.getFilters("MCX").second
         assertEquals(listOf("COMMODITY ALPHA"), mcxChannels)
+    }
+
+    @Test
+    fun `Quick Fix Save and Learn merges two samples for same channel into one template with aiHints preserved`() = runBlocking {
+        val now = TimeUtils.utcNowIso()
+        // Disable 1:1 RR here so target anchors validate exact extracted values cleanly
+        repo.saveSettings(mapOf("forex_rr_1to1_enabled" to "false"))
+
+        val msg1 = """
+            XAUUSD BUY @ 3650
+            INVAL: 3640
+            TP1: 3670
+        """.trimIndent()
+        val msg2 = """
+            SELL GBPUSD 1.2800
+            INVAL: 1.2850
+            GOAL: 1.2720
+        """.trimIndent()
+
+        val (sig1Id, _) = ingestion.ingest(
+            SourceNotificationRow(receivedAt = now, notificationTime = now, channel = "Alpha FX", category = "Forex", message = msg1, notificationId = "afx-1")
+        )
+        val (sig2Id, _) = ingestion.ingest(
+            SourceNotificationRow(receivedAt = now, notificationTime = now, channel = "Alpha FX", category = "Forex", message = msg2, notificationId = "afx-2")
+        )
+        requireNotNull(sig1Id)
+        requireNotNull(sig2Id)
+
+        val hints1 = TemplateAnchorHints(
+            stopLossAnchor = "INVAL",
+            targetsAnchor = "TP1",
+            requiredKeywords = listOf("INVAL", "TP1")
+        )
+        val res1 = repo.learnFormatFromQuickFix(
+            signalId = sig1Id,
+            edit = SignalEditPayload(
+                symbol = "XAUUSD",
+                hasSymbol = true,
+                direction = "BUY",
+                hasDirection = true,
+                entryPrice = 3650.0,
+                hasEntryPrice = true,
+                stopLoss = 3640.0,
+                hasStopLoss = true,
+                targets = listOf(3670.0)
+            ),
+            templateName = "Alpha FX Format",
+            scope = "channel",
+            offsetMode = "absolute",
+            reparseMatchingNow = false,
+            aiHints = hints1
+        )
+        assertNotNull(res1)
+
+        val hints2 = TemplateAnchorHints(
+            stopLossAnchor = "INVAL",
+            targetsAnchor = "GOAL",
+            requiredKeywords = listOf("INVAL", "GOAL")
+        )
+        val res2 = repo.learnFormatFromQuickFix(
+            signalId = sig2Id,
+            edit = SignalEditPayload(
+                symbol = "GBPUSD",
+                hasSymbol = true,
+                direction = "SELL",
+                hasDirection = true,
+                entryPrice = 1.2800,
+                hasEntryPrice = true,
+                stopLoss = 1.2850,
+                hasStopLoss = true,
+                targets = listOf(1.2720)
+            ),
+            templateName = "Alpha FX Format 2",
+            scope = "channel",
+            offsetMode = "absolute",
+            reparseMatchingNow = false,
+            aiHints = hints2
+        )
+        assertNotNull(res2)
+
+        // Must merge into ONE channel template rather than inserting duplicates
+        val allTemplates = db.formatTemplateDao().getAllTemplates().filter { it.channelName == "Alpha FX" }
+        assertEquals(1, allTemplates.size)
+        assertEquals(res1!!.template.id, res2!!.template.id)
+
+        val mergedSpec = FormatTemplateRuleSpec.fromJsonString(allTemplates.first().templateJson)
+        assertEquals(listOf("INVAL"), mergedSpec.requiredKeywords)
+        val targetAnchors = mergedSpec.targetsRule?.allAnchors().orEmpty().map { it.uppercase() }
+        assertTrue("Expected TP1 in merged target anchors: $targetAnchors", "TP1" in targetAnchors)
+        assertTrue("Expected GOAL in merged target anchors: $targetAnchors", "GOAL" in targetAnchors)
+        assertTrue("Expected both BUY <SYM> and <SYM> BUY patterns", (mergedSpec.symbolRule?.allRegexes()?.size ?: 0) >= 2)
+
+        // Test live parsing of BOTH <SYMBOL> BUY ... GOAL: and SELL <SYMBOL> ... TP1: using the single merged template
+        val liveSymFirst = """
+            EURUSD BUY 1.0900
+            INVAL: 1.0860
+            GOAL: 1.0980
+        """.trimIndent()
+        val parsedSymFirst = repo.formatTemplates.parseMessage(liveSymFirst, "Alpha FX", "Forex")
+        assertNotNull(parsedSymFirst.matchedTemplateId)
+        assertEquals("EURUSD", parsedSymFirst.signals.first().symbol)
+        assertEquals("BUY", parsedSymFirst.signals.first().direction)
+        assertEquals(listOf(1.0980), parsedSymFirst.signals.first().targets)
+
+        val liveDirFirst = """
+            SELL USDJPY 152.50
+            INVAL: 153.10
+            TP1: 151.40
+        """.trimIndent()
+        val parsedDirFirst = repo.formatTemplates.parseMessage(liveDirFirst, "Alpha FX", "Forex")
+        assertNotNull(parsedDirFirst.matchedTemplateId)
+        assertEquals("USDJPY", parsedDirFirst.signals.first().symbol)
+        assertEquals("SELL", parsedDirFirst.signals.first().direction)
+        assertEquals(listOf(151.40), parsedDirFirst.signals.first().targets)
     }
 }

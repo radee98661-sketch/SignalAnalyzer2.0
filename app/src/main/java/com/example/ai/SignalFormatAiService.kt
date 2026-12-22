@@ -148,7 +148,7 @@ class SignalFormatAiService(
         Rules:
         - If targets are given as points/pips offsets (e.g. "TARGET 70 100 150 POINT"), set offset_mode to "points_from_entry1" (or "pips_from_entry1") AND return the final computed absolute target prices in "targets" (for BUY: entry_1 + offset; for SELL: entry_1 - offset).
         - If stop_loss is given as points/pips offset, set sl_offset_mode accordingly and return the final computed absolute stop_loss.
-        - Normalize COMEX calls: "CRUDE OIL COMEX" -> "USOIL", "GOLD COMEX" -> "XAUUSD", "SILVER COMEX" -> "XAGUSD".
+        - Normalize COMEX & Forex symbols: "CRUDE OIL COMEX" -> "USOIL", "GOLD COMEX" -> "XAUUSD", "SILVER COMEX" -> "XAGUSD". When the category is Forex (or an international/spot Forex signal), ALWAYS normalize plain "GOLD", "XAU", or "XAU/USD" to "XAUUSD", "SILVER"/"XAG" to "XAGUSD", and "US OIL"/"WTI" to "USOIL". Keep "GOLD" as "GOLD" only for Indian MCX signals.
         - Never invent numbers that are not in the message or derivable from offset math.
         - Return valid JSON strictly matching the requested schema.
     """.trimIndent()
@@ -982,8 +982,22 @@ class SignalFormatAiService(
         providerUsed: String,
         modelUsed: String
     ): AiFormatAnalysisResult {
+        val rawSymbol = json.optNullableString("symbol")?.trim()?.uppercase(Locale.US)
+        val normSymbol = if (!rawSymbol.isNullOrBlank()) {
+            val normCat = com.example.domain.parser.DefaultRulesEngine.normalizeSlCategory(
+                category,
+                rawSymbol,
+                json.optNullableString("option_type")?.uppercase(Locale.US)
+            )
+            if (normCat == "FOREX") {
+                val compact = rawSymbol.replace("/", "").replace(" ", "")
+                com.example.domain.parser.ParserConstants.FOREX_SYMBOL_ALIASES[compact] ?: compact
+            } else {
+                rawSymbol
+            }
+        } else null
         val expected = ExpectedSignalFields(
-            symbol = json.optNullableString("symbol"),
+            symbol = normSymbol,
             direction = json.optNullableString("direction")?.uppercase(Locale.US),
             entryPrice = json.optNullableDouble("entry_1"),
             additionalEntries = json.optDoubleList("additional_entries"),

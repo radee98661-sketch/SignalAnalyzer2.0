@@ -23,6 +23,7 @@ import com.example.domain.parser.ExpectedSignalFields
 import com.example.domain.parser.FormatTemplateRuleSpec
 import com.example.domain.parser.LearnedTemplateDraft
 import com.example.domain.parser.SignalParser
+import com.example.domain.parser.TemplateAnchorHints
 import com.example.data.repository.PlaygroundFilterSpec
 import com.example.domain.playground.PlaygroundRuleConfig
 import com.example.service.BackgroundHealthTracker
@@ -396,6 +397,9 @@ class LanDashboardServer(
                                 put("today_messages", ch.todayMessages)
                                 put("parsed_count", ch.parsedCount)
                                 put("needs_review_count", ch.needsReviewCount)
+                                put("wins_count", ch.winsCount)
+                                put("losses_count", ch.lossesCount)
+                                put("win_rate", ch.winRate ?: JSONObject.NULL)
                                 put("last_message", ch.lastMessage)
                                 put("last_time", ch.lastTime)
                                 put("last_raw_id", ch.lastRawId)
@@ -420,7 +424,8 @@ class LanDashboardServer(
                     channel = channel,
                     category = qp["category"].orEmpty(),
                     search = qp["search"].orEmpty(),
-                    limit = qp["limit"]?.toIntOrNull() ?: 200
+                    limit = qp["limit"]?.toIntOrNull() ?: 200,
+                    date = qp["date"].orEmpty()
                 )
                 call.respondJson(
                     JSONObject().apply {
@@ -435,6 +440,75 @@ class LanDashboardServer(
                 )
             } catch (e: Exception) {
                 call.respondJsonError(HttpStatusCode.InternalServerError, e.message ?: "Failed to load channel messages")
+            }
+        }
+
+        get("/inbox/channel-stats") {
+            if (!call.requireAuth()) return@get
+            try {
+                val qp = call.request.queryParameters
+                val channel = qp["channel"].orEmpty()
+                if (channel.isBlank()) {
+                    return@get call.respondJsonError(HttpStatusCode.BadRequest, "channel query parameter is required.")
+                }
+                val days = qp["days"]?.toIntOrNull() ?: 90
+                val stats = repository.getInboxChannelStats(
+                    channel = channel,
+                    category = qp["category"].orEmpty(),
+                    days = days
+                )
+                call.respondJson(
+                    JSONObject().apply {
+                        put("channel", stats.channel)
+                        put("category", stats.category)
+                        put("days", stats.days)
+                        put("total_messages", stats.totalMessages)
+                        put("valid_signals", stats.validSignals)
+                        put("needs_review_count", stats.needsReviewCount)
+                        put("teaser_linked_count", stats.teaserLinkedCount)
+                        put("unparsed_count", stats.unparsedCount)
+                        put("duplicates_count", stats.duplicatesCount)
+                        put("entry_hit_count", stats.entryHitCount)
+                        put("entry_not_hit_count", stats.entryNotHitCount)
+                        put("pending_count", stats.pendingCount)
+                        put("missed_expired_count", stats.missedExpiredCount)
+                        put("tp1_hits", stats.tp1Hits)
+                        put("tp2_hits", stats.tp2Hits)
+                        put("tp3_hits", stats.tp3Hits)
+                        put("sl_hits", stats.slHits)
+                        put("breakeven_count", stats.breakevenCount)
+                        put("active_count", stats.activeCount)
+                        put("wins_count", stats.winsCount)
+                        put("losses_count", stats.lossesCount)
+                        put("resolved_count", stats.resolvedCount)
+                        put("win_rate", stats.winRate)
+                        put("net_pnl_inr", stats.netPnlInr)
+                        put("net_pnl_usd", stats.netPnlUsd)
+                        put(
+                            "daily_heatmap",
+                            JSONArray(
+                                stats.dailyHeatmap.map { d ->
+                                    JSONObject().apply {
+                                        put("date", d.date)
+                                        put("total_messages", d.totalMessages)
+                                        put("valid_signals", d.validSignals)
+                                        put("wins", d.wins)
+                                        put("losses", d.losses)
+                                        put("breakeven", d.breakeven)
+                                        put("entry_hit", d.entryHit)
+                                        put("entry_not_hit", d.entryNotHit)
+                                        put("net_pnl_inr", d.netPnlInr)
+                                        put("net_pnl_usd", d.netPnlUsd)
+                                        put("win_rate", d.winRate ?: JSONObject.NULL)
+                                        put("bucket", d.bucket)
+                                    }
+                                }
+                            )
+                        )
+                    }
+                )
+            } catch (e: Exception) {
+                call.respondJsonError(HttpStatusCode.InternalServerError, e.message ?: "Failed to compute channel stats")
             }
         }
 
@@ -692,20 +766,26 @@ class LanDashboardServer(
                 reschedule = body.optBoolean("reschedule", false),
                 revertToRawScale = body.optBoolean("revert_to_raw_scale", false)
             )
-            if (!repository.updateSignal(id, edit)) {
+            val outcome = repository.updateSignalWithResult(id, edit)
+            if (!outcome.updated) {
                 return call.respondJsonError(HttpStatusCode.NotFound, "Signal not found.")
             }
             val resp = JSONObject().put("status", "updated")
+            outcome.normalizedSymbol?.let { resp.put("normalized_symbol", it) }
+            resp.put("forex_rr_applied", outcome.forexRrApplied)
+            outcome.forexRrNote?.let { resp.put("forex_rr_note", it) }
             val learnObj = body.optJSONObject("learn_format")
             if (learnObj != null && learnObj.optBoolean("enabled", false)) {
                 val asyncReparse = learnObj.optBoolean("async_reparse", false)
+                val parsedAiHints = TemplateAnchorHints.fromJson(learnObj.optJSONObject("ai_hints"))
                 val learned = repository.learnFormatFromQuickFix(
                     signalId = id,
                     edit = edit,
                     templateName = learnObj.optString("name", ""),
                     scope = learnObj.optString("scope", "channel"),
                     offsetMode = learnObj.optString("offset_mode", "absolute"),
-                    reparseMatchingNow = !asyncReparse
+                    reparseMatchingNow = !asyncReparse,
+                    aiHints = parsedAiHints
                 )
                 if (learned != null) {
                     resp.put("learned_template", formatTemplateToJson(learned.template))
@@ -1360,6 +1440,7 @@ class LanDashboardServer(
                         put("suggested_name", res.suggestedName)
                         put("explanation", res.explanation)
                         put("expected_fields", expectedFieldsToJson(res.expectedFields))
+                        put("anchor_hints", res.anchorHints.toJson())
                         put("draft", learnedDraftToJson(res.draft))
                     }
                 )

@@ -410,7 +410,8 @@ class VerificationService(
             return "binance" to OkHttpMarketDataProviders.normalizeBinanceSymbol(symbol)
         }
         if (category == "forex" || category == "fx") {
-            return "twelve_data" to compactSym
+            val fxAlias = com.example.domain.parser.ParserConstants.FOREX_SYMBOL_ALIASES[compactSym] ?: compactSym
+            return "twelve_data" to fxAlias
         }
 
         val marketDao = db.marketDao()

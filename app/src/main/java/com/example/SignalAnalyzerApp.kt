@@ -22,9 +22,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
-class AppContainer(app: Application) {
-    val db: AppDatabase = AppDatabase.getInstance(app)
-    val secretStore: SecretStore = AndroidKeystoreSecretStore(app)
+class AppContainer(
+    app: Application,
+    dbOverride: AppDatabase? = null,
+    secretStoreOverride: SecretStore? = null
+) {
+    val db: AppDatabase = dbOverride ?: AppDatabase.getInstance(app)
+    val secretStore: SecretStore = secretStoreOverride ?: AndroidKeystoreSecretStore(app)
     val providers = OkHttpMarketDataProviders()
     val eventBus = EventBus()
     val ingestionService = SignalIngestionService(db, eventBus)

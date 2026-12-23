@@ -68,6 +68,23 @@ data class InboxMessageCountsRow(
     @ColumnInfo(name = "needs_review_count") val needsReviewCount: Int
 )
 
+data class OverviewRawCountsRow(
+    @ColumnInfo(name = "total_notifications") val totalNotifications: Int,
+    @ColumnInfo(name = "today_notifications") val todayNotifications: Int
+)
+
+data class OverviewSignalStatsRow(
+    val parsed: Int,
+    val verified: Int,
+    val targets: Int,
+    val stops: Int,
+    val pending: Int,
+    val entered: Int,
+    @ColumnInfo(name = "today_parsed") val todayParsed: Int,
+    @ColumnInfo(name = "pnl_inr") val pnlInr: Double,
+    @ColumnInfo(name = "pnl_usd") val pnlUsd: Double
+)
+
 data class SignalJoinedRow(
     val id: Long,
     @ColumnInfo(name = "raw_notification_id") val rawNotificationId: Long,
@@ -680,6 +697,12 @@ interface CoreDao {
     @RawQuery
     suspend fun queryInboxMessageCounts(query: SupportSQLiteQuery): InboxMessageCountsRow?
 
+    @RawQuery
+    suspend fun queryOverviewRawCounts(query: SupportSQLiteQuery): OverviewRawCountsRow?
+
+    @RawQuery
+    suspend fun queryOverviewSignalStats(query: SupportSQLiteQuery): OverviewSignalStatsRow?
+
     @Query(
         "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, COALESCE(NULLIF(TRIM(s.signal_category), ''), r.category) AS category, r.title, r.message, " +
             "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
@@ -1168,6 +1191,9 @@ interface MarketDao {
 
     @Query("SELECT COALESCE(SUM(credits_used), 0) FROM api_request_log WHERE provider = :provider AND substr(requested_at, 1, 16) = :minutePrefix")
     suspend fun sumCreditsForMinute(provider: String, minutePrefix: String): Double
+
+    @Query("SELECT COUNT(*) FROM api_request_log WHERE LOWER(provider) = LOWER(:provider) AND requested_at >= :sinceIso")
+    suspend fun countProviderCallsSince(provider: String, sinceIso: String): Int
 
     @Query("SELECT * FROM api_request_log WHERE requested_at >= :sinceIso ORDER BY id DESC LIMIT :limit")
     suspend fun getApiLogsSince(sinceIso: String, limit: Int = 500): List<ApiRequestLogEntity>

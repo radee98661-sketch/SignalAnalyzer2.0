@@ -690,6 +690,8 @@ class SignalRepository(
     private val inboxChannelsCache = ConcurrentHashMap<String, CachedEntry<List<InboxChannelItem>>>()
     private val inboxMessagesCache = ConcurrentHashMap<String, CachedEntry<InboxChannelHistory>>()
     private val inboxChannelStatsCache = ConcurrentHashMap<String, CachedEntry<InboxChannelStats>>()
+    @Volatile
+    private var apiHealthCache: CachedEntry<ApiHealthSummary>? = null
 
     fun invalidateCaches(bumpVersion: Boolean = false) {
         if (bumpVersion) eventBus.bumpMutationVersion()
@@ -703,6 +705,7 @@ class SignalRepository(
         inboxChannelsCache.clear()
         inboxMessagesCache.clear()
         inboxChannelStatsCache.clear()
+        apiHealthCache = null
     }
 
     private suspend fun getCachedSettingsBundle(): CachedSettingsBundle {
@@ -967,16 +970,21 @@ class SignalRepository(
         return candidates.size to updated
     }
 
-    suspend fun getOverview(category: String = "", now: Instant = Instant.now()): OverviewData {
+    suspend fun getOverview(
+        category: String = "",
+        now: Instant = Instant.now(),
+        includeExtras: Boolean = true
+    ): OverviewData {
         val core = db.coreDao()
         val todayIst = SignalLifecyclePolicy.todayIst(now)
         val todayIstLabel = SignalLifecyclePolicy.formatIstDateLabel(todayIst)
         val (todayStartUtc, todayEndUtc) = SignalLifecyclePolicy.istDayBoundsUtc(todayIst)
         val todayStartIso = todayStartUtc.toString()
         val todayEndIso = todayEndUtc.toString()
+        val wideStartIso = todayStartUtc.minusSeconds(86_400L).toString()
         val selectedCat = if (category.isBlank()) "" else canonicalCategory(category)
         val ver = eventBus.mutationVersion
-        val cacheKey = "$selectedCat|$todayIst"
+        val cacheKey = "$selectedCat|$todayIst|${if (includeExtras) "full" else "lean"}"
         val nowWallMs = System.currentTimeMillis()
         overviewCache[cacheKey]?.let { cached ->
             if (cached.version == ver && (nowWallMs - cached.savedAtMs) < 15_000L) {
@@ -1001,221 +1009,128 @@ class SignalRepository(
         val teaserWindowMins = cfg.teaserWindowMins
         val rules = cfg.rules
 
-        suspend fun loadTodayRecentSignals(categoryAliases: List<String>?): List<EnrichedSignal> {
-            val whereParts = mutableListOf(
-                "r.is_duplicate = 0",
-                "(r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%')",
-                "s.parsing_status <> 'teaser_linked'"
-            )
-            val qArgs = mutableListOf<Any>()
-            if (!categoryAliases.isNullOrEmpty()) {
-                val ph = categoryAliases.joinToString(",") { "?" }
-                whereParts += "LOWER(COALESCE(NULLIF(TRIM(s.signal_category),''), r.category, '')) IN ($ph)"
-                qArgs.addAll(categoryAliases)
-            }
-            val sql =
-                "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, " +
-                    "COALESCE(NULLIF(TRIM(s.signal_category),''), r.category) AS category, r.title, r.message, " +
-                    "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
-                    "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
-                    "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
-                    "tr.entry_hit_at, tr.target_hit_at, tr.stop_loss_hit_at, tr.events_json, tr.detail AS trade_detail, " +
-                    "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
-                    "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
-                    "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json " +
-                    "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
-                    "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
-                    "WHERE ${whereParts.joinToString(" AND ")} " +
-                    "ORDER BY COALESCE(r.notification_time, r.received_at) DESC, s.id DESC LIMIT 250"
-            return core.querySignalsJoined(SimpleSQLiteQuery(sql, qArgs.toTypedArray()))
-                .map { it to TimeUtils.notificationInstant(it.notificationTime, it.receivedAt) }
-                .filter { (_, sentAt) -> SignalLifecyclePolicy.isOnIstDate(sentAt, todayIst) }
-                .sortedWith(
-                    compareByDescending<Pair<SignalJoinedRow, Instant>> { it.second }
-                        .thenByDescending { it.first.id }
-                )
-                .take(30)
-                .map { (row, sentAt) ->
-                    enrichSignal(
-                        row = row,
-                        initialWait = initWait,
-                        repeatMins = repeatMins,
-                        fastPhaseMins = fastPhaseMins,
-                        extendedIntervalMins = extendedIntervalMins,
-                        rules = rules,
-                        entryExpiryHours = entryExpiryHours,
-                        monitorDays = monitorDays,
-                        teaserWindowMins = teaserWindowMins,
-                        leanListMode = true,
-                        nowUtc = now,
-                        precomputedSentAt = sentAt
-                    )
-                }
-        }
-
-        if (selectedCat.isBlank()) {
-            val total = core.countPrimaryNotifications()
-            val parsed = core.countParsedSignals()
-            val verified = core.countVerifiedSignals()
-            val targets = core.countTargetHits()
-            val stops = core.countStopLossHits()
-            val pending = core.countPendingSignals()
-            val entered = core.countEnteredSignals()
-            val today = core.queryInt(
-                SimpleSQLiteQuery(
-                    "SELECT COUNT(*) FROM raw_notifications r WHERE r.is_duplicate = 0 " +
-                        "AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%') " +
-                        "AND COALESCE(r.notification_time, r.received_at) >= ? " +
-                        "AND COALESCE(r.notification_time, r.received_at) < ?",
-                    arrayOf(todayStartIso, todayEndIso)
-                )
-            )
-            val todayParsed = core.queryInt(
-                SimpleSQLiteQuery(
-                    "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                        "WHERE r.is_duplicate = 0 AND (r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%') " +
-                        "AND s.parsing_status = 'parsed' " +
-                        "AND COALESCE(r.notification_time, r.received_at) >= ? " +
-                        "AND COALESCE(r.notification_time, r.received_at) < ?",
-                    arrayOf(todayStartIso, todayEndIso)
-                )
-            )
-            val pnlInr = core.sumPnlByCurrency("INR")
-            val pnlUsd = core.sumPnlByCurrency("USD")
-
-            val result = OverviewData(
-                notifications = total,
-                parsed = parsed,
-                today = today,
-                todayParsed = todayParsed,
-                selectedCategory = "",
-                targetHits = targets,
-                stopLossHits = stops,
-                pending = pending,
-                entryRate = DefaultRulesEngine.roundValue(100.0 * entered / maxOf(parsed, 1), 1),
-                winRate = DefaultRulesEngine.roundValue(100.0 * targets / maxOf(verified, 1), 1),
-                pnlInr = pnlInr,
-                pnlUsd = pnlUsd,
-                categories = catMap.entries.map { it.key to it.value },
-                channels = core.getChannelDistribution().map { (it.name ?: "Unknown") to it.value },
-                recentNotifications = core.getRecentRawNotifications(),
-                recentSignals = loadTodayRecentSignals(null),
-                latestSync = core.getLatestSyncLog(),
-                integrations = core.getAllIntegrations(),
-                todayIstLabel = todayIstLabel
-            )
-            if (overviewCache.size > 12) overviewCache.clear()
-            overviewCache[cacheKey] = CachedEntry(ver, System.currentTimeMillis(), result)
-            return result
-        }
-
-        val aliases = categoryAliasesFor(selectedCat)
-        val placeholders = aliases.joinToString(",") { "?" }
-        val aliasArgs = aliases.toTypedArray<Any>()
-
+        val aliases = if (selectedCat.isBlank()) null else categoryAliasesFor(selectedCat)
+        val placeholders = aliases?.joinToString(",") { "?" }
+        val aliasArgs = aliases?.toTypedArray<Any>() ?: emptyArray()
         val notTeaserRef = "(r.duplicate_reason IS NULL OR r.duplicate_reason NOT LIKE 'teaser_reference:%')"
-        val total = core.queryInt(
-            SimpleSQLiteQuery(
-                "SELECT COUNT(*) FROM raw_notifications r WHERE r.is_duplicate = 0 AND $notTeaserRef AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
-                aliasArgs
-            )
-        )
         val effCatSql = "LOWER(COALESCE(NULLIF(TRIM(s.signal_category),''), r.category, ''))"
-        val parsed = core.queryInt(
-            SimpleSQLiteQuery(
-                "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status = 'parsed' AND $effCatSql IN ($placeholders)",
-                aliasArgs
-            )
-        )
-        val verified = core.queryInt(
-            SimpleSQLiteQuery(
-                "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND s.verification_status IN ('target_hit','stop_loss_hit') AND $effCatSql IN ($placeholders)",
-                aliasArgs
-            )
-        )
-        val targets = core.queryInt(
-            SimpleSQLiteQuery(
-                "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND s.verification_status = 'target_hit' AND $effCatSql IN ($placeholders)",
-                aliasArgs
-            )
-        )
-        val stops = core.queryInt(
-            SimpleSQLiteQuery(
-                "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND s.verification_status = 'stop_loss_hit' AND $effCatSql IN ($placeholders)",
-                aliasArgs
-            )
-        )
-        val pending = core.queryInt(
-            SimpleSQLiteQuery(
-                "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status NOT IN ('waiting_setup','teaser_linked') AND s.verification_status = 'pending' AND $effCatSql IN ($placeholders)",
-                aliasArgs
-            )
-        )
-        val entered = core.queryInt(
-            SimpleSQLiteQuery(
-                "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND s.verification_status IN ('entry_hit','target_hit','stop_loss_hit','ambiguous') " +
-                    "AND $effCatSql IN ($placeholders)",
-                aliasArgs
-            )
-        )
-        val today = core.queryInt(
-            SimpleSQLiteQuery(
-                "SELECT COUNT(*) FROM raw_notifications r WHERE r.is_duplicate = 0 AND $notTeaserRef " +
-                    "AND COALESCE(r.notification_time, r.received_at) >= ? " +
-                    "AND COALESCE(r.notification_time, r.received_at) < ? " +
-                    "AND LOWER(COALESCE(r.category,'')) IN ($placeholders)",
-                arrayOf<Any>(todayStartIso, todayEndIso, *aliasArgs)
-            )
-        )
-        val todayParsed = core.queryInt(
-            SimpleSQLiteQuery(
-                "SELECT COUNT(*) FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status = 'parsed' " +
-                    "AND COALESCE(r.notification_time, r.received_at) >= ? " +
-                    "AND COALESCE(r.notification_time, r.received_at) < ? " +
-                    "AND $effCatSql IN ($placeholders)",
-                arrayOf<Any>(todayStartIso, todayEndIso, *aliasArgs)
-            )
-        )
-        val pnlInr = core.queryDouble(
-            SimpleSQLiteQuery(
-                "SELECT ROUND(COALESCE(SUM(tr.pnl_amount), 0), 2) FROM trade_results tr " +
-                    "JOIN signals s ON s.id = tr.signal_id JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND tr.pnl_currency = 'INR' AND $effCatSql IN ($placeholders)",
-                aliasArgs
-            )
-        )
-        val pnlUsd = core.queryDouble(
-            SimpleSQLiteQuery(
-                "SELECT ROUND(COALESCE(SUM(tr.pnl_amount), 0), 2) FROM trade_results tr " +
-                    "JOIN signals s ON s.id = tr.signal_id JOIN raw_notifications r ON r.id = s.raw_notification_id " +
-                    "WHERE r.is_duplicate = 0 AND $notTeaserRef AND s.parsing_status <> 'teaser_linked' AND tr.pnl_currency = 'USD' AND $effCatSql IN ($placeholders)",
-                aliasArgs
-            )
-        )
-        val channels = core.queryNamedCounts(
-            SimpleSQLiteQuery(
-                "SELECT COALESCE(NULLIF(TRIM(r.channel),''), 'Unknown') AS name, COUNT(*) AS value " +
-                    "FROM raw_notifications r WHERE r.is_duplicate = 0 AND $notTeaserRef AND LOWER(COALESCE(r.category,'')) IN ($placeholders) " +
-                    "GROUP BY COALESCE(NULLIF(TRIM(r.channel),''), 'Unknown') ORDER BY value DESC LIMIT 12",
-                aliasArgs
-            )
-        ).map { (it.name ?: "Unknown") to it.value }
+        val rawCatWhere = if (placeholders != null) " AND LOWER(COALESCE(r.category,'')) IN ($placeholders)" else ""
+        val sigCatWhere = if (placeholders != null) " AND $effCatSql IN ($placeholders)" else ""
 
-        val recentRaw = core.queryRawNotifications(
+        val rawCounts = core.queryOverviewRawCounts(
             SimpleSQLiteQuery(
-                "SELECT * FROM raw_notifications r WHERE LOWER(COALESCE(r.category,'')) IN ($placeholders) ORDER BY r.id DESC LIMIT 8",
-                aliasArgs
+                "SELECT COUNT(*) AS total_notifications, " +
+                    "COALESCE(SUM(CASE WHEN COALESCE(r.notification_time, r.received_at) >= ? " +
+                    "AND COALESCE(r.notification_time, r.received_at) < ? THEN 1 ELSE 0 END), 0) AS today_notifications " +
+                    "FROM raw_notifications r WHERE r.is_duplicate = 0 AND $notTeaserRef$rawCatWhere",
+                arrayOf<Any>(todayStartIso, todayEndIso, *aliasArgs)
             )
         )
-        val recentSignals = loadTodayRecentSignals(aliases)
+        val total = rawCounts?.totalNotifications ?: 0
+        val today = rawCounts?.todayNotifications ?: 0
+
+        val sigStats = core.queryOverviewSignalStats(
+            SimpleSQLiteQuery(
+                "SELECT " +
+                    "COALESCE(SUM(CASE WHEN s.parsing_status = 'parsed' THEN 1 ELSE 0 END), 0) AS parsed, " +
+                    "COALESCE(SUM(CASE WHEN s.parsing_status <> 'teaser_linked' AND s.verification_status IN ('target_hit','stop_loss_hit') THEN 1 ELSE 0 END), 0) AS verified, " +
+                    "COALESCE(SUM(CASE WHEN s.parsing_status <> 'teaser_linked' AND s.verification_status = 'target_hit' THEN 1 ELSE 0 END), 0) AS targets, " +
+                    "COALESCE(SUM(CASE WHEN s.parsing_status <> 'teaser_linked' AND s.verification_status = 'stop_loss_hit' THEN 1 ELSE 0 END), 0) AS stops, " +
+                    "COALESCE(SUM(CASE WHEN s.parsing_status NOT IN ('waiting_setup','teaser_linked') AND s.verification_status = 'pending' THEN 1 ELSE 0 END), 0) AS pending, " +
+                    "COALESCE(SUM(CASE WHEN s.parsing_status <> 'teaser_linked' AND s.verification_status IN ('entry_hit','target_hit','stop_loss_hit','ambiguous') THEN 1 ELSE 0 END), 0) AS entered, " +
+                    "COALESCE(SUM(CASE WHEN s.parsing_status = 'parsed' AND COALESCE(r.notification_time, r.received_at) >= ? AND COALESCE(r.notification_time, r.received_at) < ? THEN 1 ELSE 0 END), 0) AS today_parsed, " +
+                    "ROUND(COALESCE(SUM(CASE WHEN tr.signal_id IS NOT NULL AND s.parsing_status <> 'teaser_linked' AND s.verification_status <> 'manual_review' AND tr.pnl_currency = 'INR' THEN tr.pnl_amount ELSE 0.0 END), 0.0), 2) AS pnl_inr, " +
+                    "ROUND(COALESCE(SUM(CASE WHEN tr.signal_id IS NOT NULL AND s.parsing_status <> 'teaser_linked' AND s.verification_status <> 'manual_review' AND tr.pnl_currency = 'USD' THEN tr.pnl_amount ELSE 0.0 END), 0.0), 2) AS pnl_usd " +
+                    "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
+                    "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
+                    "WHERE r.is_duplicate = 0 AND $notTeaserRef$sigCatWhere",
+                arrayOf<Any>(todayStartIso, todayEndIso, *aliasArgs)
+            )
+        )
+        val parsed = sigStats?.parsed ?: 0
+        val verified = sigStats?.verified ?: 0
+        val targets = sigStats?.targets ?: 0
+        val stops = sigStats?.stops ?: 0
+        val pending = sigStats?.pending ?: 0
+        val entered = sigStats?.entered ?: 0
+        val todayParsed = sigStats?.todayParsed ?: 0
+        val pnlInr = sigStats?.pnlInr ?: 0.0
+        val pnlUsd = sigStats?.pnlUsd ?: 0.0
+
+        val recentWhere = buildList {
+            add("r.is_duplicate = 0")
+            add(notTeaserRef)
+            add("s.parsing_status <> 'teaser_linked'")
+            add("(r.notification_time >= ? OR ((r.notification_time IS NULL OR r.notification_time = '') AND r.received_at >= ?))")
+            if (placeholders != null) add("$effCatSql IN ($placeholders)")
+        }
+        val recentArgs = mutableListOf<Any>(wideStartIso, wideStartIso)
+        recentArgs.addAll(aliasArgs)
+        val recentSql =
+            "SELECT s.*, r.received_at, r.notification_time, r.source_app, r.channel, " +
+                "COALESCE(NULLIF(TRIM(s.signal_category),''), r.category) AS category, r.title, r.message, " +
+                "r.notification_id, r.is_duplicate, r.duplicate_of, r.duplicate_reason, r.duplicate_group_id, " +
+                "vs.first_scheduled_at, vs.next_scheduled_at, vs.last_verified_at, vs.last_result, " +
+                "vs.status AS scheduler_status, vs.timeframe AS verification_timeframe, " +
+                "tr.entry_hit_at, tr.target_hit_at, tr.stop_loss_hit_at, tr.events_json, tr.detail AS trade_detail, " +
+                "tr.pnl_amount, tr.pnl_currency, tr.trades_count, tr.legs_json, " +
+                "tr.max_tp_hit, tr.all_targets_hit, tr.closed_by_sl_after_tp, " +
+                "tr.tp1_pnl_amount, tr.tp2_pnl_amount, tr.tp3_pnl_amount, tr.highest_tp_pnl_amount, tr.sl_pnl_amount, tr.tp_levels_json " +
+                "FROM signals s JOIN raw_notifications r ON r.id = s.raw_notification_id " +
+                "LEFT JOIN verification_schedules vs ON vs.signal_id = s.id " +
+                "LEFT JOIN trade_results tr ON tr.signal_id = s.id " +
+                "WHERE ${recentWhere.joinToString(" AND ")} " +
+                "ORDER BY COALESCE(r.notification_time, r.received_at) DESC, s.id DESC LIMIT 250"
+        val recentSignals = core.querySignalsJoined(SimpleSQLiteQuery(recentSql, recentArgs.toTypedArray()))
+            .map { it to TimeUtils.notificationInstant(it.notificationTime, it.receivedAt) }
+            .filter { (_, sentAt) -> SignalLifecyclePolicy.isOnIstDate(sentAt, todayIst) }
+            .sortedWith(
+                compareByDescending<Pair<SignalJoinedRow, Instant>> { it.second }
+                    .thenByDescending { it.first.id }
+            )
+            .take(30)
+            .map { (row, sentAt) ->
+                enrichSignal(
+                    row = row,
+                    initialWait = initWait,
+                    repeatMins = repeatMins,
+                    fastPhaseMins = fastPhaseMins,
+                    extendedIntervalMins = extendedIntervalMins,
+                    rules = rules,
+                    entryExpiryHours = entryExpiryHours,
+                    monitorDays = monitorDays,
+                    teaserWindowMins = teaserWindowMins,
+                    leanListMode = true,
+                    nowUtc = now,
+                    precomputedSentAt = sentAt
+                )
+            }
+
+        val channels = if (placeholders == null) {
+            core.getChannelDistribution().map { (it.name ?: "Unknown") to it.value }
+        } else {
+            core.queryNamedCounts(
+                SimpleSQLiteQuery(
+                    "SELECT COALESCE(NULLIF(TRIM(r.channel),''), 'Unknown') AS name, COUNT(*) AS value " +
+                        "FROM raw_notifications r WHERE r.is_duplicate = 0 AND $notTeaserRef$rawCatWhere " +
+                        "GROUP BY COALESCE(NULLIF(TRIM(r.channel),''), 'Unknown') ORDER BY value DESC LIMIT 12",
+                    aliasArgs
+                )
+            ).map { (it.name ?: "Unknown") to it.value }
+        }
+
+        val recentRaw = if (!includeExtras) {
+            emptyList()
+        } else if (placeholders == null) {
+            core.getRecentRawNotifications()
+        } else {
+            core.queryRawNotifications(
+                SimpleSQLiteQuery(
+                    "SELECT * FROM raw_notifications r WHERE LOWER(COALESCE(r.category,'')) IN ($placeholders) ORDER BY r.id DESC LIMIT 8",
+                    aliasArgs
+                )
+            )
+        }
 
         val result = OverviewData(
             notifications = total,
@@ -1235,7 +1150,7 @@ class SignalRepository(
             recentNotifications = recentRaw,
             recentSignals = recentSignals,
             latestSync = core.getLatestSyncLog(),
-            integrations = core.getAllIntegrations(),
+            integrations = if (includeExtras) core.getAllIntegrations() else emptyList(),
             todayIstLabel = todayIstLabel
         )
         if (overviewCache.size > 12) overviewCache.clear()
@@ -2483,12 +2398,20 @@ class SignalRepository(
     }
 
     suspend fun getApiHealthSummary(): ApiHealthSummary {
+        val healthVer = eventBus.apiHealthVersion
+        val nowWallMs = System.currentTimeMillis()
+        apiHealthCache?.let { cached ->
+            if (cached.version == healthVer && (nowWallMs - cached.savedAtMs) < 5_000L) {
+                return cached.value
+            }
+        }
         val now = Instant.now()
         val since24h = now.minus(Duration.ofHours(24)).toString()
         val alertCutoff = now.minus(Duration.ofMinutes(30))
         val logs24h = db.marketDao().getApiLogsSince(since24h, 500)
         val twelveUsage = getTwelveDataUsage()
         val fyersUsage = getFyersUsage()
+        val angelOneUsage = getAngelOneUsage()
         val integrations = db.coreDao().getAllIntegrations().associateBy { it.provider }
 
         val providersOrder = listOf(
@@ -2530,6 +2453,28 @@ class SignalRepository(
                 latestIsRecentError -> "degraded"
                 calls24h == 0 && id != "binance" && integrations[id] == null -> "unconfigured"
                 else -> "healthy"
+            }
+
+            if (id == "angel_one") {
+                val dailyRem = angelOneUsage["daily_remaining"] ?: 5_000.0
+                val dailyAllow = angelOneUsage["daily_allowance"] ?: 5_000.0
+                val minRem = angelOneUsage["minute_remaining"] ?: 120.0
+                val minAllow = angelOneUsage["minute_allowance"] ?: 120.0
+                if (dailyRem <= 0.0 || minRem <= 0.0) {
+                    status = "rate_limited"
+                    alerts += ApiHealthAlert(
+                        provider = id,
+                        severity = "error",
+                        category = if (dailyRem <= 0.0) "quota_exceeded" else "rate_limited",
+                        httpCode = lastError?.httpCode ?: 403,
+                        message = if (dailyRem <= 0.0) {
+                            "Angel One daily request guard reached (${angelOneUsage["daily_used"]?.toInt() ?: 0}/${dailyAllow.toInt()}). Paused until IST midnight."
+                        } else {
+                            "Angel One per-minute request guard reached (${angelOneUsage["minute_used"]?.toInt() ?: 0}/${minAllow.toInt()}). Cooldown active to prevent HTTP 403 block."
+                        },
+                        occurredAt = lastError?.requestedAt ?: now.toString()
+                    )
+                }
             }
 
             if (id == "fyers") {
@@ -2632,8 +2577,11 @@ class SignalRepository(
             providers = providerCards,
             twelveDataUsage = twelveUsage,
             fyersUsage = fyersUsage,
+            angelOneUsage = angelOneUsage,
             recentIncidents = recentIncidents
-        )
+        ).also { summary ->
+            apiHealthCache = CachedEntry(healthVer, System.currentTimeMillis(), summary)
+        }
     }
 
     suspend fun getSignalEnriched(signalId: Long, leanListMode: Boolean = false): EnrichedSignal? {
@@ -3455,12 +3403,16 @@ class SignalRepository(
             record.resolvedExpiryDate?.takeIf { it.isNotBlank() } ?: record.expiryDate,
             refDate = sigDateIst
         )
+        var activeProvider = provider
+        var activeResolvedSym = resolvedSym
+        var activeCacheSym = cacheSym
+        var activeInstRow = instRow
         var expiredNotice: String? = null
         if (refresh) {
             try {
                 verificationService.fetchCandlesForResolvedContract(
-                    provider = provider,
-                    resolvedSym = resolvedSym,
+                    provider = activeProvider,
+                    resolvedSym = activeResolvedSym,
                     start = earliestChartDt,
                     end = Instant.now(),
                     sampleItem = record,
@@ -3469,24 +3421,49 @@ class SignalRepository(
             } catch (e: ProviderError) {
                 if (e.category == "expired_contract" || dte.isExpired) {
                     expiredNotice = e.message
+                } else {
+                    val fallback = verificationService.attemptCrossProviderFallback(
+                        failedProvider = activeProvider,
+                        error = e,
+                        record = record,
+                        start = earliestChartDt,
+                        end = Instant.now(),
+                        bypassEmptyCooldown = true,
+                        failedResolvedSym = activeResolvedSym
+                    )
+                    if (fallback != null) {
+                        activeProvider = fallback.first
+                        activeResolvedSym = fallback.second
+                        val rawFallbackSym = if (":" in activeResolvedSym) activeResolvedSym.substringAfter(":") else activeResolvedSym
+                        activeCacheSym = VerificationService.normalizeCacheSymbol(activeProvider, rawFallbackSym)
+                        activeInstRow = if (activeProvider == "angel_one") {
+                            if (":" in activeResolvedSym) {
+                                val exch = activeResolvedSym.substringBefore(":")
+                                db.marketDao().getInstrumentByTokenAndExchange(activeCacheSym, exch)
+                                    ?: db.marketDao().getInstrumentByToken(activeCacheSym)
+                            } else {
+                                db.marketDao().getInstrumentByToken(activeCacheSym)
+                            }
+                        } else null
+                    }
                 }
             } catch (_: Exception) {
             }
         }
 
-        val candles = db.marketDao().getCandlesSince(
-            provider = provider,
-            symbol = cacheSym,
+        val candles = verificationService.loadSignalCandlesWithSiblingCache(
+            record = record,
+            provider = activeProvider,
+            resolvedSym = activeResolvedSym,
+            cacheSym = activeCacheSym,
             startIso = chartStart,
             limit = VerificationService.CHART_CANDLE_LIMIT,
-            intervals = MarketDao.ONE_MINUTE_INTERVALS
-        ).map {
-            Candle(it.provider, it.symbol, it.exchange, it.interval, it.candleTimestamp, it.open, it.high, it.low, it.close, it.volume ?: 0.0)
-        }
+            fallbackPersistedPair = provider to cacheSym
+        )
         if (dte.isExpired && expiredNotice == null) {
             expiredNotice = OptionsContractHelper.buildExpiredContractMessage(
                 underlying = record.symbol,
-                contractSymbol = record.resolvedContractSymbol ?: resolvedSym.takeIf { !it.startsWith(VerificationService.FYERS_UNRESOLVED_PREFIX) },
+                contractSymbol = record.resolvedContractSymbol ?: activeResolvedSym.takeIf { !it.startsWith(VerificationService.FYERS_UNRESOLVED_PREFIX) },
                 expiryIso = dte.expiryIso,
                 signalDateIso = sigDateIst.toString(),
                 hasPreservedCache = candles.isNotEmpty()
@@ -3498,14 +3475,14 @@ class SignalRepository(
         }
         val avgEntryChart = allEntriesChart.takeIf { it.isNotEmpty() }?.average()?.let { DefaultRulesEngine.roundValue(it, 6) }
         val rules = getDefaultSlRules()
-        val (lotSize, lotSource) = verificationService.resolveDynamicLotSize(record, provider, resolvedSym, rules)
-        val oilFeedLabel = VerificationService.oilFeedDisplayLabel(cacheSym)
+        val (lotSize, lotSource) = verificationService.resolveDynamicLotSize(record, activeProvider, activeResolvedSym, rules)
+        val oilFeedLabel = VerificationService.oilFeedDisplayLabel(activeCacheSym)
         return SignalChartData(
             signalId = signalId,
             symbol = record.symbol,
-            resolvedSymbol = cacheSym,
-            tradingSymbol = instRow?.tradingSymbol ?: oilFeedLabel,
-            provider = provider,
+            resolvedSymbol = activeCacheSym,
+            tradingSymbol = activeInstRow?.tradingSymbol ?: oilFeedLabel,
+            provider = activeProvider,
             direction = record.direction,
             notificationTime = sigDt.toString(),
             entryPrice = record.entryPrice,
@@ -4437,6 +4414,8 @@ class SignalRepository(
         verificationService.failover.resetProvider(provider)
         db.coreDao().upsertIntegration(provider, configJson, "configured", now)
         db.coreDao().insertSystemLog(SystemLogEntity(createdAt = now, severity = "INFO", source = "integrations", message = "Updated $provider configuration"))
+        apiHealthCache = null
+        eventBus.bumpApiHealthVersion()
         eventBus.emit(AppEvent("server.status", null, "integration_updated", provider, now))
     }
 
@@ -4451,6 +4430,8 @@ class SignalRepository(
         secretStore.removeProviderSecretKeys(provider, keysToRemove)
         verificationService.failover.resetProvider(provider)
         db.coreDao().insertSystemLog(SystemLogEntity(createdAt = now, severity = "INFO", source = "integrations", message = "Cleared $provider backup API credentials"))
+        apiHealthCache = null
+        eventBus.bumpApiHealthVersion()
         eventBus.emit(AppEvent("server.status", null, "integration_updated", provider, now))
     }
 
@@ -4460,6 +4441,8 @@ class SignalRepository(
         verificationService.failover.resetProvider(provider)
         db.coreDao().deleteIntegration(provider)
         db.coreDao().insertSystemLog(SystemLogEntity(createdAt = now, severity = "INFO", source = "integrations", message = "Deleted $provider credentials"))
+        apiHealthCache = null
+        eventBus.bumpApiHealthVersion()
         eventBus.emit(AppEvent("server.status", null, "integration_deleted", provider, now))
     }
 
@@ -4548,12 +4531,13 @@ class SignalRepository(
                 ProviderRateLimiter.angelSlotBucket(normSlot),
                 ProviderRateLimiter.ANGEL_HISTORICAL_SPACING_MS
             )
+            verificationService.failover.recordAngelRequest(normSlot)
             val (_, authAt) = providers.authenticateAngelOne(accountSecrets, forceRefresh = true)
             verificationService.failover.recordSlotSuccess("angel_one", normSlot)
             val now = TimeUtils.utcNowIso()
             db.coreDao().updateIntegrationStatus("angel_one", "connected", now)
             db.coreDao().insertSystemLog(SystemLogEntity(createdAt = now, severity = "INFO", source = "angel_one", message = "Authentication succeeded ($normSlot account)."))
-            verificationService.recordApiCall("angel_one", "/loginByPassword", "success", 200, "ok", 0.0, 0, null, "auth [$normSlot]")
+            verificationService.recordApiCall("angel_one", "/loginByPassword", "success", 200, "ok", 1.0, 0, null, "auth [$normSlot]")
             authAt
         } catch (e: ProviderError) {
             verificationService.failover.recordSlotFailure("angel_one", normSlot, e.category, e.httpCode, e.message)
@@ -4956,6 +4940,28 @@ class SignalRepository(
     fun getFyersUsage(): Map<String, Double> {
         val secrets = secretStore.getProviderSecrets("fyers")
         return verificationService.failover.getFyersUsage(secrets)
+    }
+
+    suspend fun getAngelOneUsage(): Map<String, Double> {
+        val secrets = secretStore.getProviderSecrets("angel_one")
+        val memUsage = verificationService.failover.getAngelOneUsage(secrets)
+        val todayIstStart = SignalLifecyclePolicy.istDayBoundsUtc(SignalLifecyclePolicy.todayIst()).first.toString()
+        val minuteAgoIso = Instant.now().minusSeconds(60).toString()
+        val dbDayUsed = db.marketDao().countProviderCallsSince("angel_one", todayIstStart).toDouble()
+        val dbMinUsed = db.marketDao().countProviderCallsSince("angel_one", minuteAgoIso).toDouble()
+        val dailyAllow = memUsage["daily_allowance"] ?: 5_000.0
+        val minuteAllow = memUsage["minute_allowance"] ?: 120.0
+        val effDayUsed = minOf(dailyAllow, maxOf(memUsage["daily_used"] ?: 0.0, dbDayUsed))
+        val effMinUsed = minOf(minuteAllow, maxOf(memUsage["minute_used"] ?: 0.0, dbMinUsed))
+        return mapOf(
+            "daily_allowance" to dailyAllow,
+            "daily_used" to effDayUsed,
+            "daily_remaining" to maxOf(0.0, dailyAllow - effDayUsed),
+            "minute_allowance" to minuteAllow,
+            "minute_used" to effMinUsed,
+            "minute_remaining" to maxOf(0.0, minuteAllow - effMinUsed),
+            "configured_keys" to (memUsage["configured_keys"] ?: 0.0)
+        )
     }
 
     suspend fun getTwelveDataUsage(): Map<String, Double> {

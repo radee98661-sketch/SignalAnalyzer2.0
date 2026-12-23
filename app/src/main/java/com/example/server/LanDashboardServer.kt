@@ -327,7 +327,8 @@ class LanDashboardServer(
         get("/overview") {
             if (!call.requireAuth()) return@get
             val categoryParam = call.request.queryParameters["category"].orEmpty()
-            val ov = repository.getOverview(category = categoryParam)
+            val lean = call.request.queryParameters["lean"] == "1"
+            val ov = repository.getOverview(category = categoryParam, includeExtras = !lean)
             val metricsObj = JSONObject().apply {
                 put("notifications", ov.notifications)
                 put("parsed", ov.parsed)
@@ -2070,6 +2071,14 @@ class LanDashboardServer(
             call.respondJson(obj)
         }
 
+        get("/angel-one/usage") {
+            if (!call.requireAuth()) return@get
+            val usage = repository.getAngelOneUsage()
+            val obj = JSONObject()
+            for ((k, v) in usage) obj.put(k, v)
+            call.respondJson(obj)
+        }
+
         get("/market/coverage") {
             if (!call.requireAuth()) return@get
             val rows = repository.db.marketDao().getMarketCoverage()
@@ -2324,6 +2333,8 @@ class LanDashboardServer(
             for ((k, v) in health.twelveDataUsage) usageObj.put(k, v)
             val fyersUsageObj = JSONObject()
             for ((k, v) in health.fyersUsage) fyersUsageObj.put(k, v)
+            val angelUsageObj = JSONObject()
+            for ((k, v) in health.angelOneUsage) angelUsageObj.put(k, v)
             call.respondJson(
                 JSONObject().apply {
                     put("overall_status", health.overallStatus)
@@ -2357,6 +2368,7 @@ class LanDashboardServer(
                     }))
                     put("twelve_data_usage", usageObj)
                     put("fyers_usage", fyersUsageObj)
+                    put("angel_one_usage", angelUsageObj)
                     put("recent_incidents", JSONArray(health.recentIncidents.map { inc ->
                         JSONObject().apply {
                             put("id", inc.id)

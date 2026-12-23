@@ -56,7 +56,8 @@ fun OverviewScreen(
     viewModel: MainViewModel,
     onNavigateToServer: () -> Unit,
     onNavigateToSignals: () -> Unit,
-    onNavigateToMarkets: () -> Unit = {}
+    onNavigateToMarkets: () -> Unit = {},
+    onNavigateToInbox: () -> Unit = {}
 ) {
     val overview by viewModel.overview.collectAsStateWithLifecycle()
     val serviceStatus by viewModel.serviceStatus.collectAsStateWithLifecycle()
@@ -179,7 +180,17 @@ fun OverviewScreen(
         item {
             val chans = overview?.channels.orEmpty()
             val maxChan = chans.maxOfOrNull { it.second } ?: 1
-            SectionCard(title = "Top Channels") {
+            SectionCard(
+                title = "Top Channels",
+                action = {
+                    FilledTonalButton(
+                        onClick = onNavigateToInbox,
+                        modifier = Modifier.testTag("overview_open_inbox")
+                    ) {
+                        Text("Channel Inbox")
+                    }
+                }
+            ) {
                 if (chans.isEmpty()) {
                     Text("No channels recorded yet.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                 } else {

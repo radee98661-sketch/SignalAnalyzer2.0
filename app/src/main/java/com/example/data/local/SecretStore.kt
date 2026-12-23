@@ -8,6 +8,7 @@ import android.util.Base64
 import org.json.JSONObject
 import java.security.KeyStore
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -34,6 +35,11 @@ class AndroidKeystoreSecretStore(context: Context) : SecretStore {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val secureRandom = SecureRandom()
+    private val providerSecretsCache = ConcurrentHashMap<String, Map<String, String>>()
+    @Volatile
+    private var cachedLanToken: String? = null
+    @Volatile
+    private var cachedSigningKey: ByteArray? = null
 
     private fun getOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -81,7 +87,11 @@ class AndroidKeystoreSecretStore(context: Context) : SecretStore {
 
     @Synchronized
     override fun getProviderSecrets(provider: String): Map<String, String> {
-        val enc = prefs.getString("provider_$provider", null) ?: return emptyMap()
+        providerSecretsCache[provider]?.let { return it }
+        val enc = prefs.getString("provider_$provider", null) ?: run {
+            providerSecretsCache[provider] = emptyMap()
+            return emptyMap()
+        }
         val raw = decrypt(enc) ?: return emptyMap()
         return try {
             val obj = JSONObject(raw)
@@ -92,7 +102,9 @@ class AndroidKeystoreSecretStore(context: Context) : SecretStore {
                 val v = obj.optString(k, "")
                 if (v.isNotEmpty()) out[k] = v
             }
-            out
+            val snapshot = out.toMap()
+            providerSecretsCache[provider] = snapshot
+            snapshot
         } catch (_: Exception) {
             emptyMap()
         }
@@ -110,6 +122,7 @@ class AndroidKeystoreSecretStore(context: Context) : SecretStore {
         val obj = JSONObject()
         for ((k, v) in merged) obj.put(k, v)
         prefs.edit().putString("provider_$provider", encrypt(obj.toString())).apply()
+        providerSecretsCache[provider] = merged.toMap()
     }
 
     @Synchronized
@@ -123,24 +136,31 @@ class AndroidKeystoreSecretStore(context: Context) : SecretStore {
         if (!changed) return
         if (merged.isEmpty()) {
             prefs.edit().remove("provider_$provider").apply()
+            providerSecretsCache[provider] = emptyMap()
         } else {
             val obj = JSONObject()
             for ((k, v) in merged) obj.put(k, v)
             prefs.edit().putString("provider_$provider", encrypt(obj.toString())).apply()
+            providerSecretsCache[provider] = merged.toMap()
         }
     }
 
     @Synchronized
     override fun deleteProviderSecrets(provider: String) {
         prefs.edit().remove("provider_$provider").apply()
+        providerSecretsCache[provider] = emptyMap()
     }
 
     @Synchronized
     override fun getOrCreateLanBearerToken(): String {
+        cachedLanToken?.let { return it }
         val enc = prefs.getString(KEY_LAN_TOKEN, null)
         if (enc != null) {
             val dec = decrypt(enc)
-            if (!dec.isNullOrBlank()) return dec
+            if (!dec.isNullOrBlank()) {
+                cachedLanToken = dec
+                return dec
+            }
         }
         return rotateLanBearerToken()
     }
@@ -151,19 +171,24 @@ class AndroidKeystoreSecretStore(context: Context) : SecretStore {
         secureRandom.nextBytes(bytes)
         val token = Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
         prefs.edit().putString(KEY_LAN_TOKEN, encrypt(token)).apply()
+        cachedLanToken = token
         return token
     }
 
     @Synchronized
     override fun getOrCreateSessionSigningKey(): ByteArray {
+        cachedSigningKey?.let { return it }
         val enc = prefs.getString(KEY_SESSION_SIGNING, null)
         if (enc != null) {
             val dec = decrypt(enc)
-            if (!dec.isNullOrBlank()) return Base64.decode(dec, Base64.NO_WRAP)
+            if (!dec.isNullOrBlank()) {
+                return Base64.decode(dec, Base64.NO_WRAP).also { cachedSigningKey = it }
+            }
         }
         val keyBytes = ByteArray(32)
         secureRandom.nextBytes(keyBytes)
         prefs.edit().putString(KEY_SESSION_SIGNING, encrypt(Base64.encodeToString(keyBytes, Base64.NO_WRAP))).apply()
+        cachedSigningKey = keyBytes
         return keyBytes
     }
 

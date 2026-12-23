@@ -150,6 +150,7 @@ class VerificationService(
                 ProviderRateLimiter.angelSlotBucket(acc.slot),
                 ProviderRateLimiter.ANGEL_HISTORICAL_SPACING_MS
             )
+            failover.recordAngelRequest(acc.slot)
         }
         return providers.authenticateAngelOne(accSecrets, forceRefresh).first
     }
@@ -669,6 +670,7 @@ class VerificationService(
                         val hits = try {
                             executeWithRateLimitRetry {
                                 rateLimiter.acquire(slotBucket, ProviderRateLimiter.ANGEL_SEARCH_SPACING_MS)
+                                failover.checkAndRecordAngelRequest(acc.slot)?.let { throw it }
                                 try {
                                     providers.searchAngelScrip(jwt, acc.apiKey, exch, q)
                                 } catch (e: ProviderError) {
@@ -676,20 +678,21 @@ class VerificationService(
                                     if ("Invalid Token" in msg || "401" in msg || "AG8001" in msg) {
                                         jwt = authenticateAngelSlot(acc, forceRefresh = true)
                                         rateLimiter.acquire(slotBucket, ProviderRateLimiter.ANGEL_SEARCH_SPACING_MS)
+                                        failover.checkAndRecordAngelRequest(acc.slot)?.let { throw it }
                                         providers.searchAngelScrip(jwt, acc.apiKey, exch, q)
                                     } else {
                                         throw e
                                     }
                                 }
                             }.also { found ->
-                                recordApiCall("angel_one", "/order/v1/searchScrip", "success", 200, "ok", 0.0, found.size, null, reqTag)
+                                recordApiCall("angel_one", "/order/v1/searchScrip", "success", 200, "ok", 1.0, found.size, null, reqTag)
                             }
                         } catch (e: ProviderError) {
                             if (failover.shouldFailover(e.category, e.httpCode)) {
-                                recordApiCall("angel_one", "/order/v1/searchScrip", "error", e.httpCode, e.category, 0.0, 0, "[${acc.slot}] ${e.message}", reqTag)
+                                recordApiCall("angel_one", "/order/v1/searchScrip", "error", e.httpCode, e.category, 1.0, 0, "[${acc.slot}] ${e.message}", reqTag)
                                 throw e
                             } else {
-                                recordApiCall("angel_one", "/order/v1/searchScrip", "error", e.httpCode, e.category, 0.0, 0, "[${acc.slot}] ${e.message}", reqTag)
+                                recordApiCall("angel_one", "/order/v1/searchScrip", "error", e.httpCode, e.category, 1.0, 0, "[${acc.slot}] ${e.message}", reqTag)
                                 emptyList()
                             }
                         }
@@ -1155,6 +1158,7 @@ class VerificationService(
                 val fetched = executeWithRateLimitRetry {
                     var jwt = authenticateAngelSlot(acc)
                     rateLimiter.acquire(slotBucket, ProviderRateLimiter.ANGEL_HISTORICAL_SPACING_MS)
+                    failover.checkAndRecordAngelRequest(acc.slot)?.let { throw it }
                     try {
                         providers.fetchAngelCandles(jwt, acc.apiKey, exchange, token, interval, fromStr, toStr)
                     } catch (e: ProviderError) {
@@ -1162,6 +1166,7 @@ class VerificationService(
                         if ("Invalid Token" in msg || "401" in msg || "AG8001" in msg) {
                             jwt = authenticateAngelSlot(acc, forceRefresh = true)
                             rateLimiter.acquire(slotBucket, ProviderRateLimiter.ANGEL_HISTORICAL_SPACING_MS)
+                            failover.checkAndRecordAngelRequest(acc.slot)?.let { throw it }
                             providers.fetchAngelCandles(jwt, acc.apiKey, exchange, token, interval, fromStr, toStr)
                         } else {
                             throw e
@@ -1169,10 +1174,10 @@ class VerificationService(
                     }
                 }
                 failover.recordSlotSuccess("angel_one", acc.slot)
-                recordApiCall("angel_one", "/historical/getCandleData", "success", 200, "ok", 0.0, fetched.size, null, reqTag)
+                recordApiCall("angel_one", "/historical/getCandleData", "success", 200, "ok", 1.0, fetched.size, null, reqTag)
                 return fetched to acc.slot
             } catch (e: ProviderError) {
-                recordApiCall("angel_one", "/historical/getCandleData", "error", e.httpCode, e.category, 0.0, 0, "[${acc.slot}] ${e.message}", reqTag)
+                recordApiCall("angel_one", "/historical/getCandleData", "error", e.httpCode, e.category, 1.0, 0, "[${acc.slot}] ${e.message}", reqTag)
                 failover.recordSlotFailure("angel_one", acc.slot, e.category, e.httpCode, e.message)
                 lastErr = e
                 if (i + 1 < candidates.size && failover.shouldFailover(e.category, e.httpCode)) {
@@ -2443,6 +2448,149 @@ class VerificationService(
         }
     }
 
+    /**
+     * Resolves the equivalent local Room cache key `(provider, cacheSym)` on the sibling
+     * Indian broker (`angel_one` <-> `fyers`) using zero network calls so pre-cached
+     * historical candles remain visible across cross-provider failovers.
+     */
+    internal suspend fun resolveSiblingCacheTarget(
+        item: SignalJoinedRow,
+        primaryProvider: String,
+        primaryResolvedSym: String
+    ): Pair<String, String>? {
+        if (primaryProvider !in setOf("angel_one", "fyers")) return null
+        val market = db.marketDao()
+        val sigDate = TimeUtils.notificationInstant(item.notificationTime, item.receivedAt)
+            .atOffset(istZone).toLocalDate()
+        var expIso = OptionsContractHelper.formatIsoDate(effectiveLockedExpiry(item))
+        if (expIso == null && ":" in primaryResolvedSym) {
+            val lookupRow = if (primaryProvider == "angel_one") {
+                val (ex, tok) = primaryResolvedSym.split(":", limit = 2)
+                market.getInstrumentByTokenAndExchange(tok, ex) ?: market.getInstrumentByToken(tok)
+            } else {
+                market.getInstrumentByToken(primaryResolvedSym)
+            }
+            expIso = lookupRow?.expiry?.let {
+                OptionsContractHelper.formatIsoDate(
+                    parseMasterExpiry(it) ?: OptionsContractHelper.parseExpiryLocalDate(it, sigDate)
+                )
+            }
+        }
+        if (expIso == null) {
+            expIso = OptionsContractHelper.formatIsoDate(
+                OptionsContractHelper.parseExpiryLocalDate(item.expiryDate, sigDate)
+            )
+        }
+        val lookupItem = item.copy(
+            resolvedContractSymbol = null,
+            resolvedProvider = null,
+            resolvedExpiryDate = expIso ?: item.resolvedExpiryDate
+        )
+        return when (primaryProvider) {
+            "fyers" -> {
+                val angelRes = autoResolveAngelInstrument(
+                    item = lookupItem,
+                    category = item.category.orEmpty(),
+                    symbol = item.symbol.orEmpty(),
+                    allowNetworkResolution = false
+                ) ?: return null
+                if (":" !in angelRes) return null
+                "angel_one" to normalizeCacheSymbol("angel_one", angelRes.substringAfter(":"))
+            }
+            "angel_one" -> {
+                val fyersRes = resolveFyersSymbolForSignal(lookupItem)
+                if (fyersRes !is FyersResolutionResult.Resolved) return null
+                val fSym = fyersRes.fyersSymbol
+                val raw = if (":" in fSym) fSym.substringAfter(":") else fSym
+                "fyers" to normalizeCacheSymbol("fyers", raw)
+            }
+            else -> null
+        }
+    }
+
+    /**
+     * Loads 1m candles from Room for [provider]/[cacheSym], merging in any preserved historical
+     * candles from an equivalent sibling broker cache (`angel_one` <-> `fyers`) so prior
+     * session history never disappears when broker failover occurs.
+     */
+    internal suspend fun loadSignalCandlesWithSiblingCache(
+        record: SignalJoinedRow,
+        provider: String,
+        resolvedSym: String,
+        cacheSym: String,
+        startIso: String,
+        limit: Int,
+        fallbackPersistedPair: Pair<String, String>? = null
+    ): List<Candle> {
+        val market = db.marketDao()
+        fun mapRows(rows: List<MarketCandleEntity>): List<Candle> = rows.map {
+            Candle(it.provider, it.symbol, it.exchange, it.interval, it.candleTimestamp, it.open, it.high, it.low, it.close, it.volume ?: 0.0)
+        }
+
+        val primaryCandles = mapRows(
+            market.getCandlesSince(
+                provider = provider,
+                symbol = cacheSym,
+                startIso = startIso,
+                limit = limit,
+                intervals = MarketDao.ONE_MINUTE_INTERVALS
+            )
+        )
+        if (provider !in setOf("angel_one", "fyers")) return primaryCandles
+
+        val siblingTargets = linkedSetOf<Pair<String, String>>()
+        resolveSiblingCacheTarget(record, provider, resolvedSym)?.let { target ->
+            if (target.first != provider || target.second != cacheSym) siblingTargets += target
+        }
+        if (fallbackPersistedPair != null &&
+            fallbackPersistedPair.first in setOf("angel_one", "fyers") &&
+            fallbackPersistedPair.second.isNotBlank() &&
+            !fallbackPersistedPair.second.startsWith(FYERS_UNRESOLVED_PREFIX) &&
+            (fallbackPersistedPair.first != provider || fallbackPersistedPair.second != cacheSym)
+        ) {
+            siblingTargets += fallbackPersistedPair
+        }
+        if (siblingTargets.isEmpty()) return primaryCandles
+
+        val siblingCandles = mutableListOf<Candle>()
+        for ((sibProv, sibSym) in siblingTargets) {
+            if (sibSym.isBlank()) continue
+            val rows = market.getCandlesSince(
+                provider = sibProv,
+                symbol = sibSym,
+                startIso = startIso,
+                limit = limit,
+                intervals = MarketDao.ONE_MINUTE_INTERVALS
+            )
+            if (rows.isNotEmpty()) {
+                siblingCandles += mapRows(rows)
+            }
+        }
+        if (siblingCandles.isEmpty()) return primaryCandles
+
+        // Put sibling candles first, then overwrite with primary provider candles on same-minute overlap.
+        val mergedByKey = linkedMapOf<String, Pair<Instant?, Candle>>()
+        fun insertAll(items: List<Candle>) {
+            for (c in items) {
+                val inst = TimeUtils.parseUtcInstant(c.candleTimestamp)
+                val key = inst?.toString() ?: c.candleTimestamp
+                mergedByKey[key] = inst to c
+            }
+        }
+        insertAll(siblingCandles)
+        insertAll(primaryCandles)
+
+        return mergedByKey.values
+            .sortedWith(
+                compareBy<Pair<Instant?, Candle>>(
+                    { it.first ?: Instant.EPOCH },
+                    { it.second.candleTimestamp }
+                )
+            )
+            .map { it.second }
+            .take(limit)
+    }
+
     internal suspend fun fetchCandlesForResolvedContract(
         provider: String,
         resolvedSym: String,
@@ -2747,6 +2895,7 @@ class VerificationService(
             fetchNow
         }
 
+        val initialCacheSym = cacheSym
         var fetchError: String? = preFetchError
         if (record.symbol.isNullOrBlank() && fetchError == null) {
             fetchError = "Missing symbol — edit or re-parse signal before fetching candles."
@@ -2770,7 +2919,8 @@ class VerificationService(
                     record = record,
                     start = candleStart,
                     end = boundedFetchEnd,
-                    bypassEmptyCooldown = runType.equals("manual", ignoreCase = true)
+                    bypassEmptyCooldown = runType.equals("manual", ignoreCase = true),
+                    failedResolvedSym = resolvedSym
                 )
                 if (crossFallback != null) {
                     provider = crossFallback.first
@@ -2790,15 +2940,15 @@ class VerificationService(
             }
         }
 
-        val candles = market.getCandlesSince(
+        val candles = loadSignalCandlesWithSiblingCache(
+            record = record,
             provider = provider,
-            symbol = cacheSym,
+            resolvedSym = resolvedSym,
+            cacheSym = cacheSym,
             startIso = candleStart.toString(),
             limit = VERIFICATION_CANDLE_LIMIT,
-            intervals = MarketDao.ONE_MINUTE_INTERVALS
-        ).map {
-            Candle(it.provider, it.symbol, it.exchange, it.interval, it.candleTimestamp, it.open, it.high, it.low, it.close, it.volume ?: 0.0)
-        }
+            fallbackPersistedPair = initialProvider to initialCacheSym
+        )
 
         val fullStartIso = fullSigStart.toString()
         val refStartIso = refSigStart?.toString()
@@ -3395,13 +3545,14 @@ class VerificationService(
         return expiry to reason
     }
 
-    private suspend fun attemptCrossProviderFallback(
+    internal suspend fun attemptCrossProviderFallback(
         failedProvider: String,
         error: ProviderError,
         record: SignalJoinedRow,
         start: Instant,
         end: Instant,
-        bypassEmptyCooldown: Boolean
+        bypassEmptyCooldown: Boolean,
+        failedResolvedSym: String = ""
     ): Pair<String, String>? {
         if (error.category == "expired_contract") return null
         if (!failover.shouldFailover(error.category, error.httpCode)) return null
@@ -3448,6 +3599,34 @@ class VerificationService(
                 sampleItem = record,
                 bypassEmptyCooldown = bypassEmptyCooldown
             )
+            val startIso = TimeUtils.truncateToMinute(start).toString()
+            val targetCacheSym = normalizeCacheSymbol(
+                targetProvider,
+                if (":" in targetSym) targetSym.substringAfter(":") else targetSym
+            )
+            val hasTargetCandles = targetCacheSym.isNotBlank() && db.marketDao().getCandlesSince(
+                provider = targetProvider,
+                symbol = targetCacheSym,
+                startIso = startIso,
+                limit = 1,
+                intervals = MarketDao.ONE_MINUTE_INTERVALS
+            ).isNotEmpty()
+            if (!hasTargetCandles) {
+                val failedCacheSym = if (failedResolvedSym.isNotBlank()) {
+                    normalizeCacheSymbol(
+                        failedProvider,
+                        if (":" in failedResolvedSym) failedResolvedSym.substringAfter(":") else failedResolvedSym
+                    )
+                } else ""
+                val hasFailedCache = failedCacheSym.isNotBlank() && db.marketDao().getCandlesSince(
+                    provider = failedProvider,
+                    symbol = failedCacheSym,
+                    startIso = startIso,
+                    limit = 1,
+                    intervals = MarketDao.ONE_MINUTE_INTERVALS
+                ).isNotEmpty()
+                if (hasFailedCache) return null
+            }
             logFailoverEvent(failedProvider, failedProvider, targetProvider, error.category, error.message)
             targetProvider to targetSym
         } catch (_: Exception) {
@@ -3497,7 +3676,8 @@ class VerificationService(
                                 record = sample.record,
                                 start = earliestStart,
                                 end = batchNow,
-                                bypassEmptyCooldown = bypassEmptyCooldown
+                                bypassEmptyCooldown = bypassEmptyCooldown,
+                                failedResolvedSym = sample.resolvedSym
                             )
                             if (fallback != null) {
                                 groupOverrides[groupKey] = fallback
@@ -3528,7 +3708,8 @@ class VerificationService(
                                 record = sample.record,
                                 start = earliestStart,
                                 end = batchNow,
-                                bypassEmptyCooldown = bypassEmptyCooldown
+                                bypassEmptyCooldown = bypassEmptyCooldown,
+                                failedResolvedSym = sample.resolvedSym
                             )
                             if (fallback != null) {
                                 groupOverrides[groupKey] = fallback
@@ -3951,15 +4132,14 @@ class VerificationService(
         val rawSym = if (":" in resolvedSym) resolvedSym.substringAfter(":") else resolvedSym
         val cacheSym = normalizeCacheSymbol(provider, rawSym)
         val candleStart = effectiveCandleStart(rec)
-        val cachedCandles = db.marketDao().getCandlesSince(
+        val cachedCandles = loadSignalCandlesWithSiblingCache(
+            record = rec,
             provider = provider,
-            symbol = cacheSym,
+            resolvedSym = resolvedSym,
+            cacheSym = cacheSym,
             startIso = candleStart.toString(),
-            limit = VERIFICATION_CANDLE_LIMIT,
-            intervals = MarketDao.ONE_MINUTE_INTERVALS
-        ).map {
-            Candle(it.provider, it.symbol, it.exchange, it.interval, it.candleTimestamp, it.open, it.high, it.low, it.close, it.volume ?: 0.0)
-        }
+            limit = VERIFICATION_CANDLE_LIMIT
+        )
         if (cachedCandles.isEmpty()) {
             return ReconcileNearOutcome("entry_not_hit", defaultCloseDetail, defaultEvents, null)
         }
@@ -4380,17 +4560,21 @@ class VerificationService(
 
             val expClose = OptionsContractHelper.expiryCloseInstant(expDate)
             val windowEnd = minOf(now, expClose)
-            val sessionOpen = todayIst.atTime(9, 15).atZone(istZone).toInstant()
+            val isMcx = DefaultRulesEngine.normalizeSlCategory(sig.category, sig.symbol, sig.optionType) == "MCX" ||
+                FyersSymbolMapper.normalizeUnderlying(underlying) in MCX_SYMBOLS
+            val sessionOpen = todayIst.atTime(if (isMcx) 9 else 9, if (isMcx) 0 else 15)
+                .atZone(istZone).toInstant()
 
             for (strike in targetStrikes) {
                 if (contractsFetched >= maxContractsPerCycle) break
+                val isAnchorStrike = abs(strike - anchorStrike) < 1e-6
                 val syntheticRow = sig.copy(
                     strikePrice = strike,
                     optionType = optType,
                     resolvedUnderlying = underlying,
                     resolvedExpiryDate = expIso,
-                    resolvedContractSymbol = null,
-                    resolvedProvider = null
+                    resolvedContractSymbol = if (isAnchorStrike) sig.resolvedContractSymbol else null,
+                    resolvedProvider = if (isAnchorStrike) sig.resolvedProvider else null
                 )
                 val (provider, resolvedSym) = resolveSignalProvider(syntheticRow, allowNetworkResolution = false)
                 if (provider !in setOf("angel_one", "fyers")) continue

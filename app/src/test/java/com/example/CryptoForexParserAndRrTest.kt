@@ -1085,4 +1085,53 @@ class CryptoForexParserAndRrTest {
         val yestMsgs = repo.getInboxMessages(channel = ch, category = "Forex", date = yesterdayIst.toString())
         assertEquals(3, yestMsgs.messages.size)
     }
+
+    @Test
+    fun `Angel One usage guard tracks minute and daily budgets across single and backup accounts and exposes angelOneUsage in health summary`() = runBlocking {
+        val fm = ProviderFailoverManager(angelMinuteLimit = 2, angelDailyLimit = 5)
+        val primarySecrets = mapOf(
+            "api_key" to "k1",
+            "client_id" to "c1",
+            "password" to "p1",
+            "totp_secret" to "t1"
+        )
+        assertEquals(null, fm.checkAndRecordAngelRequest("primary"))
+        assertEquals(null, fm.checkAndRecordAngelRequest("primary"))
+
+        // 3rd request within the minute triggers local guard before HTTP 403 block
+        val guardErr = fm.checkAndRecordAngelRequest("primary")
+        assertNotNull(guardErr)
+        assertEquals("rate_limited", guardErr!!.category)
+
+        val singleUsage = fm.getAngelOneUsage(primarySecrets)
+        assertEquals(1.0, singleUsage["configured_keys"]!!, 0.01)
+        assertEquals(2.0, singleUsage["minute_used"]!!, 0.01)
+        assertEquals(2.0, singleUsage["minute_allowance"]!!, 0.01)
+        assertEquals(0.0, singleUsage["minute_remaining"]!!, 0.01)
+        assertEquals(2.0, singleUsage["daily_used"]!!, 0.01)
+        assertEquals(5.0, singleUsage["daily_allowance"]!!, 0.01)
+
+        // Adding backup account doubles combined allowance
+        val dualSecrets = primarySecrets + mapOf(
+            "backup_api_key" to "k2",
+            "backup_client_id" to "c2",
+            "backup_password" to "p2",
+            "backup_totp_secret" to "t2"
+        )
+        val dualUsage = fm.getAngelOneUsage(dualSecrets)
+        assertEquals(2.0, dualUsage["configured_keys"]!!, 0.01)
+        assertEquals(4.0, dualUsage["minute_allowance"]!!, 0.01)
+        assertEquals(10.0, dualUsage["daily_allowance"]!!, 0.01)
+
+        // Verify SignalRepository.getApiHealthSummary includes Angel One usage backed by failover + DB logs
+        secretStore.putProviderSecrets("angel_one", primarySecrets)
+        verificationService.failover.recordAngelRequest("primary")
+        verificationService.recordApiCall("angel_one", "/historical/getCandleData", "success", 200, "ok", 1.0, 10, null, "test")
+        val health = repo.getApiHealthSummary()
+        assertEquals(1.0, health.angelOneUsage["configured_keys"]!!, 0.01)
+        assertEquals(120.0, health.angelOneUsage["minute_allowance"]!!, 0.01)
+        assertEquals(5_000.0, health.angelOneUsage["daily_allowance"]!!, 0.01)
+        assertTrue(health.angelOneUsage["daily_used"]!! >= 1.0)
+        assertTrue(health.angelOneUsage["minute_used"]!! >= 1.0)
+    }
 }

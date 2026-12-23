@@ -333,6 +333,19 @@ class LanDashboardServerTest {
         ovResp.close()
         assertEquals(1, ovJson.getJSONObject("metrics").getInt("notifications"))
 
+        val ovLeanResp = client.newCall(
+            Request.Builder()
+                .url("$baseUrl/api/v1/overview?lean=1")
+                .header("Authorization", "Bearer $sessionToken")
+                .get().build()
+        ).execute()
+        assertEquals(200, ovLeanResp.code)
+        val ovLeanJson = JSONObject(ovLeanResp.body!!.string())
+        ovLeanResp.close()
+        assertEquals(1, ovLeanJson.getJSONObject("metrics").getInt("notifications"))
+        assertEquals(0, ovLeanJson.getJSONArray("recent_notifications").length())
+        assertEquals(0, ovLeanJson.getJSONArray("integrations").length())
+
         // 7. Save Twelve Data integration with secret -> GET /integrations must NEVER return plaintext secret
         val saveIntResp = client.newCall(
             Request.Builder()

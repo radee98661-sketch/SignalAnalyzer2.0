@@ -923,4 +923,170 @@ class OptionsUpgradesAndMultiStrikeTest {
         assertEquals(100.0, after.lotSize!!, 1e-6)
         assertEquals(5000.0, after.pnlAmount, 1e-6)
     }
+
+    @Test
+    fun `(g) sibling broker cache preservation keeps prior-day candles when failover switches Angel One to FYERS`() = runBlocking {
+        secretStore.putProviderSecrets(
+            "angel_one",
+            mapOf(
+                "api_key" to "ao_k",
+                "client_id" to "C1",
+                "password" to "1234",
+                "totp_secret" to "JBSWY3DPEHPK3PXP",
+                "jwt_token" to "jwt_test",
+                "jwt_generated_at" to TimeUtils.utcNowIso()
+            )
+        )
+        secretStore.putProviderSecrets(
+            "fyers",
+            mapOf("app_id" to "FY_APP-100", "access_token" to "FY_TOK")
+        )
+
+        val todayIst = SignalLifecyclePolicy.todayIst()
+        val yesterdayIst = todayIst.minusDays(1)
+        val expDate = todayIst.plusDays(23)
+        val angelExp = angelExpiryFormat(expDate)
+        val y2005 = yesterdayIst.atTime(LocalTime.of(20, 5)).atZone(SignalLifecyclePolicy.IST_ZONE).toInstant()
+        val y2010 = yesterdayIst.atTime(LocalTime.of(20, 10)).atZone(SignalLifecyclePolicy.IST_ZONE).toInstant()
+        val y2015 = yesterdayIst.atTime(LocalTime.of(20, 15)).atZone(SignalLifecyclePolicy.IST_ZONE).toInstant()
+        val t1613 = todayIst.atTime(LocalTime.of(16, 13)).atZone(SignalLifecyclePolicy.IST_ZONE).toInstant()
+        val t1614 = todayIst.atTime(LocalTime.of(16, 14)).atZone(SignalLifecyclePolicy.IST_ZONE).toInstant()
+
+        var angelRateLimited = false
+        var fyersReturnsEmpty = false
+        val providers = ScriptedMarketProviders(
+            angelCandleHandler = { _, tok, _, _ ->
+                if (angelRateLimited) {
+                    throw ProviderError("Angel One candle HTTP 403: Access denied because of exceeding access rate", 403, "rate_limited")
+                }
+                listOf(
+                    Candle("angel_one", tok, "MCX", "ONE_MINUTE", y2005.toString(), 102.0, 106.0, 101.0, 105.0, 10.0),
+                    Candle("angel_one", tok, "MCX", "ONE_MINUTE", y2010.toString(), 105.0, 108.0, 104.0, 107.0, 12.0),
+                    Candle("angel_one", tok, "MCX", "ONE_MINUTE", y2015.toString(), 107.0, 112.0, 106.0, 111.0, 14.0)
+                )
+            },
+            fyersCandleHandler = { sym, _, _ ->
+                if (fyersReturnsEmpty) {
+                    emptyList()
+                } else {
+                    val clean = sym.substringAfter(":")
+                    listOf(
+                        Candle("fyers", clean, "MCX", "1", t1613.toString(), 171.9, 171.9, 170.0, 170.5, 25.0),
+                        Candle("fyers", clean, "MCX", "1", t1614.toString(), 170.5, 172.0, 169.8, 171.0, 18.0)
+                    )
+                }
+            }
+        )
+        val (_, verification, repo) = buildServices(providers)
+
+        val expYy = (expDate.year % 100).toString().padStart(2, '0')
+        val expMmm = expDate.format(DateTimeFormatter.ofPattern("MMM", Locale.US)).uppercase(Locale.US)
+        val fyersMcxMonthSym = "MCX:CRUDEOIL${expYy}${expMmm}7300PE"
+        db.marketDao().upsertInstrument(
+            symbol = "CRUDEOIL",
+            tradingSymbol = "CRUDEOIL${expDate.format(DateTimeFormatter.ofPattern("ddMMMyy", Locale.US)).uppercase(Locale.US)}7300PE",
+            token = "485123",
+            exchange = "MCX",
+            instType = "OPTFUT",
+            expiry = angelExp,
+            strike = 730000.0,
+            lotSize = 100.0,
+            tickSize = 0.1,
+            rawJson = """{"name":"CRUDEOIL"}""",
+            updatedAt = TimeUtils.utcNowIso()
+        )
+        val fyersExpEpoch = expDate.atTime(23, 30).atZone(SignalLifecyclePolicy.IST_ZONE).toEpochSecond()
+        db.marketDao().upsertInstrument(
+            symbol = "CRUDEOIL",
+            tradingSymbol = fyersMcxMonthSym,
+            token = fyersMcxMonthSym,
+            exchange = "MCX",
+            instType = "FYERS_OPT",
+            expiry = expDate.toString(),
+            strike = 7300.0,
+            lotSize = 100.0,
+            tickSize = 0.1,
+            rawJson = """{"expiry":$fyersExpEpoch,"underlying":"CRUDEOIL"}""",
+            updatedAt = TimeUtils.utcNowIso()
+        )
+
+        val sigInstant = yesterdayIst.atTime(LocalTime.of(20, 4)).atZone(SignalLifecyclePolicy.IST_ZONE).toInstant()
+        val sigId = insertOptionSignal(
+            symbol = "CRUDEOIL",
+            strike = 7300.0,
+            optType = "PE",
+            direction = "BUY",
+            entryPrice = 100.0,
+            stopLoss = 80.0,
+            targets = "[130.0, 140.0]",
+            expiryRaw = angelExp,
+            resolvedExpiryIso = expDate.toString(),
+            channel = "MCX Options",
+            category = "MCX",
+            sigInstant = sigInstant
+        )
+
+        // Phase 1: Yesterday's fetch on Angel One caches Dec 22 candles
+        val p1 = verification.processSignal(sigId, "manual")
+        assertEquals("angel_one", p1.resolvedProvider)
+        assertEquals(3, p1.chartCandles?.size)
+
+        // Phase 2: Today Angel One hits HTTP 403 rate limit and fails over to FYERS returning only today's bars
+        angelRateLimited = true
+        val verifyChart = repo.verifySignalAndGetChart(sigId)!!
+        assertEquals("fyers", verifyChart.chart.provider)
+        assertEquals(5, verifyChart.chart.candles.size)
+        assertEquals(
+            listOf(y2005.toString(), y2010.toString(), y2015.toString(), t1613.toString(), t1614.toString()),
+            verifyChart.chart.candles.map { it.candleTimestamp }
+        )
+
+        // Chart endpoint with refresh=true also preserves yesterday's Angel One bars alongside FYERS bars
+        val refreshedChart = repo.getSignalChart(sigId, refresh = true)!!
+        assertEquals(5, refreshedChart.candles.size)
+        assertEquals(y2005.toString(), refreshedChart.candles.first().candleTimestamp)
+        assertEquals(t1614.toString(), refreshedChart.candles.last().candleTimestamp)
+
+        // Phase 3: If FYERS returns 0 candles while Angel One has preserved cache, failover does NOT hijack resolved_provider
+        db.marketDao().upsertInstrument(
+            symbol = "CRUDEOIL",
+            tradingSymbol = "CRUDEOIL${expDate.format(DateTimeFormatter.ofPattern("ddMMMyy", Locale.US)).uppercase(Locale.US)}7400PE",
+            token = "485124",
+            exchange = "MCX",
+            instType = "OPTFUT",
+            expiry = angelExp,
+            strike = 740000.0,
+            lotSize = 100.0,
+            tickSize = 0.1,
+            rawJson = """{"name":"CRUDEOIL"}""",
+            updatedAt = TimeUtils.utcNowIso()
+        )
+        verification.storeCandles(
+            listOf(
+                Candle("angel_one", "485124", "MCX", "ONE_MINUTE", y2005.toString(), 150.0, 155.0, 149.0, 153.0, 10.0),
+                Candle("angel_one", "485124", "MCX", "ONE_MINUTE", y2010.toString(), 153.0, 156.0, 151.0, 154.0, 12.0)
+            )
+        )
+        val sigId2 = insertOptionSignal(
+            symbol = "CRUDEOIL",
+            strike = 7400.0,
+            optType = "PE",
+            direction = "BUY",
+            entryPrice = 150.0,
+            stopLoss = 120.0,
+            targets = "[180.0]",
+            expiryRaw = angelExp,
+            resolvedExpiryIso = expDate.toString(),
+            resolvedContractSymbol = "MCX:485124",
+            resolvedProvider = "angel_one",
+            channel = "MCX Options",
+            category = "MCX",
+            sigInstant = sigInstant
+        )
+        fyersReturnsEmpty = true
+        val p3 = verification.processSignal(sigId2, "manual")
+        assertEquals("angel_one", p3.resolvedProvider)
+        assertEquals(2, p3.chartCandles?.size)
+        assertEquals("angel_one", db.coreDao().getSignalJoinedById(sigId2)!!.resolvedProvider)
+    }
 }

@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -63,6 +64,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -147,12 +149,27 @@ fun SignalsScreen(
     val signalExpiries by viewModel.signalExpiries.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val batchProgress by viewModel.batchProgress.collectAsStateWithLifecycle()
+    val focusedSignalId by viewModel.focusedSignalId.collectAsStateWithLifecycle()
+    val listState = rememberLazyListState()
 
     var expandedIds by remember { mutableStateOf(setOf<Long>()) }
     var showFilterSheet by remember { mutableStateOf(false) }
     var showReviewQueue by remember { mutableStateOf(false) }
     var singleEditSignalId by remember { mutableStateOf<Long?>(null) }
     var fullscreenSignalId by remember { mutableStateOf<Long?>(null) }
+
+    LaunchedEffect(focusedSignalId, signals) {
+        val targetId = focusedSignalId ?: return@LaunchedEffect
+        val idx = signals.indexOfFirst { it.row.id == targetId }
+        if (idx >= 0) {
+            expandedIds = expandedIds + targetId
+            viewModel.hydrateSignalDetail(targetId)
+            viewModel.loadChart(targetId, forceVerify = false)
+            // +1 offsets the sticky P&L ticker header item
+            listState.animateScrollToItem(idx + 1)
+            viewModel.clearFocusedSignalId()
+        }
+    }
 
     val needsReviewQueue by remember(signals) {
         derivedStateOf {
@@ -663,6 +680,7 @@ fun SignalsScreen(
             }
         } else {
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -1001,12 +1019,13 @@ private fun StickyPnlTickerBar(
 }
 
 @Composable
-private fun SignalAccordionCard(
+fun SignalAccordionCard(
     sig: EnrichedSignal,
-    activePnlBasis: String,
+    activePnlBasis: String = "tp1",
     activeEntryMode: String = "combined",
     activeExecutionMode: String = "standard",
-    isSelected: Boolean,
+    isSelected: Boolean = false,
+    showSelectionCheckbox: Boolean = true,
     isExpanded: Boolean,
     chartData: SignalChartData?,
     expiryOptions: List<ContractExpiryOption> = emptyList(),
@@ -1014,7 +1033,7 @@ private fun SignalAccordionCard(
     defaultOilFeed: String = "",
     onSelectOilFeed: (String) -> Unit = {},
     onSetDefaultOilFeed: (String) -> Unit = {},
-    onToggleSelect: () -> Unit,
+    onToggleSelect: () -> Unit = {},
     onToggleExpand: () -> Unit,
     onVerifyNow: () -> Unit,
     onReparse: () -> Unit,
@@ -1062,11 +1081,13 @@ private fun SignalAccordionCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Checkbox(
-                        checked = isSelected,
-                        onCheckedChange = { onToggleSelect() },
-                        modifier = Modifier.size(36.dp).testTag("signal_check_${r.id}")
-                    )
+                    if (showSelectionCheckbox) {
+                        Checkbox(
+                            checked = isSelected,
+                            onCheckedChange = { onToggleSelect() },
+                            modifier = Modifier.size(36.dp).testTag("signal_check_${r.id}")
+                        )
+                    }
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),

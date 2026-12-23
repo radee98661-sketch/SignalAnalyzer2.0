@@ -944,6 +944,39 @@ private fun MarketDataTab(viewModel: MainViewModel) {
                         )
                     }
                 }
+                val aoUsage = apiHealth.angelOneUsage
+                val aoCalls24h = apiHealth.providers.firstOrNull { it.provider == "angel_one" }?.calls24h ?: 0
+                if ((aoUsage["configured_keys"] ?: 0.0) > 0.0 || (aoUsage["daily_used"] ?: 0.0) > 0.0 || aoCalls24h > 0) {
+                    HorizontalDivider(color = NavyBorder)
+                    val aMinUsed = aoUsage["minute_used"] ?: 0.0
+                    val aMinAllow = (aoUsage["minute_allowance"] ?: 120.0).coerceAtLeast(1.0)
+                    val aDayUsed = aoUsage["daily_used"] ?: 0.0
+                    val aDayAllow = (aoUsage["daily_allowance"] ?: 5_000.0).coerceAtLeast(1.0)
+                    val aMinPct = (aMinUsed / aMinAllow).toFloat().coerceIn(0f, 1f)
+                    val aDayPct = (aDayUsed / aDayAllow).toFloat().coerceIn(0f, 1f)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            "Angel One Minute Guard: ${aMinUsed.toInt()} / ${aMinAllow.toInt()} req/min",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (aMinPct >= 0.9f) CoralRed else TextSecondary
+                        )
+                        LinearProgressIndicator(
+                            progress = { aMinPct },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = if (aMinPct >= 0.9f) CoralRed else if (aMinPct >= 0.7f) AmberWarn else EmeraldAccent
+                        )
+                        Text(
+                            "Angel One Daily Requests: ${aDayUsed.toInt()} / ${aDayAllow.toInt()} req",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (aDayPct >= 0.9f) CoralRed else TextSecondary
+                        )
+                        LinearProgressIndicator(
+                            progress = { aDayPct },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = if (aDayPct >= 0.9f) CoralRed else if (aDayPct >= 0.75f) AmberWarn else SignalBlue
+                        )
+                    }
+                }
                 val fUsage = apiHealth.fyersUsage
                 if ((fUsage["configured_keys"] ?: 0.0) > 0.0 || (fUsage["daily_used"] ?: 0.0) > 0.0) {
                     HorizontalDivider(color = NavyBorder)

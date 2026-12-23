@@ -8,6 +8,7 @@ let wsRefreshTimer = null;
 let wsHealthTimer = null;
 let currentView = 'overview';
 let activeBatchOp = null;
+let lastOverviewWsRefreshAt = 0;
 const pendingWsBatch = {
   types: new Set(),
   signalIds: new Set(),
@@ -127,7 +128,9 @@ function connectWebSocket() {
           pendingWsBatch.signalIds.clear();
           pendingWsBatch.cacheKeys.clear();
           signalsPageCache.clear();
-          loadApiHealth().catch(() => {});
+          if (batch.types.has('sync.completed') || currentView === 'market') {
+            loadApiHealth({ maxAgeMs: 2500 }).catch(() => {});
+          }
           if (!$('#review-drawer-backdrop')?.classList.contains('open')) {
             refreshActiveView(batch);
           }
@@ -145,7 +148,15 @@ function connectWebSocket() {
 
 function refreshActiveView(wsBatch = null) {
   if (!authSessionToken) return;
-  if (currentView === 'overview') overview().catch(() => {});
+  if (currentView === 'overview') {
+    if (wsBatch) {
+      const hasOvChange = wsBatch.types.has('signal.changed') || wsBatch.types.has('sync.completed');
+      const now = Date.now();
+      if (!hasOvChange || (now - lastOverviewWsRefreshAt) < 2500) return;
+      lastOverviewWsRefreshAt = now;
+    }
+    overview().catch(() => {});
+  }
   else if (currentView === 'inbox') {
     if (wsBatch) {
       const hasInboxChange = wsBatch.types.has('signal.changed') || wsBatch.types.has('sync.completed');
@@ -2759,6 +2770,8 @@ async function notificationLog() {
 }
 
 let overviewCategory = '';
+let overviewAbortController = null;
+const overviewCache = new Map(); // categoryKey -> { data, ts }
 
 function formatParsedSummaryLine(x) {
   if (!x || !x.signal_id) return 'Not parsed';
@@ -2790,9 +2803,7 @@ async function copyTextWithFallback(text) {
   }
 }
 
-async function overview() {
-  const qs = overviewCategory ? '?category=' + encodeURIComponent(overviewCategory) : '';
-  const x = await api('/api/v1/overview' + qs);
+function renderOverviewUi(x) {
   const m = x.metrics || {};
   const cats = x.categories || [];
   const totalAllCats = cats.reduce((acc, c) => acc + Number(c.value || 0), 0);
@@ -2907,6 +2918,31 @@ async function overview() {
     recentHost.querySelectorAll('[data-ov-goto]').forEach(b => b.onclick = () => openSignalInManagement(+b.dataset.ovGoto));
     recentHost.querySelectorAll('[data-ov-rev]').forEach(b => b.onclick = () => reviewParse(+b.dataset.ovRev));
   }
+}
+
+async function overview() {
+  const catKey = overviewCategory || '';
+  const cached = overviewCache.get(catKey);
+  if (cached?.data) {
+    renderOverviewUi(cached.data);
+  }
+  if (overviewAbortController) {
+    try { overviewAbortController.abort(); } catch (_) {}
+  }
+  const ctrl = new AbortController();
+  overviewAbortController = ctrl;
+  const qp = new URLSearchParams({ lean: '1' });
+  if (catKey) qp.set('category', catKey);
+  let x;
+  try {
+    x = await api('/api/v1/overview?' + qp.toString(), { signal: ctrl.signal });
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    throw e;
+  }
+  if (ctrl.signal.aborted || (overviewCategory || '') !== catKey) return;
+  overviewCache.set(catKey, { data: x, ts: Date.now() });
+  renderOverviewUi(x);
 }
 
 // =========================================================================
@@ -4643,8 +4679,28 @@ async function loadDefaultSlSettings() {
 
 function numOrNull(v) { if (v === '' || v == null) return null; const n = Number(v); return isNaN(n) ? null : n; }
 
-async function loadApiHealth() {
-  const health = await api('/api/v1/api-health');
+let apiHealthInFlight = null;
+let lastApiHealthAt = 0;
+let lastApiHealthData = null;
+
+async function loadApiHealth(opts = {}) {
+  const maxAgeMs = Number(opts.maxAgeMs ?? 0);
+  const nowMs = Date.now();
+  let health;
+  if (maxAgeMs > 0 && lastApiHealthData && (nowMs - lastApiHealthAt) < maxAgeMs) {
+    health = lastApiHealthData;
+  } else if (apiHealthInFlight) {
+    health = await apiHealthInFlight;
+  } else {
+    apiHealthInFlight = api('/api/v1/api-health')
+      .then(res => {
+        lastApiHealthData = res;
+        lastApiHealthAt = Date.now();
+        return res;
+      })
+      .finally(() => { apiHealthInFlight = null; });
+    health = await apiHealthInFlight;
+  }
   const banner = $('#api-health-banner');
   if (banner) {
     const alerts = health.active_alerts || [];
@@ -4672,6 +4728,11 @@ async function loadApiHealth() {
     const fyMinPct = Math.min(100, Math.round(((fu.minute_used || 0) / Math.max(fu.minute_allowance || 45, 1)) * 100));
     const fyDayPct = Math.min(100, Math.round(((fu.daily_used || 0) / Math.max(fu.daily_allowance || 10000, 1)) * 100));
     const showFyersBar = (fu.configured_keys || 0) > 0 || (fu.daily_used || 0) > 0;
+    const au = health.angel_one_usage || {};
+    const aoCard = providers.find(p => p.provider === 'angel_one');
+    const aoMinPct = Math.min(100, Math.round(((au.minute_used || 0) / Math.max(au.minute_allowance || 120, 1)) * 100));
+    const aoDayPct = Math.min(100, Math.round(((au.daily_used || 0) / Math.max(au.daily_allowance || 5000, 1)) * 100));
+    const showAngelBar = (au.configured_keys || 0) > 0 || (au.daily_used || 0) > 0 || ((aoCard?.calls_24h || 0) > 0);
     const badgeFor = st => ({
       healthy: ['HEALTHY', 'badge-green'],
       rate_limited: ['RATE LIMITED', 'badge-red'],
@@ -4699,10 +4760,16 @@ async function loadApiHealth() {
         <div class="quota-bar"><i style="width:${minPct}%;background:${minPct >= 90 ? '#ff7285' : minPct >= 70 ? '#f59e0b' : '#62d6a5'}"></i></div>
         <div class="muted" style="font-size:11px">Twelve Data Daily Quota${u.configured_keys > 1 ? ` (${Math.round(u.configured_keys)} keys combined)` : ''}: <b>${Math.round(u.daily_used || 0)} / ${Math.round(u.daily_allowance || 800)}</b> credits (${dayPct}%)</div>
         <div class="quota-bar"><i style="width:${dayPct}%;background:${dayPct >= 90 ? '#ff7285' : dayPct >= 75 ? '#f59e0b' : '#60a5fa'}"></i></div>
+        ${showAngelBar ? `
+        <div class="muted" style="font-size:11px;margin-top:4px">Angel One Minute Guard${au.configured_keys > 1 ? ` (${Math.round(au.configured_keys)} accounts combined)` : ''}: <b>${Math.round(au.minute_used || 0)} / ${Math.round(au.minute_allowance || 120)}</b> req/min (${aoMinPct}%)</div>
+        <div class="quota-bar"><i style="width:${aoMinPct}%;background:${aoMinPct >= 90 ? '#ff7285' : aoMinPct >= 70 ? '#f59e0b' : '#62d6a5'}"></i></div>
+        <div class="muted" style="font-size:11px">Angel One Daily Requests${au.configured_keys > 1 ? ` (${Math.round(au.configured_keys)} accounts combined)` : ''}: <b>${Math.round(au.daily_used || 0)} / ${Math.round(au.daily_allowance || 5000)}</b> req (${aoDayPct}%)</div>
+        <div class="quota-bar"><i style="width:${aoDayPct}%;background:${aoDayPct >= 90 ? '#ff7285' : aoDayPct >= 75 ? '#f59e0b' : '#60a5fa'}"></i></div>
+        ` : ''}
         ${showFyersBar ? `
-        <div class="muted" style="font-size:11px;margin-top:4px">FYERS Minute Guard: <b>${Math.round(fu.minute_used || 0)} / ${Math.round(fu.minute_allowance || 45)}</b> req/min (${fyMinPct}%)</div>
+        <div class="muted" style="font-size:11px;margin-top:4px">FYERS Minute Guard${fu.configured_keys > 1 ? ` (${Math.round(fu.configured_keys)} accounts combined)` : ''}: <b>${Math.round(fu.minute_used || 0)} / ${Math.round(fu.minute_allowance || 45)}</b> req/min (${fyMinPct}%)</div>
         <div class="quota-bar"><i style="width:${fyMinPct}%;background:${fyMinPct >= 90 ? '#ff7285' : fyMinPct >= 70 ? '#f59e0b' : '#62d6a5'}"></i></div>
-        <div class="muted" style="font-size:11px">FYERS Daily Requests: <b>${Math.round(fu.daily_used || 0)} / ${Math.round(fu.daily_allowance || 10000)}</b> req (${fyDayPct}%)</div>
+        <div class="muted" style="font-size:11px">FYERS Daily Requests${fu.configured_keys > 1 ? ` (${Math.round(fu.configured_keys)} accounts combined)` : ''}: <b>${Math.round(fu.daily_used || 0)} / ${Math.round(fu.daily_allowance || 10000)}</b> req (${fyDayPct}%)</div>
         <div class="quota-bar"><i style="width:${fyDayPct}%;background:${fyDayPct >= 90 ? '#ff7285' : fyDayPct >= 75 ? '#f59e0b' : '#60a5fa'}"></i></div>
         ` : ''}
       </div>`;
@@ -5302,7 +5369,9 @@ function show(view) {
   $('#page-title').textContent = document.querySelector(`[data-view="${view}"]`).textContent;
   updateBatchBar();
   if (!authSessionToken) return;
-  loadApiHealth().catch(() => {});
+  if (view !== 'market') {
+    loadApiHealth({ maxAgeMs: 10000 }).catch(() => {});
+  }
 
   const syncToken = ++activeViewSyncToken;
   const loaderMap = {

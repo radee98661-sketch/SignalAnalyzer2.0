@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CandlestickChart
 import androidx.compose.material.icons.filled.CompareArrows
 import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -42,10 +43,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.ui.screens.ChannelInboxScreen
 import com.example.ui.screens.MarketAndAnalyticsScreen
 import com.example.ui.screens.MultiStrikeComparisonScreen
 import com.example.ui.screens.OverviewScreen
@@ -65,6 +69,7 @@ private data class NavDestination(
 
 private val TopDestinations = listOf(
     NavDestination("overview", "Overview", Icons.Default.Dashboard),
+    NavDestination("inbox", "Inbox", Icons.Default.Forum),
     NavDestination("signals", "Signals", Icons.Default.CandlestickChart),
     NavDestination("multistrike", "Compare", Icons.Default.CompareArrows),
     NavDestination("markets", "Markets", Icons.Default.Analytics),
@@ -135,7 +140,15 @@ fun SignalAnalyzerRoot(viewModel: MainViewModel = viewModel()) {
                                 selected = currentIndex == idx,
                                 onClick = { currentIndex = idx },
                                 icon = { Icon(dest.icon, contentDescription = dest.label) },
-                                label = { Text(dest.label) },
+                                label = {
+                                    Text(
+                                        text = dest.label,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                        fontSize = 10.sp
+                                    )
+                                },
                                 modifier = Modifier.testTag("nav_${dest.route}")
                             )
                         }
@@ -161,17 +174,25 @@ fun SignalAnalyzerRoot(viewModel: MainViewModel = viewModel()) {
                     when (currentIndex) {
                         0 -> OverviewScreen(
                             viewModel = viewModel,
-                            onNavigateToServer = { currentIndex = 5 },
-                            onNavigateToSignals = { currentIndex = 1 },
-                            onNavigateToMarkets = { currentIndex = 3 }
+                            onNavigateToServer = { currentIndex = 6 },
+                            onNavigateToSignals = { currentIndex = 2 },
+                            onNavigateToMarkets = { currentIndex = 4 },
+                            onNavigateToInbox = { currentIndex = 1 }
                         )
-                        1 -> SignalsScreen(
+                        1 -> ChannelInboxScreen(
                             viewModel = viewModel,
-                            onNavigateToMarkets = { currentIndex = 3 }
+                            onJumpToSignal = { sigId, ch, cat ->
+                                viewModel.focusSignalInSignals(sigId, ch, cat)
+                                currentIndex = 2
+                            }
                         )
-                        2 -> MultiStrikeComparisonScreen(viewModel = viewModel)
-                        3 -> MarketAndAnalyticsScreen(viewModel = viewModel)
-                        4 -> ToolsScreen(viewModel = viewModel)
+                        2 -> SignalsScreen(
+                            viewModel = viewModel,
+                            onNavigateToMarkets = { currentIndex = 4 }
+                        )
+                        3 -> MultiStrikeComparisonScreen(viewModel = viewModel)
+                        4 -> MarketAndAnalyticsScreen(viewModel = viewModel)
+                        5 -> ToolsScreen(viewModel = viewModel)
                         else -> SettingsAndServerScreen(
                             viewModel = viewModel,
                             onRequestNotificationPermission = ::requestNotifPermissionThen

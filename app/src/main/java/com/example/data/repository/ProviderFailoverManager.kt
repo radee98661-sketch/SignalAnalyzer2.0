@@ -108,6 +108,14 @@ data class FyersSlotUsage(
     val dailyLimit: Int
 )
 
+data class AngelOneSlotUsage(
+    val slot: String,
+    val minuteUsed: Int,
+    val minuteLimit: Int,
+    val dailyUsed: Int,
+    val dailyLimit: Int
+)
+
 data class AngelOneAccount(
     val slot: String, // "primary" or "backup"
     val apiKey: String,
@@ -137,7 +145,9 @@ data class ProviderFailoverStatus(
 class ProviderFailoverManager(
     private val clock: () -> Instant = { Instant.now() },
     private val fyersMinuteLimit: Int = DEFAULT_FYERS_MINUTE_LIMIT,
-    private val fyersDailyLimit: Int = DEFAULT_FYERS_DAILY_LIMIT
+    private val fyersDailyLimit: Int = DEFAULT_FYERS_DAILY_LIMIT,
+    private val angelMinuteLimit: Int = DEFAULT_ANGEL_MINUTE_LIMIT,
+    private val angelDailyLimit: Int = DEFAULT_ANGEL_DAILY_LIMIT
 ) {
     private data class SlotCooldown(
         val until: Instant,
@@ -154,6 +164,10 @@ class ProviderFailoverManager(
     private val fyersDailyCounts = mutableMapOf<String, Pair<java.time.LocalDate, Int>>()
     private val fyersAuthCooldowns = ConcurrentHashMap<String, SlotCooldown>()
     private val fyersAuthFailures = ConcurrentHashMap<String, Int>()
+
+    private val angelLock = Any()
+    private val angelMinuteTimestamps = mutableMapOf<String, ArrayDeque<Instant>>()
+    private val angelDailyCounts = mutableMapOf<String, Pair<java.time.LocalDate, Int>>()
 
     private fun slotKey(provider: String, slot: String): String =
         "${provider.lowercase(Locale.US)}:${slot.lowercase(Locale.US)}"
@@ -354,6 +368,101 @@ class ProviderFailoverManager(
         val minuteAllow = (fyersMinuteLimit * slots.size).toDouble()
         val dailyUsed = usages.sumOf { it.dailyUsed }.toDouble()
         val dailyAllow = (fyersDailyLimit * slots.size).toDouble()
+        return mapOf(
+            "daily_allowance" to dailyAllow,
+            "daily_used" to dailyUsed,
+            "daily_remaining" to maxOf(0.0, dailyAllow - dailyUsed),
+            "minute_allowance" to minuteAllow,
+            "minute_used" to minuteUsed,
+            "minute_remaining" to maxOf(0.0, minuteAllow - minuteUsed),
+            "configured_keys" to accounts.size.toDouble()
+        )
+    }
+
+    /**
+     * Enforces per-minute and per-day Angel One SmartAPI request budgets before sending an HTTP request.
+     * Prevents triggering HTTP 403 ("Access denied because of exceeding access rate").
+     */
+    fun checkAndRecordAngelRequest(slot: String): ProviderError? {
+        val normSlot = slot.lowercase(Locale.US)
+        val now = clock()
+        synchronized(angelLock) {
+            if (isSlotCooledDown("angel_one", normSlot)) {
+                val msg = getSlotCooldownMessage("angel_one", normSlot) ?: "Angel One ($normSlot) is in cooldown."
+                return ProviderError(msg, 429, "rate_limited")
+            }
+
+            val istToday = now.atOffset(IST_OFFSET).toLocalDate()
+            val (prevDate, prevDayCount) = angelDailyCounts[normSlot] ?: (istToday to 0)
+            val dailyUsed = if (prevDate == istToday) prevDayCount else 0
+            if (dailyUsed >= angelDailyLimit) {
+                val until = nextIstMidnightCooldown(now)
+                val msg = "Angel One ($normSlot) daily request cap ($dailyUsed/$angelDailyLimit) reached; paused until IST midnight."
+                slotCooldowns[slotKey("angel_one", normSlot)] = SlotCooldown(until, "quota_exceeded", msg)
+                return ProviderError(msg, 429, "quota_exceeded")
+            }
+
+            val q = angelMinuteTimestamps.getOrPut(normSlot) { ArrayDeque() }
+            val minuteFloor = now.minusSeconds(60)
+            while (q.isNotEmpty() && q.first().isBefore(minuteFloor)) {
+                q.removeFirst()
+            }
+            if (q.size >= angelMinuteLimit) {
+                val msg = "Angel One ($normSlot) per-minute guard (${q.size}/$angelMinuteLimit req/min) triggered; pausing 65s to prevent HTTP 403 block."
+                slotCooldowns[slotKey("angel_one", normSlot)] = SlotCooldown(now.plusSeconds(65), "rate_limited", msg)
+                return ProviderError(msg, 429, "rate_limited")
+            }
+
+            q.addLast(now)
+            angelDailyCounts[normSlot] = istToday to (dailyUsed + 1)
+            return null
+        }
+    }
+
+    fun recordAngelRequest(slot: String) {
+        val normSlot = slot.lowercase(Locale.US)
+        val now = clock()
+        synchronized(angelLock) {
+            val istToday = now.atOffset(IST_OFFSET).toLocalDate()
+            val (prevDate, prevDayCount) = angelDailyCounts[normSlot] ?: (istToday to 0)
+            val dailyUsed = if (prevDate == istToday) prevDayCount else 0
+            val q = angelMinuteTimestamps.getOrPut(normSlot) { ArrayDeque() }
+            val minuteFloor = now.minusSeconds(60)
+            while (q.isNotEmpty() && q.first().isBefore(minuteFloor)) {
+                q.removeFirst()
+            }
+            q.addLast(now)
+            angelDailyCounts[normSlot] = istToday to (dailyUsed + 1)
+        }
+    }
+
+    fun getAngelSlotUsage(slot: String): AngelOneSlotUsage {
+        val normSlot = slot.lowercase(Locale.US)
+        val now = clock()
+        synchronized(angelLock) {
+            val istToday = now.atOffset(IST_OFFSET).toLocalDate()
+            val (prevDate, prevDayCount) = angelDailyCounts[normSlot] ?: (istToday to 0)
+            val dailyUsed = if (prevDate == istToday) prevDayCount else 0
+            val q = angelMinuteTimestamps[normSlot]
+            val minuteUsed = if (q != null) {
+                val minuteFloor = now.minusSeconds(60)
+                while (q.isNotEmpty() && q.first().isBefore(minuteFloor)) {
+                    q.removeFirst()
+                }
+                q.size
+            } else 0
+            return AngelOneSlotUsage(normSlot, minuteUsed, angelMinuteLimit, dailyUsed, angelDailyLimit)
+        }
+    }
+
+    fun getAngelOneUsage(secrets: Map<String, String>): Map<String, Double> {
+        val accounts = angelOneAccounts(secrets)
+        val slots = accounts.map { it.slot }.ifEmpty { listOf(SLOT_PRIMARY) }
+        val usages = slots.map { getAngelSlotUsage(it) }
+        val minuteUsed = usages.sumOf { it.minuteUsed }.toDouble()
+        val minuteAllow = (angelMinuteLimit * slots.size).toDouble()
+        val dailyUsed = usages.sumOf { it.dailyUsed }.toDouble()
+        val dailyAllow = (angelDailyLimit * slots.size).toDouble()
         return mapOf(
             "daily_allowance" to dailyAllow,
             "daily_used" to dailyUsed,
@@ -626,6 +735,8 @@ class ProviderFailoverManager(
         private val IST_OFFSET: ZoneOffset = ZoneOffset.ofHoursMinutes(5, 30)
         const val DEFAULT_FYERS_MINUTE_LIMIT = 45
         const val DEFAULT_FYERS_DAILY_LIMIT = 10_000
+        const val DEFAULT_ANGEL_MINUTE_LIMIT = 120
+        const val DEFAULT_ANGEL_DAILY_LIMIT = 5_000
 
         val TWELVE_DATA_BACKUP_KEYS = listOf("backup_api_key")
         val ANGEL_ONE_BACKUP_KEYS = listOf("backup_api_key", "backup_client_id", "backup_password", "backup_totp_secret")

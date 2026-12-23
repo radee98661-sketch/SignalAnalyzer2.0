@@ -26,10 +26,17 @@ class EventBus {
     val inboxVersion: Long
         get() = _inboxVersion.get()
 
+    private val _apiHealthVersion = AtomicLong(0L)
+    val apiHealthVersion: Long
+        get() = _apiHealthVersion.get()
+
     fun bumpMutationVersion(): Long {
         _inboxVersion.incrementAndGet()
+        _apiHealthVersion.incrementAndGet()
         return _mutationVersion.incrementAndGet()
     }
+
+    fun bumpApiHealthVersion(): Long = _apiHealthVersion.incrementAndGet()
 
     fun emit(event: AppEvent) {
         if (event.type != "batch.progress" && event.type != "api.health.changed") {
@@ -37,6 +44,9 @@ class EventBus {
         }
         if (event.type == "signal.changed" || event.type == "sync.completed") {
             _inboxVersion.incrementAndGet()
+        }
+        if (event.type == "api.health.changed" || event.type == "sync.completed") {
+            _apiHealthVersion.incrementAndGet()
         }
         _events.tryEmit(event)
     }

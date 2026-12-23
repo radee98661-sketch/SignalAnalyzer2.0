@@ -5,11 +5,15 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import android.util.Log
+import com.example.AppContainer
 import com.example.SignalAnalyzerApp
 import com.example.ai.AiFormatAnalysisResult
 import com.example.ai.AiProviderAvailability
 import com.example.data.local.*
 import com.example.data.repository.EnrichedSignal
+import com.example.data.repository.InboxChannelHistory
+import com.example.data.repository.InboxChannelItem
+import com.example.data.repository.InboxChannelStats
 import com.example.data.repository.OverviewData
 import com.example.data.repository.SignalChartData
 import com.example.data.repository.SignalEditPayload
@@ -104,9 +108,36 @@ data class QuickFixLearnRequest(
     val aiHints: TemplateAnchorHints? = null
 )
 
-class MainViewModel(application: Application) : AndroidViewModel(application) {
-    private val app = application as SignalAnalyzerApp
-    val container = app.container
+data class ChannelInboxUiState(
+    val selectedCategory: String = "",
+    val channelSearch: String = "",
+    val messageSearch: String = "",
+    val selectedDate: String = "",
+    val allChannels: List<InboxChannelItem> = emptyList(),
+    val filteredChannels: List<InboxChannelItem> = emptyList(),
+    val categoryCounts: List<Pair<String, Int>> = emptyList(),
+    val selectedChannel: InboxChannelItem? = null,
+    val history: InboxChannelHistory? = null,
+    val limit: Int = 50,
+    val isLoadingChannels: Boolean = false,
+    val isLoadingMessages: Boolean = false,
+    val statsOpen: Boolean = false,
+    val statsDays: Int = 90,
+    val statsLoading: Boolean = false,
+    val channelStats: InboxChannelStats? = null,
+    val previewSignalId: Long? = null,
+    val previewRawRow: NotificationJoinedRow? = null,
+    val previewSignal: EnrichedSignal? = null,
+    val isLoadingPreview: Boolean = false,
+    val previewError: String? = null
+)
+
+class MainViewModel @JvmOverloads constructor(
+    application: Application,
+    containerOverride: AppContainer? = null
+) : AndroidViewModel(application) {
+    private val app = application
+    val container = containerOverride ?: (application as SignalAnalyzerApp).container
     private val repo = container.repository
 
     val serviceStatus: StateFlow<ServiceStatus> = SignalProcessingService.status
@@ -295,6 +326,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _multiStrikeBusy = MutableStateFlow(false)
     val multiStrikeBusy: StateFlow<Boolean> = _multiStrikeBusy.asStateFlow()
 
+    // Channel Inbox state
+    private val _inboxState = MutableStateFlow(ChannelInboxUiState())
+    val inboxState: StateFlow<ChannelInboxUiState> = _inboxState.asStateFlow()
+
+    private val _focusedSignalId = MutableStateFlow<Long?>(null)
+    val focusedSignalId: StateFlow<Long?> = _focusedSignalId.asStateFlow()
+
+    private var inboxChannelsJob: Job? = null
+    private var inboxMessagesJob: Job? = null
+    private var inboxSearchDebounceJob: Job? = null
+    private var inboxStatsJob: Job? = null
+    private var inboxPreviewJob: Job? = null
+
     init {
         refreshAll()
         observeEvents()
@@ -331,6 +375,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 refreshSignals = true,
                                 refreshAnalytics = true
                             )
+                            refreshActiveInboxIfLoaded()
                         }
                     }
                     "channel_group.changed" -> {
@@ -353,6 +398,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             refreshNotifications = true,
                             refreshApiHealth = true
                         )
+                        refreshActiveInboxIfLoaded()
                     }
                     "market.cache.changed" -> {
                         refreshMarketData()
@@ -776,9 +822,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteSignal(id: Long) = viewModelScope.launch(Dispatchers.IO) {
         repo.deleteSignal(id)
         _selectedSignalIds.value = _selectedSignalIds.value - id
+        if (_inboxState.value.previewSignalId == id) {
+            closeInboxPreview()
+        }
         _statusMessage.value = "Deleted signal #$id."
         refreshSignals()
         refreshOverview()
+        refreshActiveInboxIfLoaded()
     }
 
     fun reparseSingleSignal(id: Long) = viewModelScope.launch(Dispatchers.IO) {
@@ -1569,5 +1619,303 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearBackgroundHealthHistory() = viewModelScope.launch(Dispatchers.IO) {
         container.backgroundHealthTracker.clearHistory()
         _statusMessage.value = "Background activity uptime history cleared."
+    }
+
+    fun focusSignalInSignals(signalId: Long, channel: String = "", category: String = "") {
+        _focusedSignalId.value = signalId
+        updateSignalFilter {
+            SignalFilterState(
+                category = category,
+                channel = channel,
+                notificationFilter = "all"
+            )
+        }
+    }
+
+    fun clearFocusedSignalId() {
+        _focusedSignalId.value = null
+    }
+
+    private fun computeFilteredInboxChannels(
+        allChannels: List<InboxChannelItem>,
+        category: String,
+        query: String
+    ): List<InboxChannelItem> {
+        val byCat = if (category.isBlank()) {
+            allChannels
+        } else {
+            val canon = SignalRepository.canonicalCategory(category)
+            allChannels.filter { it.category.equals(canon, ignoreCase = true) }
+        }
+        val q = query.trim().lowercase()
+        return if (q.isEmpty()) {
+            byCat
+        } else {
+            byCat.filter {
+                it.channel.lowercase().contains(q) || it.category.lowercase().contains(q)
+            }
+        }
+    }
+
+    private fun buildInboxCategoryCounts(allChannels: List<InboxChannelItem>): List<Pair<String, Int>> {
+        val counts = linkedMapOf<String, Int>()
+        SourceNotificationRow.DEFAULT_CATEGORIES.forEach { counts[it] = 0 }
+        allChannels.forEach { ch ->
+            counts[ch.category] = (counts[ch.category] ?: 0) + ch.totalMessages
+        }
+        return counts.entries.map { it.key to it.value }
+    }
+
+    private fun refreshActiveInboxIfLoaded() {
+        val cur = _inboxState.value
+        if (cur.allChannels.isEmpty() && cur.selectedChannel == null) return
+        refreshInboxChannels(autoSelectFirst = false)
+        if (cur.selectedChannel != null) {
+            loadInboxMessages(resetLimit = false)
+            if (cur.statsOpen) loadInboxChannelStats(forceFresh = false)
+        }
+        cur.previewSignalId?.let { openInboxPreview(it, cur.previewRawRow, forceVerify = false) }
+    }
+
+    fun refreshInboxChannels(autoSelectFirst: Boolean = false) {
+        inboxChannelsJob?.cancel()
+        inboxChannelsJob = viewModelScope.launch(Dispatchers.IO) {
+            _inboxState.value = _inboxState.value.copy(isLoadingChannels = _inboxState.value.allChannels.isEmpty())
+            try {
+                val all = repo.getInboxChannels(category = "")
+                val cur = _inboxState.value
+                val catCounts = buildInboxCategoryCounts(all)
+                val filtered = computeFilteredInboxChannels(all, cur.selectedCategory, cur.channelSearch)
+                val preservedSel = cur.selectedChannel?.let { sel ->
+                    all.firstOrNull { it.channel == sel.channel && it.category == sel.category }
+                }
+                val nextSel = preservedSel ?: if (autoSelectFirst) filtered.firstOrNull() else null
+                val selChanged = nextSel?.channel != cur.selectedChannel?.channel ||
+                    nextSel?.category != cur.selectedChannel?.category
+                _inboxState.value = cur.copy(
+                    allChannels = all,
+                    filteredChannels = filtered,
+                    categoryCounts = catCounts,
+                    selectedChannel = nextSel,
+                    isLoadingChannels = false
+                )
+                if (nextSel != null && (selChanged || cur.history == null)) {
+                    loadInboxMessages(resetLimit = true)
+                    loadInboxChannelStats(forceFresh = false)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                _inboxState.value = _inboxState.value.copy(isLoadingChannels = false)
+                _statusMessage.value = "Failed to load inbox channels: ${e.message}"
+            }
+        }
+    }
+
+    fun selectInboxCategory(category: String) {
+        val cur = _inboxState.value
+        val nextCat = if (cur.selectedCategory == category) "" else category
+        val filtered = computeFilteredInboxChannels(cur.allChannels, nextCat, cur.channelSearch)
+        val preserved = cur.selectedChannel?.takeIf { sel ->
+            filtered.any { it.channel == sel.channel && it.category == sel.category }
+        }
+        _inboxState.value = cur.copy(
+            selectedCategory = nextCat,
+            filteredChannels = filtered,
+            selectedChannel = preserved
+        )
+        if (cur.selectedChannel != null && preserved == null) {
+            closeInboxPreview()
+            _inboxState.value = _inboxState.value.copy(history = null, channelStats = null, selectedDate = "", messageSearch = "")
+        }
+    }
+
+    fun setInboxChannelSearch(query: String) {
+        val cur = _inboxState.value
+        val filtered = computeFilteredInboxChannels(cur.allChannels, cur.selectedCategory, query)
+        _inboxState.value = cur.copy(channelSearch = query, filteredChannels = filtered)
+    }
+
+    fun openInboxChannel(channel: InboxChannelItem) {
+        val cur = _inboxState.value
+        val isSame = cur.selectedChannel?.channel == channel.channel && cur.selectedChannel.category == channel.category
+        closeInboxPreview()
+        _inboxState.value = _inboxState.value.copy(
+            selectedChannel = channel,
+            limit = if (isSame) cur.limit else 50,
+            messageSearch = if (isSame) cur.messageSearch else "",
+            selectedDate = if (isSame) cur.selectedDate else "",
+            channelStats = if (isSame) cur.channelStats else null,
+            statsLoading = false
+        )
+        loadInboxMessages(resetLimit = !isSame)
+        loadInboxChannelStats(forceFresh = false)
+    }
+
+    fun clearInboxSelectedChannel() {
+        closeInboxPreview()
+        _inboxState.value = _inboxState.value.copy(
+            selectedChannel = null,
+            history = null,
+            channelStats = null,
+            statsOpen = false,
+            messageSearch = "",
+            selectedDate = ""
+        )
+    }
+
+    fun setInboxMessageSearch(query: String) {
+        _inboxState.value = _inboxState.value.copy(messageSearch = query)
+        inboxSearchDebounceJob?.cancel()
+        inboxSearchDebounceJob = viewModelScope.launch {
+            delay(220)
+            loadInboxMessages(resetLimit = false)
+        }
+    }
+
+    fun selectInboxDateFilter(dateIso: String) {
+        val cur = _inboxState.value
+        val nextDate = if (cur.selectedDate == dateIso) "" else dateIso
+        _inboxState.value = cur.copy(
+            selectedDate = nextDate,
+            limit = if (nextDate.isNotBlank()) 200 else 50
+        )
+        loadInboxMessages(resetLimit = false)
+    }
+
+    fun loadMoreInboxMessages() {
+        val cur = _inboxState.value
+        val nextLimit = (cur.limit + 100).coerceAtMost(1000)
+        if (nextLimit == cur.limit) return
+        _inboxState.value = cur.copy(limit = nextLimit)
+        loadInboxMessages(resetLimit = false)
+    }
+
+    fun loadInboxMessages(resetLimit: Boolean = false) {
+        val sel = _inboxState.value.selectedChannel ?: return
+        inboxMessagesJob?.cancel()
+        val effectiveLimit = if (resetLimit) 50 else _inboxState.value.limit
+        val curSearch = _inboxState.value.messageSearch
+        val curDate = _inboxState.value.selectedDate
+        _inboxState.value = _inboxState.value.copy(limit = effectiveLimit, isLoadingMessages = true)
+        inboxMessagesJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val history = repo.getInboxMessages(
+                    channel = sel.channel,
+                    category = sel.category,
+                    search = curSearch,
+                    limit = effectiveLimit,
+                    date = curDate
+                )
+                val now = _inboxState.value
+                if (now.selectedChannel != null && now.selectedChannel.channel == sel.channel && now.selectedChannel.category == sel.category) {
+                    _inboxState.value = now.copy(history = history, isLoadingMessages = false)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                _inboxState.value = _inboxState.value.copy(isLoadingMessages = false)
+                _statusMessage.value = "Failed to load messages: ${e.message}"
+            }
+        }
+    }
+
+    fun toggleInboxStats() {
+        val next = !_inboxState.value.statsOpen
+        _inboxState.value = _inboxState.value.copy(statsOpen = next)
+        if (next && _inboxState.value.channelStats == null) {
+            loadInboxChannelStats(forceFresh = false)
+        }
+    }
+
+    fun setInboxStatsDays(days: Int) {
+        if (_inboxState.value.statsDays == days) return
+        _inboxState.value = _inboxState.value.copy(statsDays = days)
+        loadInboxChannelStats(forceFresh = false, daysOverride = days)
+    }
+
+    fun loadInboxChannelStats(forceFresh: Boolean = false, daysOverride: Int? = null) {
+        val sel = _inboxState.value.selectedChannel ?: return
+        val days = daysOverride ?: _inboxState.value.statsDays
+        inboxStatsJob?.cancel()
+        _inboxState.value = _inboxState.value.copy(statsLoading = _inboxState.value.channelStats == null || forceFresh)
+        inboxStatsJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val stats = repo.getInboxChannelStats(
+                    channel = sel.channel,
+                    category = sel.category,
+                    days = days
+                )
+                val now = _inboxState.value
+                if (now.selectedChannel != null && now.selectedChannel.channel == sel.channel && now.selectedChannel.category == sel.category) {
+                    _inboxState.value = now.copy(channelStats = stats, statsLoading = false)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                _inboxState.value = _inboxState.value.copy(statsLoading = false)
+            }
+        }
+    }
+
+    fun openInboxPreview(signalId: Long, rawRow: NotificationJoinedRow? = null, forceVerify: Boolean = false) {
+        inboxPreviewJob?.cancel()
+        _inboxState.value = _inboxState.value.copy(
+            previewSignalId = signalId,
+            previewRawRow = rawRow ?: _inboxState.value.previewRawRow,
+            isLoadingPreview = _inboxState.value.previewSignal?.row?.id != signalId,
+            previewError = null
+        )
+        inboxPreviewJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                if (forceVerify) {
+                    val res = repo.verificationService.processSignal(signalId, "manual")
+                    _statusMessage.value = "Signal #$signalId → ${res.status}: ${res.detail}"
+                }
+                val full = repo.getSignalEnriched(signalId, leanListMode = false)
+                if (full != null) {
+                    _hydratedSignalDetails.value = _hydratedSignalDetails.value + (signalId to full)
+                }
+                if (_inboxState.value.previewSignalId == signalId) {
+                    _inboxState.value = _inboxState.value.copy(
+                        previewSignal = full,
+                        isLoadingPreview = false,
+                        previewError = if (full == null) "Signal #$signalId details unavailable." else null
+                    )
+                }
+                val chart = repo.getSignalChart(signalId, refresh = forceVerify)
+                if (chart != null) {
+                    _charts.value = _charts.value + (signalId to chart)
+                }
+                val expiries = repo.getAvailableExpiriesForSignal(signalId)
+                _signalExpiries.value = _signalExpiries.value + (signalId to expiries)
+                if (forceVerify) {
+                    refreshSignals()
+                    refreshOverview()
+                    loadInboxChannelStats(forceFresh = false)
+                    loadInboxMessages(resetLimit = false)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                if (_inboxState.value.previewSignalId == signalId) {
+                    _inboxState.value = _inboxState.value.copy(
+                        isLoadingPreview = false,
+                        previewError = e.message ?: "Failed to load preview"
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeInboxPreview() {
+        inboxPreviewJob?.cancel()
+        _inboxState.value = _inboxState.value.copy(
+            previewSignalId = null,
+            previewRawRow = null,
+            previewSignal = null,
+            isLoadingPreview = false,
+            previewError = null
+        )
     }
 }
